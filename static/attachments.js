@@ -25,10 +25,10 @@ export function attachmentSize(bytes) {
   return `${(bytes / divisor).toLocaleString(undefined, { maximumFractionDigits: 1 })} ${unit}`;
 }
 
-export function attachmentSummary(file) {
+export function attachmentSummary(file, { showDelivery = true } = {}) {
   const labels = { image: 'Image', pdf: 'PDF', docx: 'DOCX', xlsx: 'XLSX', pptx: 'PPTX', text: 'UTF-8 text' };
   const delivery = { native: 'Original model input', extracted_text: 'Extracted text only', text: 'Text included' };
-  const parts = [labels[file.kind] || 'File', delivery[file.delivery] || ''];
+  const parts = [labels[file.kind] || 'File', showDelivery && delivery[file.delivery]];
   if (Number.isSafeInteger(file.size_bytes) && file.size_bytes >= 0) parts.push(`${file.size_bytes.toLocaleString()} bytes`);
   if (Number.isSafeInteger(file.width) && Number.isSafeInteger(file.height)) parts.push(`${file.width.toLocaleString()} × ${file.height.toLocaleString()} pixels`);
   if (Number.isSafeInteger(file.pages)) parts.push(`${file.pages.toLocaleString()} page${file.pages === 1 ? '' : 's'}`);

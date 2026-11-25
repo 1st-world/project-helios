@@ -2902,9 +2902,10 @@ async def inspect_attachments(
             sources if payload.attachment_sources else payload.paths,
         )
     except AttachmentError as exc:
-        raise HTTPException(
-            status_code=exc.status_code, detail=exc.detail()
-        ) from exc
+        detail = exc.detail()
+        if exc.source_index is not None:
+            detail["source_index"] = exc.source_index
+        raise HTTPException(status_code=exc.status_code, detail=detail) from exc
     finally:
         if release is not None:
             release()

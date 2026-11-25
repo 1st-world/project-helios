@@ -1,6 +1,6 @@
 /* Coordinate workspace context and the attachment selection for the next message. */
 
-import { $, closeMobileSidebar, refreshIcons, setStatusMessage, toast } from './ui.js';
+import { $, closeMobileSidebar, refreshIcons, setStatusIcon, setStatusMessage, setText, toast } from './ui.js';
 import { createWorkspacePicker } from './workspace-picker.js';
 import { attachmentIcon, attachmentKey, attachmentSize, attachmentSourceLabel, attachmentSummary, attachmentWarnings } from './attachments.js';
 import { createFilePicker } from './file-picker.js';
@@ -78,6 +78,7 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
       updateSelection();
     },
     onChange: updateSelection,
+    onStatusChange: renderAttachmentStatus,
     onCloseRequested: requestAttachmentDialogClose
   });
 
@@ -197,53 +198,63 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     attachmentDrafts.update();
     const busy = state.attachingFile || state.generating || filePicker.isPicking();
     const count = state.pendingFiles.length;
-    $('#selected-file-label').textContent = count ? `${count} file${count === 1 ? '' : 's'} selected` : '';
+    const inspection = inspectionIsCurrent() ? state.inspection : null;
+    const blocked = Boolean(inspection?.data.context_policy.blocked || state.inspectionFeedback?.requiresChange);
+    $('#selected-file-count').textContent = count ? `${count} file${count === 1 ? '' : 's'}` : '';
     $('#selected-file-label').hidden = count === 0;
     $('#selected-file-label').dataset.hasFile = String(count > 0);
-    $('#selected-file-label').title = state.pendingFiles.map(file => `${file.path} (${attachmentSourceLabel(file)})`).join('\n');
-    $('#attach-selected-file').disabled = busy || (!count && !state.attachments.length);
-    $('#attach-selected-file-label').textContent = state.attachingFile ? 'Checking...' : !count && state.attachments.length ? 'Remove attachments'
-      : inspectionIsCurrent() && !state.inspection.data.context_policy.blocked ? 'Attach files' : 'Check files';
-    renderPendingAttachments();
-    renderInspection();
+    const button = $('#attach-selected-file');
+    const [label, shortLabel] = state.attachingFile ? ['Checking…', 'Checking…']
+      : !count && state.attachments.length ? ['Remove attachments', 'Remove']
+      : inspection && !blocked ? ['Attach anyway', 'Attach'] : ['Attach files', 'Attach'];
+    button.disabled = busy || (!count && !state.attachments.length) || blocked;
+    button.setAttribute('aria-busy', String(state.attachingFile));
+    button.setAttribute('aria-label', label);
+    button.title = label;
+    $('#attach-selected-file-label').textContent = label;
+    $('#attach-selected-file-short').textContent = shortLabel;
+    renderPendingAttachments(inspection);
+    renderAttachmentStatus();
     filePicker.update();
   }
 
-  function renderPendingAttachments() {
+  function renderPendingAttachments(inspection = inspectionIsCurrent() ? state.inspection : null) {
     const list = $('#selected-attachments');
     if (!$('#file-dialog').open) { list.replaceChildren(); return; }
-    const focused = document.activeElement?.closest('#selected-attachments [data-attachment-key]')?.dataset.attachmentKey;
+    const active = document.activeElement;
+    const focused = active?.closest('#selected-attachments [data-attachment-key]')?.dataset.attachmentKey;
+    const focusedRow = focused && active.dataset.attachmentKey === focused;
     list.replaceChildren();
     $('#attachment-selection-empty').hidden = state.pendingFiles.length > 0;
     list.setAttribute('aria-busy', String(state.attachingFile || filePicker.isPicking()));
-    const checked = inspectionIsCurrent() ? new Map(state.inspection.data.files.map(file => [attachmentKey(file), file])) : new Map();
-    state.pendingFiles.slice(0, state.visiblePending).forEach(file => {
+    state.pendingFiles.slice(0, state.visiblePending).forEach((file, index) => {
       const key = attachmentKey(file);
-      const metadata = checked.get(key);
+      const metadata = inspection?.data.files[index] || file;
+      const error = state.inspectionFeedback?.index === index ? state.inspectionFeedback.message : '';
+      const warnings = inspection?.fileWarnings[index];
       const row = document.createElement('li');
       row.dataset.attachmentKey = key;
-      row.dataset.unavailable = String(file.available === false);
+      const tone = error ? 'error' : warnings?.length ? 'warning' : '';
+      if (tone) row.dataset.feedback = tone;
+      row.tabIndex = -1;
       const icon = document.createElement('i');
-      icon.dataset.lucide = attachmentIcon(file.path, metadata?.kind || file.kind);
+      icon.dataset.lucide = attachmentIcon(file.path, metadata.kind);
       icon.setAttribute('aria-hidden', 'true');
       const copy = document.createElement('div');
       copy.className = 'attachment-file-copy';
       const name = document.createElement('strong');
       name.textContent = file.path;
       name.title = file.path;
+      name.id = `attachment-selection-file-${index}`;
+      row.setAttribute('aria-labelledby', name.id);
       const detail = document.createElement('small');
-      detail.textContent = [attachmentSourceLabel(file), metadata ? attachmentSummary(metadata) : attachmentSize(file.size_bytes)].filter(Boolean).join(' · ');
-      copy.append(name, detail);
-      const notes = file.available === false ? ['Unavailable. Select the original again or remove this selection.'] : metadata ? attachmentWarnings(metadata) : [];
-      notes.forEach(text => {
-        const note = document.createElement('p');
-        note.className = 'attachment-processing-note';
-        setStatusMessage(note, text, 'warning');
-        copy.append(note);
-      });
+      detail.textContent = [file.reference.source === 'workspace' ? attachmentSourceLabel(file) : '',
+        metadata.kind ? attachmentSummary(metadata, { showDelivery: metadata.delivery !== 'text' }) : attachmentSize(file.size_bytes)].filter(Boolean).join(' · ');
+      copy.append(name);
+      if (detail.textContent) copy.append(detail);
       const remove = document.createElement('button');
       remove.type = 'button';
-      remove.className = 'quiet-btn attachment-remove';
+      remove.className = 'attachment-remove';
       remove.disabled = state.attachingFile || state.generating || filePicker.isPicking();
       remove.setAttribute('aria-label', `Remove selection: ${file.path}`);
       remove.title = `Remove from this selection: ${file.path}`;
@@ -254,8 +265,16 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
         (list.children[Math.min(index, list.children.length - 1)]?.querySelector('button') || $('#choose-attachment-files')).focus({ preventScroll: true });
       };
       row.append(icon, copy, remove);
+      if (tone) {
+        const note = document.createElement('p');
+        note.className = error ? 'field-error' : 'field-review';
+        note.id = `attachment-selection-feedback-${index}`;
+        setStatusMessage(note, error || [...new Set(warnings)].join('\n'), tone);
+        row.append(note);
+        row.setAttribute('aria-describedby', note.id);
+      }
       list.append(row);
-      if (focused === key) remove.focus({ preventScroll: true });
+      if (focused === key) (focusedRow ? row : remove).focus({ preventScroll: true });
     });
     if (state.pendingFiles.length > state.visiblePending) {
       const row = document.createElement('li');
@@ -644,6 +663,10 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
       filePicker.cancel({ close: true });
       return false;
     }
+    if (state.attachingFile) {
+      invalidateInspection();
+      updateSelection();
+    }
     if (sameSelection(state.pendingFiles, state.attachments)) return true;
     return showActionDialog({ title: 'Discard attachment changes?', description: 'Your unapplied file selection will be lost. Previously attached files will stay unchanged.',
       confirmLabel: 'Discard changes', cancelLabel: 'Keep editing', danger: true });
@@ -679,52 +702,97 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
   }
 
   function invalidateInspection() {
-    filePicker.clearNotice();
     state.inspectionController?.abort();
     state.inspectionController = null;
     state.attachingFile = false;
     state.inspection = null;
     state.inspectionFeedback = null;
-    renderInspection();
-  }
-
-  function renderInspection() {
-    const region = $('#attachment-inspection');
-    const status = $('#attachment-inspection-status');
-    region.dataset.state = state.inspectionFeedback?.type || (state.inspection ? 'ready' : 'idle');
-    if (state.inspectionFeedback) {
-      const { message, details = [] } = state.inspectionFeedback;
-      const text = [message, ...details].join('\n');
-      setStatusMessage(status, text, state.inspectionFeedback.type === 'checking' ? 'running' : state.inspectionFeedback.type);
-      return;
-    }
-    if (!state.inspection) {
-      setStatusMessage(status, 'No check results yet.');
-      return;
-    }
-    const { context_policy: policy } = state.inspection.data;
-    region.dataset.state = policy.blocked ? 'error' : policy.warning ? 'warning' : 'ready';
-    const text = [policy.blocked ? 'The estimated attachment input exceeds the input budget. Remove files or change the context policy before attaching.'
-      : policy.warning ? 'The estimated attachment input exceeds the input budget. Warning mode allows you to attach these files.'
-      : 'Files are ready to attach.'];
-    if (Number.isSafeInteger(policy.estimated_input_tokens)) text.push(`Approximate attachment input: ${policy.estimated_input_tokens.toLocaleString()} tokens.`);
-    if (policy.input_budget !== null) text.push(`Input budget: ${policy.input_budget.toLocaleString()} tokens.`);
-    if (policy.legacy_input_policy) text.push('Previous input policy: review the budget in Settings.');
-    if (Number.isSafeInteger(policy.declared_model_input_limit)) text.push(`Declared model input limit: ${policy.declared_model_input_limit.toLocaleString()} tokens.`);
-    if (policy.mode === 'off') text.push('Context token estimation is off.');
-    const message = text.join('\n');
-    setStatusMessage(status, message, policy.blocked ? 'error' : policy.warning ? 'warning' : 'success');
-  }
-
-  async function checkOrApplySelection() {
-    const files = [...state.pendingFiles];
-    if (state.attachingFile || state.generating || (!files.length && !state.attachments.length) || filePicker.isPicking()) return;
     filePicker.clearNotice();
-    if (!files.length || (inspectionIsCurrent() && !state.inspection.data.context_policy.blocked)) {
-      state.attachments = files.length ? state.inspection.data.files.map((file, index) => ({ ...files[index], ...file })) : [];
-      renderAttachments();
-      $('#file-dialog').close();
-      $('#prompt').focus();
+    renderAttachmentStatus();
+  }
+
+  function getInspectionStatus() {
+    const feedback = state.inspectionFeedback;
+    const inspection = state.inspection;
+    if (feedback && feedback.index === undefined) {
+      return { message: feedback.message, tone: feedback.type, details: feedback.details };
+    }
+    if (!inspection) return null;
+    const policy = inspection.data.context_policy;
+    const message = policy.blocked ? 'The estimated attachment input exceeds the input budget. Remove files or change the context policy.'
+      : policy.warning ? 'The estimated attachment input exceeds the input budget. You can attach the files anyway.'
+      : 'Review the file warnings before attaching.';
+    const details = [];
+    if (Number.isSafeInteger(policy.estimated_input_tokens)) details.push(`Estimated attachment input: ${policy.estimated_input_tokens.toLocaleString()} tokens.`);
+    if (Number.isSafeInteger(policy.input_budget)) details.push(`Input budget: ${policy.input_budget.toLocaleString()} tokens.`);
+    if (Number.isSafeInteger(policy.declared_model_input_limit)) details.push(`Declared model input limit: ${policy.declared_model_input_limit.toLocaleString()} tokens.`);
+    if (policy.legacy_input_policy) details.push('Review the previous input policy in Settings.');
+    return { message, tone: policy.blocked ? 'error' : 'warning', details };
+  }
+
+  function renderAttachmentStatus() {
+    const picker = filePicker.getFeedback();
+    const inspection = filePicker.isPicking() ? null : getInspectionStatus();
+    const primary = inspection || picker;
+    const showSecondary = inspection && !state.attachingFile && ['warning', 'error'].includes(picker?.tone);
+    const context = $('#attachment-status-context');
+    const secondary = $('#attachment-status .attachment-status-secondary');
+    setText($('#attachment-status-message'), primary?.message || '');
+    setText(context, primary?.details?.join('\n') || '');
+    context.hidden = !primary?.details?.length;
+    setStatusIcon($('#attachment-status .attachment-status-primary'), primary?.tone);
+    setStatusMessage(secondary, showSecondary ? picker.message : '', showSecondary ? picker.tone : null);
+    secondary.hidden = !showSecondary;
+    $('#attachment-status').hidden = !primary?.message;
+  }
+
+  function focusAttachmentFile(index) {
+    if (index >= state.visiblePending) {
+      state.visiblePending = Math.ceil((index + 1) / selectionPageSize) * selectionPageSize;
+      renderPendingAttachments();
+    }
+    const list = $('#selected-attachments');
+    const row = list.children[index];
+    if (!row) return;
+    row.focus({ preventScroll: true });
+    const viewport = list.parentElement;
+    const viewTop = viewport.getBoundingClientRect().top + viewport.clientTop;
+    const { top, bottom, height } = row.getBoundingClientRect();
+    if (top < viewTop || bottom > viewTop + viewport.clientHeight) {
+      const centerOffset = Math.max(0, (viewport.clientHeight - height) / 2);
+      viewport.scrollTop += top - viewTop - centerOffset;
+    }
+    row.scrollIntoView({ block: 'nearest' });
+  }
+
+  function applyAttachmentSelection(checkedFiles) {
+    state.attachments = checkedFiles.map((file, index) => ({ ...state.pendingFiles[index], ...file }));
+    renderAttachments();
+    $('#file-dialog').close();
+    $('#prompt').focus();
+  }
+
+  async function attachSelectedFiles() {
+    const files = [...state.pendingFiles];
+    if (state.attachingFile || state.generating || state.inspectionFeedback?.requiresChange
+        || (!files.length && !state.attachments.length) || filePicker.isPicking()) return;
+    filePicker.clearNotice();
+    if (!files.length) {
+      applyAttachmentSelection([]);
+      return;
+    }
+    if (inspectionIsCurrent()) {
+      if (!state.inspection.data.context_policy.blocked) {
+        applyAttachmentSelection(state.inspection.data.files);
+      }
+      return;
+    }
+    const unavailable = files.findIndex(file => file.available === false);
+    if (unavailable >= 0) {
+      state.inspectionFeedback = { type: 'error', message: 'This file is unavailable. Select the original again or remove it.',
+        index: unavailable, requiresChange: true };
+      updateSelection();
+      focusAttachmentFile(unavailable);
       return;
     }
     const root = state.workspaceRoot;
@@ -733,8 +801,8 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     const version = state.fileDialogVersion;
     const profileId = getActiveProfileId();
     if (!profileId) {
-      state.inspectionFeedback = { type: 'error', message: 'Select a model in the composer before checking files.' };
-      renderInspection();
+      state.inspectionFeedback = { type: 'error', message: 'Select a model in the composer before attaching files.', requiresChange: true };
+      updateSelection();
       return;
     }
     const modelSignature = getModelContextSignature();
@@ -746,9 +814,10 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
       && sameSelection(files, state.pendingFiles);
     state.inspectionController = controller;
     state.attachingFile = true;
-    state.inspectionFeedback = { type: 'checking', message: 'Checking selected files locally...' };
-    renderInspection();
+    state.inspection = null;
+    state.inspectionFeedback = { type: 'running', message: 'Checking selected files locally…' };
     updateSelection();
+    let issueIndex;
     try {
       const response = await fetch('/api/attachments/inspect', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -759,7 +828,11 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
       catch { throw new Error(`Could not read the file check result. (HTTP ${response.status})`); }
       if (!response.ok) {
         const feedback = describeRequestError(data, 'Could not check the selected files.', `HTTP ${response.status}`);
-        throw Object.assign(new Error(feedback.message), { feedback });
+        const index = data?.detail?.source_index;
+        const sourceIndex = Number.isInteger(index) && index >= 0 && index < files.length ? index : undefined;
+        const requiresChange = [400, 403, 404, 410, 413, 415, 422].includes(response.status)
+          || (response.status === 409 && (sourceIndex !== undefined || data?.detail?.code === 'workspace_unavailable'));
+        throw Object.assign(new Error(feedback.message), { feedback, sourceIndex, requiresChange });
       }
       if (!isCurrent()) return;
       if (!Array.isArray(data.files) || !data.files.length || data.files.some(file => !file || typeof file.path !== 'string')
@@ -768,26 +841,32 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
       }
       data.files = data.files.map(file => ({ ...file, reference: file.reference || workspaceFile(file.path).reference }));
       if (!sameSelection(data.files, files)) throw new Error('The checked sources changed. Check the selection again.');
-      state.inspection = { files, root, revision, sessionId, version, profileId, modelSignature, data };
+      const fileWarnings = data.files.map(attachmentWarnings);
+      const firstWarning = fileWarnings.findIndex(warnings => warnings.length);
+      const policy = data.context_policy;
       state.inspectionFeedback = null;
-      renderInspection();
+      if (!policy.blocked && !policy.warning && firstWarning === -1) {
+        applyAttachmentSelection(data.files);
+        return;
+      }
+      state.inspection = { files, root, revision, sessionId, version, profileId, modelSignature, data, fileWarnings };
+      issueIndex = firstWarning >= 0 && !policy.blocked ? firstWarning : undefined;
     } catch (error) {
       if (error.name !== 'AbortError' && isCurrent()) {
         const feedback = error.feedback || describeRequestError({ message: error.message }, 'Could not check the selected files.');
         state.inspection = null;
-        state.inspectionFeedback = { type: 'error', ...feedback };
-        renderInspection();
+        issueIndex = error.sourceIndex;
+        state.inspectionFeedback = { type: 'error', ...feedback, index: issueIndex, requiresChange: error.requiresChange === true };
       }
     } finally {
       if (state.inspectionController === controller) {
         state.inspectionController = null;
         state.attachingFile = false;
-        if (state.inspectionFeedback?.type === 'checking') {
+        if (state.inspectionFeedback?.type === 'running') {
           state.inspectionFeedback = null;
-          renderInspection();
         }
         updateSelection();
-        if (document.activeElement === document.body && $('#file-dialog').open) $('#attach-selected-file').focus({ preventScroll: true });
+        if ($('#file-dialog').open && Number.isInteger(issueIndex)) focusAttachmentFile(issueIndex);
       }
     }
   }
@@ -818,7 +897,7 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
       resetContextPreview();
     });
 
-    $('#attach-selected-file').onclick = checkOrApplySelection;
+    $('#attach-selected-file').onclick = attachSelectedFiles;
     $('#file-dialog').addEventListener('close', () => {
       // Ignore a queued close event after the dialog has already reopened.
       if ($('#file-dialog').open) return;

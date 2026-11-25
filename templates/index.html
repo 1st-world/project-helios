@@ -278,7 +278,7 @@
     <div class="attachment-body">
       <div class="info-callout">
         <i data-lucide="info" aria-hidden="true"></i>
-        <p>Add files from the computer running Helios. A workspace is optional. Later changes to the originals do not update attached copies.</p>
+        <p>Choose files from the computer running Helios to include with your next message.</p>
       </div>
       <section class="attachment-selection" aria-labelledby="attachment-selection-title">
         <div class="attachment-group-heading">
@@ -293,31 +293,27 @@
         </div>
         <div class="attachment-selection-guidance">
           <p id="attachment-selection-notice" class="field-hint" role="status" hidden></p>
-          <p id="attachment-file-status" class="field-hint" role="status" hidden></p>
-          <p class="field-hint">Files are attached to the next message. To use a sent copy again, select it from that message.</p>
         </div>
       </section>
-      <section id="attachment-inspection" class="attachment-inspection" aria-labelledby="attachment-inspection-title">
-        <div class="attachment-group-heading"><div class="dialog-section-title"><h3 id="attachment-inspection-title">Selection check</h3><button class="help-popover-trigger" type="button" popovertarget="attachment-help-check" aria-controls="attachment-help-check" aria-expanded="false" aria-label="About selection checks" title="About selection checks"><i data-lucide="info" aria-hidden="true"></i></button></div></div>
-        <div class="attachment-group-body">
-          <p id="attachment-inspection-status" role="status">No check results yet.</p>
-        </div>
-      </section>
+      <div id="attachment-status" class="attachment-status" role="status" hidden>
+        <p class="attachment-status-primary"><span id="attachment-status-message"></span><span id="attachment-status-context" class="field-hint" hidden></span></p>
+        <p class="attachment-status-secondary" hidden></p>
+      </div>
     </div>
-    <div class="dialog-actions file-dialog-actions">
-      <span id="selected-file-label" class="field-hint" role="status" hidden></span>
-      <div class="dialog-actions-right">
-        <button class="quiet" type="button" data-close-dialog="file-dialog"><i data-lucide="x" aria-hidden="true"></i><span>Cancel</span></button>
-        <button id="attach-selected-file" class="primary-btn" type="button" disabled><i data-lucide="check" aria-hidden="true"></i><span id="attach-selected-file-label">Check files</span></button>
+    <div class="file-dialog-footer">
+      <div class="dialog-actions file-dialog-actions">
+        <span id="selected-file-label" class="field-hint" role="status" hidden><span id="selected-file-count"></span><span class="attachment-count-suffix"> selected</span></span>
+        <div class="dialog-actions-right">
+          <button class="quiet" type="button" data-close-dialog="file-dialog" aria-label="Cancel" title="Cancel"><i data-lucide="x" aria-hidden="true"></i><span class="attachment-cancel-label">Cancel</span></button>
+          <button id="attach-selected-file" class="primary-btn" type="button" aria-label="Attach files" title="Attach files" disabled><i data-lucide="check" aria-hidden="true"></i><span id="attach-selected-file-label" class="attachment-action-label">Attach files</span><span id="attach-selected-file-short" class="attachment-action-short" aria-hidden="true">Attach</span></button>
+        </div>
       </div>
     </div>
     <div id="attachment-help-selection" class="help-popover" popover="auto" role="note" tabindex="0" aria-labelledby="attachment-help-selection-title" hidden>
       <h4 id="attachment-help-selection-title">Selected files</h4>
-      <p>Supported attachment formats: UTF-8 text, PNG, JPEG, WebP, static GIF, PDF, DOCX, XLSX, and PPTX. Saved text attachments can follow their messages into later requests while those messages are in context.</p>
-    </div>
-    <div id="attachment-help-check" class="help-popover" popover="auto" role="note" tabindex="0" aria-labelledby="attachment-help-check-title" hidden>
-      <h4 id="attachment-help-check-title">Selection check</h4>
-      <p>Local checks review file preparation and estimate attachment input. The full message and model compatibility are checked when you send.</p>
+      <p>The picker starts in the connected Workspace folder when available. Helios keeps a local copy of each file as it was when selected.</p>
+      <p>Supported formats include UTF-8 text, PNG, JPEG, WebP, static GIF, PDF, DOCX, XLSX, and PPTX.</p>
+      <p>Helios checks files locally before attaching them. Support for images and PDFs depends on the model used when you send the message.</p>
     </div>
   </dialog>
 

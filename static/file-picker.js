@@ -1,26 +1,25 @@
 /* Coordinate host file selection, preparation, cancellation, and reconnects for the attachment dialog. */
 
-import { $, setStatusMessage } from './ui.js';
+import { $ } from './ui.js';
 
-export function createFilePicker({ getWorkspaceScope, isBusy, onSelected, onChange, onCloseRequested }) {
+export function createFilePicker({ getWorkspaceScope, isBusy, onSelected, onChange, onStatusChange, onCloseRequested }) {
   const storageKey = 'helios.attachmentPicker';
   let current = null;
   let leaving = false;
+  let feedback = null;
 
-  function setStatus(message, state = 'busy') {
-    const status = $('#attachment-file-status');
-    setStatusMessage(status, message, state === 'busy' ? 'running' : state === 'idle' ? 'info' : state);
-    status.dataset.state = state;
-    status.hidden = !message;
+  function setStatus(message, tone = 'running') {
+    feedback = message ? { message, tone } : null;
+    onStatusChange();
   }
 
   function clearNotice() {
-    if (current || ['error', 'warning'].includes($('#attachment-file-status').dataset.state)) return;
-    setStatus('', 'idle');
+    if (current || feedback?.tone !== 'info') return;
+    setStatus('');
   }
 
   function clearStatus() {
-    if (!current) setStatus('', 'idle');
+    if (!current && feedback) setStatus('');
   }
 
   function savedSession() {
@@ -42,7 +41,6 @@ export function createFilePicker({ getWorkspaceScope, isBusy, onSelected, onChan
     $('#attachment-picker-add-icon').toggleAttribute('hidden', picking);
     $('#attachment-picker-stop-icon').toggleAttribute('hidden', !picking);
     $('#attachment-picker-label').textContent = picking ? 'Stop' : 'Add files';
-    $('#attachment-file-status').setAttribute('aria-busy', String(Boolean(current)));
   }
 
   function finish(picker, result) {
@@ -59,11 +57,11 @@ export function createFilePicker({ getWorkspaceScope, isBusy, onSelected, onChan
           || typeof file.reference.attachment_id !== 'string' || typeof file.filename !== 'string')) {
         setStatus('Could not read the file selection. Use Add files to try again.', 'error');
       } else {
-        setStatus('', 'idle');
+        setStatus('');
         onSelected(result.files.map(file => ({ ...file.inspection, path: file.filename, reference: file.reference, size_bytes: file.size_bytes, available: true })));
       }
     } else if (result.status === 'cancelled' || (result.status === 'missing' && picker.cancelRequested)) {
-      setStatus('File selection cancelled. Your previous selection is kept.', 'idle');
+      setStatus('File selection cancelled. Your previous selection is kept.', 'info');
     } else {
       setStatus(result.detail || 'The previous file picker has closed. Use Add files to select files again.', result.status === 'disconnected' ? 'warning' : 'error');
     }
@@ -177,5 +175,5 @@ export function createFilePicker({ getWorkspaceScope, isBusy, onSelected, onChan
     if (savedSession()) begin({ recovering: true });
   }
 
-  return { init, update, cancel, clearNotice, clearStatus, isPicking: () => current !== null };
+  return { init, update, cancel, clearNotice, clearStatus, getFeedback: () => feedback, isPicking: () => current !== null };
 }

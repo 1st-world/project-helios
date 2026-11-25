@@ -152,7 +152,7 @@ class AttachmentService:
         seen: set[tuple[str, object]] = set()
         total = 0
         workspace_used = False
-        for source in sources:
+        for source_index, source in enumerate(sources):
             check_local_cancelled()
             supplied_path = source.path if source.source == "workspace" else str(source.attachment_id)
             try:
@@ -204,19 +204,22 @@ class AttachmentService:
                     metadata["delivery"], parts,
                 )
                 check_local_cancelled()
-            except AttachmentError:
+            except AttachmentError as exc:
+                exc.source_index = source_index
                 raise
             except PermissionError as exc:
                 raise AttachmentError(
                     "attachment_permission_denied", "Cannot read this attachment.", supplied_path, 403,
+                    source_index=source_index,
                 ) from exc
             except WorkspaceAccessError as exc:
                 raise AttachmentError(
-                    "attachment_path_invalid", str(exc), supplied_path,
+                    "attachment_path_invalid", str(exc), supplied_path, source_index=source_index,
                 ) from exc
             except OSError as exc:
                 raise AttachmentError(
                     "attachment_unavailable", "Attachment could not be read. Select it again.", supplied_path,
+                    source_index=source_index,
                 ) from exc
             seen.add(key)
             result.content.extend(parts)

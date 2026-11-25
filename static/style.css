@@ -4085,7 +4085,7 @@ textarea::placeholder {
   overflow-y: auto;
 }
 .preferences-dialog .settings-editor-footer {
-  container-name: settings-actions;
+  container-name: dialog-footer-actions;
   container-type: inline-size;
   flex: none;
   padding-top: 12px;
@@ -5529,7 +5529,7 @@ textarea::placeholder {
   flex-direction: column;
 }
 .attachment-modal > .dialog-heading,
-.attachment-modal > .file-dialog-actions {
+.attachment-modal > .file-dialog-footer {
   flex: none;
 }
 .attachment-modal .attachment-body {
@@ -5538,27 +5538,17 @@ textarea::placeholder {
   padding-bottom: 16px;
   overflow-y: auto;
 }
-.attachment-modal #attachment-file-status[data-state="error"] {
-  color: var(--danger-text);
-}
-.attachment-modal #attachment-file-status[data-state="warning"] {
-  color: var(--warning-text);
-}
 .attachment-modal .file-dialog-actions svg {
   flex: none;
   width: 14px;
   height: 14px;
 }
-.attachment-modal .attachment-selection,
-.attachment-modal .attachment-inspection {
+.attachment-modal .attachment-selection {
   min-width: 0;
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--bg-surface);
-}
-.attachment-modal .attachment-inspection {
-  margin-top: 16px;
 }
 .attachment-modal .attachment-group-heading {
   display: flex;
@@ -5592,13 +5582,17 @@ textarea::placeholder {
 }
 .attachment-modal .attachment-group-body {
   min-width: 0;
-  padding: var(--attachment-content-spacing);
   border-top: 1px solid var(--border);
 }
 .attachment-modal .attachment-selection-body {
-  max-height: 178px;
+  max-height: min(300px, 36dvh);
+  padding-inline: var(--attachment-content-spacing);
   overflow-y: auto;
   overscroll-behavior-y: contain;
+}
+.attachment-modal .attachment-selection-body:has(> .attachment-empty-state:not([hidden])) {
+  max-height: none;
+  padding-block: var(--attachment-content-spacing);
 }
 .attachment-modal .attachment-empty-state {
   display: flex;
@@ -5631,6 +5625,9 @@ textarea::placeholder {
   gap: 8px;
   border-top: 1px solid var(--border);
 }
+.attachment-modal .attachment-selection-guidance:not(:has(> :not([hidden]))) {
+  display: none;
+}
 .attachment-modal .attachment-selection-guidance p {
   margin: 0;
 }
@@ -5638,35 +5635,45 @@ textarea::placeholder {
   display: none;
 }
 .attachment-modal #selected-attachments {
-  display: flex;
-  flex-direction: column;
   margin: 0;
   padding: 0;
-  gap: 6px;
   list-style: none;
 }
 .attachment-modal #selected-attachments:empty {
   display: none;
 }
 .attachment-modal #selected-attachments > li {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   min-width: 0;
-  padding: 8px 10px;
-  gap: 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg-surface);
+  padding: 8px 0;
+  gap: 4px 10px;
+}
+.attachment-modal #selected-attachments > li + li {
+  border-top: 1px solid var(--border);
+}
+.attachment-modal #selected-attachments > li:focus-visible {
+  position: relative;
+  outline: none;
+  background: var(--bg-surface-active);
+}
+.attachment-modal #selected-attachments > li:focus-visible::before {
+  position: absolute;
+  margin-inline-end: 6px;
+  inset-block: 8px;
+  inset-inline-end: 100%;
+  border-radius: 2px;
+  border-inline-start: 2px solid var(--accent);
+  content: "";
 }
 .attachment-modal #selected-attachments > li > svg {
-  flex: none;
   width: 16px;
   height: 16px;
   color: var(--text-muted);
 }
 .attachment-modal .attachment-file-copy {
   display: grid;
-  flex: 1;
   min-width: 0;
   gap: 4px;
   overflow-wrap: anywhere;
@@ -5681,43 +5688,59 @@ textarea::placeholder {
   font-size: var(--font-size-meta);
   line-height: var(--line-height-meta);
 }
-.attachment-modal .attachment-file-copy p {
-  margin: 0;
+.attachment-modal #selected-attachments [data-feedback="warning"] > svg {
   color: var(--warning-text);
-  font-size: var(--font-size-body-compact);
-  line-height: var(--line-height-body-compact);
 }
-.attachment-modal #selected-attachments [data-unavailable="true"] strong {
-  color: var(--warning-text);
+.attachment-modal #selected-attachments [data-feedback="error"] > svg {
+  color: var(--danger-text);
+}
+.attachment-modal #selected-attachments > li > :is(.field-error, .field-review) {
+  grid-column: 2 / -1;
+  white-space: pre-line;
 }
 .attachment-modal .attachment-remove {
-  flex: none;
-  justify-content: center;
+  display: grid;
+  place-items: center;
   width: 28px;
+  height: 28px;
   padding: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
 }
-.attachment-modal .attachment-inspection p {
+.attachment-modal .attachment-remove:hover:not(:disabled) {
+  background: var(--bg-element-hover);
+  color: var(--danger-text);
+}
+.attachment-modal .attachment-remove:focus-visible {
+  outline-offset: -2px;
+}
+.attachment-modal .attachment-remove:disabled {
+  opacity: 0.45;
+}
+.attachment-modal .attachment-status {
+  margin-top: 16px;
+}
+.attachment-modal .attachment-status p {
   margin: 0;
-  font-size: var(--font-size-body-compact);
-  line-height: var(--line-height-body-compact);
   white-space: pre-line;
   overflow-wrap: anywhere;
 }
-.attachment-modal .attachment-inspection .field-hint {
-  margin: 8px 0 0;
-  font-size: var(--font-size-description);
-  line-height: var(--line-height-description);
+.attachment-modal .attachment-status-secondary:not([hidden]) {
+  margin-top: 8px;
 }
-.attachment-modal .attachment-inspection[data-state="error"] #attachment-inspection-status {
-  color: var(--danger-text);
+.attachment-modal #attachment-status-context:not([hidden]) {
+  display: block;
+  margin-top: 4px;
 }
-.attachment-modal .attachment-inspection[data-state="warning"] #attachment-inspection-status {
-  color: var(--warning-text);
+.attachment-modal .file-dialog-footer {
+  container-name: dialog-footer-actions;
+  container-type: inline-size;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
 }
 .attachment-modal .file-dialog-actions {
   margin-top: 0;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
 }
 .attachment-modal #selected-file-label {
   flex: 1;
@@ -5728,6 +5751,10 @@ textarea::placeholder {
 }
 .attachment-modal .file-dialog-actions button {
   flex: none;
+  white-space: nowrap;
+}
+.attachment-modal .attachment-action-short {
+  display: none;
 }
 .attachment-modal .dialog-actions-right {
   flex-wrap: wrap;
@@ -5868,12 +5895,6 @@ button svg,
   }
   .settings-dialog {
     --dialog-padding: 20px;
-  }
-  .attachment-modal .file-dialog-actions {
-    flex-wrap: wrap;
-  }
-  .attachment-modal #selected-file-label {
-    flex-basis: 100%;
   }
 }
 
@@ -6046,25 +6067,28 @@ button svg,
   }
 }
 
-@container settings-actions (max-width: 480px) {
-  .preferences-dialog .settings-editor-footer .dialog-actions button {
+@container dialog-footer-actions (max-width: 480px) {
+  :is(.preferences-dialog .settings-editor-footer, .attachment-modal .file-dialog-footer) .dialog-actions button {
     min-width: 32px;
     padding: 0 8px;
   }
-  .preferences-dialog .settings-editor-footer .settings-action-label {
+  .preferences-dialog .settings-editor-footer .settings-action-label,
+  .attachment-modal .file-dialog-footer :is(.attachment-action-label, .attachment-count-suffix) {
     display: none;
   }
-  .preferences-dialog .settings-editor-footer .settings-action-short {
+  .preferences-dialog .settings-editor-footer .settings-action-short,
+  .attachment-modal .file-dialog-footer .attachment-action-short {
     display: inline;
   }
 }
 
-@container settings-actions (max-width: 240px) {
-  .preferences-dialog .settings-editor-footer .dialog-actions button {
+@container dialog-footer-actions (max-width: 240px) {
+  :is(.preferences-dialog .settings-editor-footer, .attachment-modal .file-dialog-footer) .dialog-actions button {
     width: 32px;
     padding: 0;
   }
-  .preferences-dialog .settings-editor-footer .settings-action-short {
+  .preferences-dialog .settings-editor-footer .settings-action-short,
+  .attachment-modal .file-dialog-footer :is(.attachment-action-short, .attachment-cancel-label) {
     display: none;
   }
 }
@@ -6158,6 +6182,9 @@ button svg,
   /* Use platform colors because high-contrast mode replaces the normal design palette. */
   .settings-dialog select {
     appearance: auto;
+  }
+  .attachment-modal #selected-attachments > li:focus-visible::before {
+    border-color: Highlight;
   }
   .preferences-dialog .settings-preference-row .settings-switch,
   .workspace-manager .workspace-exclusion-row .workspace-exclusion-switch,

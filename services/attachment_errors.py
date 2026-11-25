@@ -13,13 +13,15 @@ class AttachmentError(ValueError):
     """Describe a file-specific failure without exposing file contents or storage paths."""
 
     def __init__(
-        self, code: str, message: str, path: str, status_code: int = 400
+        self, code: str, message: str, path: str, status_code: int = 400,
+        *, source_index: int | None = None,
     ) -> None:
         """Keep stable client error codes alongside a readable explanation."""
         super().__init__(message)
         self.code = code
         self.path = path
         self.status_code = status_code
+        self.source_index = source_index
 
     def detail(self) -> dict:
         """Return safe structured error information for an HTTP response."""

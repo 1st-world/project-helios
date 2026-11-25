@@ -260,6 +260,8 @@ SSE의 `start`/최종 `done`에는 `run_id`가, `work_progress`에는 단계·�
 
 Workspace 참조는 `{"source":"workspace","path":"notes.txt"}`이며 검사 결과에는 해당 Workspace의 revision과 session ID도 포함됩니다. 두 출처는 파일 개수·총 바이트 수·형식 처리 정책을 공유합니다. 기존 `paths` 검사와 `attachment_files`·`workspace_file`·`workspace_files` 채팅 필드도 유지하며, 이 필드에는 Workspace 선택이 필요합니다.
 
+개별 파일에 대한 검사 오류는 `detail.source_index`를 포함할 수 있습니다. 검사 목록에서 0부터 시작하는 위치이며, 기존 `paths` 항목은 `attachment_sources`보다 먼저 셉니다.
+
 `GET /api/attachments/uploads`는 보존 중인 사본 목록과 존재 여부를, `GET /api/attachments/uploads/{id}`는 사용할 수 있는 사본의 메타데이터를 반환합니다. API 클라이언트도 작성 중인 선택을 보존하려면 `PUT /api/attachments/drafts/{UUID}`에 `{"attachment_ids":["<upload UUID>"]}`를 보내고 24시간 이내에 갱신합니다. 빈 목록은 해당 초안의 참조를 해제합니다. 선택적인 `released_attachment_ids`는 최초 등록이 서버에 도달하지 않은 제거 사본도 해제하며, 다른 소유자나 유지할 선택의 참조는 보호합니다. 참조 없는 새 업로드에는 24시간의 유예가 있으며, 해제된 사본은 더 이상 사용하지 않으면 백그라운드에서 정리합니다. 초안 갱신 응답은 해제 상태의 저장을 확인하며, 물리적 파일 삭제 완료를 기다리지 않습니다. `DELETE /api/attachments/uploads/{id}`는 참조 없는 사본만 명시적으로 삭제합니다. 대화·초안·요청·유효한 재시도에서 사용 중이면 `409`, 삭제·유실된 ID를 읽으면 `410`을 반환합니다. UI에는 재사용 보관 목록이 없습니다.
 
 채팅은 현재 사용자 메시지에 직접 선택한 참조를 저장합니다. 재생성에서 `attachment_sources`를 생략하면 대상 메시지의 참조를 복원하며, 명시적으로 `[]`를 보내면 성공 시 그 메시지의 첨부 참조를 비웁니다. 변경 참조는 재생성 성공 시 답변과 함께 저장됩니다. 기존 경로 필드의 재생성은 현재 요청의 선택을 사용합니다. 일회성 복구는 실패 요청에 선택된 첨부를 유지하며 해당 사본이 삭제되면 복구 자료도 폐기합니다. 이미지·PDF 바이트와 추출 본문은 대화 JSON에 복제하지 않습니다.
