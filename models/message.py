@@ -41,6 +41,7 @@ class Message:
     run_id: str | None = None
     attachment_sources: list[dict] = field(default_factory=list)
     reasoning_summary: list[dict] = field(default_factory=list)
+    client_message_id: str | None = None
 
     def to_dict(self) -> dict:
         """Serialize a message, omitting metadata that was not recorded."""
@@ -52,6 +53,8 @@ class Message:
         if self.attachment_sources:
             data["attachment_schema_version"] = ATTACHMENT_REFERENCE_VERSION
             data["attachment_sources"] = deepcopy(self.attachment_sources)
+        if self.client_message_id is not None:
+            data["client_message_id"] = self.client_message_id
         if self.reasoning_summary:
             if self.role != "assistant":
                 raise ValueError("Reasoning summaries require an assistant message.")
@@ -126,6 +129,12 @@ class Message:
             source.model_dump(mode="json", exclude_none=True)
             for source in ATTACHMENT_SOURCES.validate_python(sources)
         ]
+        client_message_id = data.get("client_message_id")
+        if client_message_id is not None and (
+            role != "user" or not isinstance(client_message_id, str)
+            or str(UUID(client_message_id)) != client_message_id
+        ):
+            raise ValueError("Invalid client message identifier.")
         return cls(
             role=role,
             content=content,
@@ -150,4 +159,5 @@ class Message:
             run_id=run_id,
             attachment_sources=sources,
             reasoning_summary=summary,
+            client_message_id=client_message_id,
         )

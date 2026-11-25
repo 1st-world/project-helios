@@ -454,6 +454,7 @@ class ConversationManager:
         run_id: str | None = None,
         attachment_sources: "list[dict] | None" = None,
         reasoning_summary: "list[dict] | None" = None,
+        client_message_id: str | None = None,
     ) -> Message:
         """Persist a new message and derive the initial title from the first user content."""
         message = Message(
@@ -479,6 +480,7 @@ class ConversationManager:
             run_id=run_id,
             attachment_sources=attachment_sources or [],
             reasoning_summary=reasoning_summary or [],
+            client_message_id=client_message_id,
         )
         title = conversation.title
         if role == "user" and conversation.title == "New conversation":

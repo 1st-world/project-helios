@@ -4,6 +4,7 @@ import { $, closeMobileSidebar, escapeHtml, nameInText, refreshIcons, setStatusM
 import { describeContextWarning, describeRequestError } from './chat-feedback.js';
 import { describeWorkRun } from './work-run-status.js';
 import { describeAttachmentNotes } from './attachments.js';
+import { createMessageAttachments } from './message-attachments.js';
 import { calendarDate, formatMessageTimestamp, getTimezone } from './timezone.js';
 import { createDisclosure } from './disclosure.js';
 import { showActionDialog } from './dialogs.js';
@@ -14,7 +15,7 @@ import { createConversationNotice } from './conversation-notice.js';
 import { createMemoryUpdates } from './memory-updates.js';
 import { describeResume, resumeBoundary, resumeSelection } from './work-resume.js';
 
-export function createChat({ getActiveProfileId, getModelSelection = () => ({}), onPausedModelChange = () => {}, prepareRequestProfile = async () => ({ profile_id: getActiveProfileId() }), selectModel, startModelDraft, adoptModel, refreshModelSelection, getAttachmentSelection, restoreAttachments, onAttachmentsSaved, getWorkspaceContext = () => ({}), selectWorkspace, startWorkspaceDraft, adoptWorkspace, onAttachmentMetadata, clearFocusFiles, onGeneratingChange, onConversationChange, openSettings, exploration }) {
+export function createChat({ getActiveProfileId, getModelSelection = () => ({}), onPausedModelChange = () => {}, prepareRequestProfile = async () => ({ profile_id: getActiveProfileId() }), selectModel, startModelDraft, adoptModel, refreshModelSelection, getAttachmentSelection, reuseAttachment, getWorkspaceContext = () => ({}), selectWorkspace, startWorkspaceDraft, adoptWorkspace, clearFocusFiles, onGeneratingChange, onConversationChange, openSettings, exploration }) {
   const state = {
     conversationId: null,
     conversationVersion: null,
@@ -33,6 +34,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
   const chat = $('#chat');
   const messageMetadata = new WeakMap();
+  const messageAttachments = new WeakMap();
   const responseFooters = new Map();
   const responseProgress = new Map();
   const responseSummaries = new Map();
@@ -169,7 +171,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       : !selection.ready || selection.available === false || !selection.profile?.is_configured ? 'Choose an available, configured model before resuming.'
       : 'Resume unavailable. Review or discard the saved run.';
     chat.querySelectorAll('[data-requires-resolved-work]').forEach(button => {
-      button.disabled = state.generating || Boolean(state.pausedRun);
+      button.disabled = optionsLocked;
     });
   }
 
@@ -363,6 +365,14 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     const timestamp = '<span class="message-timestamp" hidden></span>';
     el.innerHTML = `${avatar}<div class="message-body"><div class="message-text"></div><div class="message-footer"><div class="message-footer-main"><div class="message-actions">${role === 'user' ? timestamp : ''}<div class="message-action-buttons"></div></div></div></div></div>`;
     const textEl = el.querySelector('.message-text');
+    const attachments = role === 'user' ? createMessageAttachments({
+      onReuse: reuseAttachment,
+      isLocked: () => state.generating || state.conversationLoading || state.resumePreparing || Boolean(state.pausedRun)
+    }) : null;
+    if (attachments) {
+      messageAttachments.set(el, attachments);
+      textEl.before(attachments.el);
+    }
     let mounted = false;
     const footer = el.querySelector('.message-footer');
     const responseFooter = role === 'assistant' ? createResponseFooter(footer, { onResize() {
@@ -379,6 +389,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     const setMeta = (newMeta) => {
       const current = { ...messageMetadata.get(el), ...newMeta, ...newMeta.response_metadata };
       messageMetadata.set(el, current);
+      attachments?.setSources(current.attachment_sources, current.attachment_files, current.attachment_workspace);
       if (current.run_id) el.dataset.runId = current.run_id;
       if (role === 'assistant' && !current.run_id && Array.isArray(current.reasoning_summary) && (!mounted || el.isConnected)) {
         let summary = responseSummaries.get(el);
@@ -546,11 +557,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     selectModel?.(data.id, data);
     setPausedRun(data.id, data.paused_run);
     selectWorkspace?.(data.id, { ...data.workspace, available: data.workspace_available }, { preserveSelection: preserveScroll });
-    if (!preserveScroll) {
-      exploration?.resetChoice();
-      const latestUser = data.messages.findLast(message => message.role === 'user');
-      restoreAttachments(latestUser?.attachment_sources || []);
-    }
+    if (!preserveScroll) exploration?.resetChoice();
     const summaryStates = new Map();
     if (state.conversationId === id) {
       for (const [message, summary] of responseSummaries) {
@@ -566,12 +573,15 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     disposeMessageDisclosures();
     exploration?.prepareRender();
     chat.innerHTML = '';
+    const attachmentWorkspace = { ...data.workspace, available: data.workspace_available };
     const messageTargets = data.messages.map((message, index) => {
       const source = data.messages[index - 1];
       const regeneration = message.role === 'assistant' && source?.role === 'user'
         ? { userIndex: index - 1, content: source.content, hasFollowing: index < data.messages.length - 1 }
         : null;
-      const view = appendMessage(message.role, message.content, index, false, false, message, regeneration);
+      const meta = message.role === 'user'
+        ? { ...message, attachment_files: data.attachment_files, attachment_workspace: attachmentWorkspace } : message;
+      const view = appendMessage(message.role, message.content, index, false, false, meta, regeneration);
       const summary = responseSummaries.get(view.el);
       const summaryKey = message.run_id || message.reasoning_summary?.[0]?.call_id;
       if (summary && summaryStates.has(summaryKey)) summary.el.open = summaryStates.get(summaryKey);
@@ -657,7 +667,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     form.innerHTML = `
       <label for="message-edit-content">Edit message</label>
       <textarea id="message-edit-content" rows="5" aria-describedby="message-edit-help message-edit-error"></textarea>
-      <p id="message-edit-help">Saving removes all following messages and generates a new response using the current Tools selection. Enter saves and regenerates; Shift+Enter adds a new line.</p>
+      <p id="message-edit-help">Saving removes all following messages and generates a new response using this message’s attachments and the current Tools selection. Enter saves and regenerates; Shift+Enter adds a new line.</p>
       <p id="message-edit-error" role="alert" hidden></p>
       <div class="dialog-actions"><button type="button" class="quiet">Cancel</button><button type="submit" class="primary-btn">Save &amp; regenerate</button></div>
     `;
@@ -791,6 +801,12 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     let responseCompleted = false;
     let interrupted = false;
     let requestScope = {};
+    let submittedFiles = [];
+    let clientMessageId;
+    let receiptUncertain = false;
+    let sendFailedBeforeStart = false;
+    let attachmentTurnSaved = false;
+    const newTurn = options.regenerateMessageIndex == null && !options.recoveryId && !options.resumeRun;
     let reader = null;
     const summaryCalls = new Map();
     let workRunId = options.resumeRun?.id || null;
@@ -864,10 +880,14 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       controller.signal.throwIfAborted();
       if (requestViewVersion !== state.conversationLoadVersion) throw new DOMException('Conversation changed during preparation.', 'AbortError');
       const explorationContext = options.recoveryId || options.resumeRun ? {} : exploration?.selection() || {};
-      const attachmentSelection = options.recoveryId || options.resumeRun ? {} : await prepare(() => getAttachmentSelection({ regenerating: options.regenerateMessageIndex != null }));
+      if (newTurn) {
+        submittedFiles = await prepare(getAttachmentSelection);
+        if (submittedFiles.length) clientMessageId = crypto.randomUUID();
+      }
       controller.signal.throwIfAborted();
       if (requestViewVersion !== state.conversationLoadVersion) throw new DOMException('Conversation changed during preparation.', 'AbortError');
       requestSubmitted = true;
+      receiptUncertain = Boolean(clientMessageId);
       const response = await fetch(options.resumeRun ? `/api/work-runs/${encodeURIComponent(options.resumeRun.id)}/resume` : '/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -879,7 +899,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
           prompt: text,
           stream_preparation: true,
           conversation_id: requestConversationId,
-          ...attachmentSelection,
+          ...(newTurn ? { attachment_sources: submittedFiles.map(file => file.reference), client_message_id: clientMessageId } : {}),
           ...workspaceContext,
           ...explorationContext,
           profile_id: requestProfile?.profile_id,
@@ -892,6 +912,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         signal: controller.signal
       });
       if (!response.ok) {
+        receiptUncertain = false;
         const feedback = await readResponseError(response);
         if (feedback.code?.startsWith('conversation_profile_') || feedback.code?.startsWith('handoff_')) await refreshModelSelection?.(requestConversationId);
         throw Object.assign(new Error(feedback.message), { feedback });
@@ -932,8 +953,17 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
             requestStarted = true;
             requestFeedback.conversationId = event.conversation_id;
             requestFeedback.sourceCreatedAt = event.user_created_at || requestFeedback.sourceCreatedAt;
-            if (requestViewVersion === state.conversationLoadVersion) onStart(event, requestProfile);
-            if (event.user_created_at) user?.setMeta({ created_at: event.user_created_at });
+            if (requestViewVersion === state.conversationLoadVersion) {
+              onStart(event, requestProfile);
+              if (clientMessageId) {
+                attachmentTurnSaved = true;
+                clearFocusFiles();
+              }
+            }
+            const attachmentFiles = Object.fromEntries(submittedFiles.filter(file => file.reference.source === 'upload')
+              .map(file => [file.reference.attachment_id, { filename: file.path, size_bytes: file.size_bytes, available: true }]));
+            if (event.user_created_at) user?.setMeta({ created_at: event.user_created_at,
+              attachment_sources: submittedFiles.map(file => file.reference), attachment_files: attachmentFiles });
             if (user && Number.isInteger(event.user_index)) user.el.dataset.messageIndex = String(event.user_index);
           }
           if (event.type === 'done' && workRunId) {
@@ -945,9 +975,18 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
           });
           if (event.type === 'context_policy') contextPolicy = event;
           if (event.type === 'attachments' && Array.isArray(event.files)) {
-            onAttachmentMetadata(event.files);
             const notes = describeAttachmentNotes(event.files);
             if (notes) addRequestFeedback(requestFeedback, 'info', notes);
+          }
+          if (event.type === 'history_attachments' && (event.limited || event.unavailable)) {
+            const details = [];
+            if (event.limited) details.push(`${event.limited} reached the input or file limits.`);
+            if (event.unavailable) details.push(`${event.unavailable} could not be reopened as saved copies.`);
+            addRequestFeedback(requestFeedback, 'info', {
+              title: 'Earlier attachments skipped',
+              message: 'This reply may have only the conversation text for some earlier files.',
+              details,
+            });
           }
           if (event.type === 'context_warning') {
             addRequestFeedback(requestFeedback, 'warning', describeContextWarning(event, contextPolicy));
@@ -997,7 +1036,6 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
             responseSummaries.get(assistant.el)?.setProgress(null);
             assistant.el.querySelector('.message-text').setAttribute('aria-busy', 'false');
             assistant.el.hidden = false;
-            if (!options.recoveryId && !options.resumeRun) onAttachmentsSaved();
             if (event.created_at || event.response_metadata) assistant.setMeta({ created_at: event.created_at, response_metadata: event.response_metadata });
             onFinish();
           }
@@ -1009,9 +1047,9 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
             responseProgress.delete(assistant.el);
             disposeMessageDisclosures(assistant.el);
             assistant.el.remove();
-            if (!options.resumeRun) onAttachmentsSaved();
           }
           if (event.type === 'error') {
+            if (event.preparation_status) receiptUncertain = false;
             const status = event.preparation_status ? `HTTP ${event.preparation_status}` : '';
             const feedback = describeRequestError(event, 'Unable to generate a response.', status);
             throw Object.assign(new Error(feedback.message), { feedback, workRun: event.run_id ? { status: event.run_status, reason: event.code, failure: event } : null });
@@ -1040,10 +1078,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
           exploration?.progress({ type: 'cancel_requested', run_id: workRunId });
         }
       } else {
-        if (!requestStarted && !options.preserveDraft && requestViewVersion === state.conversationLoadVersion && state.conversationId === requestConversationId && !prompt.value) {
-          prompt.value = text;
-          autoResize();
-        }
+        sendFailedBeforeStart = !requestStarted;
         if ((error.workRun || workRunId) && exploration) {
           disposeMessageDisclosures(assistant.el);
           assistant.el.remove();
@@ -1071,7 +1106,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
           message: 'The stream disconnected, but the app could not confirm the saved stop request. Review this run’s saved state before continuing.',
           details: ['A saved paused checkpoint may still be available. Use Discard run to end it.'], actions: ['usage'] });
       }
-      if (interrupted) {
+      if (interrupted || (!requestStarted && receiptUncertain)) {
         try {
           const scope = new URLSearchParams();
           if (requestFeedback.conversationId) scope.set('conversation_id', requestFeedback.conversationId);
@@ -1104,7 +1139,21 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         } else {
           loadConversations();
         }
-        if (interrupted && isCurrent && (saved || requestViewVersion === state.conversationLoadVersion)) {
+        const committedTurn = !attachmentTurnSaved && clientMessageId
+          ? saved?.messages?.find(message => message.client_message_id === clientMessageId) : null;
+        if (committedTurn) {
+          // A disconnect can hide the start event after the user turn has committed.
+          attachmentTurnSaved = true;
+          requestFeedback.sourceCreatedAt = committedTurn.created_at;
+          clearFocusFiles();
+        }
+        const stillShowingTurn = isCurrent && (saved || requestViewVersion === state.conversationLoadVersion);
+        if (stillShowingTurn && (interrupted || sendFailedBeforeStart)
+          && !requestStarted && !attachmentTurnSaved && !options.preserveDraft && !prompt.value) {
+          prompt.value = text;
+          autoResize();
+        }
+        if (interrupted && stillShowingTurn) {
           const sourceIndex = saved?.messages?.findIndex(message => message.role === 'user' && message.created_at === requestFeedback.sourceCreatedAt) ?? -1;
           const sourceChanged = Boolean(saved && requestFeedback.sourceCreatedAt && sourceIndex < 0);
           const reply = sourceIndex >= 0 ? saved.messages[sourceIndex + 1] : null;
@@ -1133,10 +1182,6 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
               ],
               actions: ['question', 'usage'],
             });
-          }
-          if (!requestStarted && !options.preserveDraft && !prompt.value) {
-            prompt.value = text;
-            autoResize();
           }
         }
       } catch {
@@ -1229,7 +1274,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     if (!isCurrent()) return toast('The original question is no longer available in this conversation branch.', 'info');
     const replacesDraft = prompt.value.trim() && prompt.value !== source.content;
     if (!await showActionDialog({ title: 'Prepare a new request?',
-      description: 'Copy this question to the composer and select Explore project. Review the current Workspace, model, attachments and applied limits before sending. The saved attempt is not resumed, and nothing is sent until you press Send.'
+      description: 'Copy this question to the composer and select Explore project for a new request. You can reuse attachments from the original message. Review the composer and press Send when ready.'
         + (replacesDraft ? ' This replaces your current message draft.' : ''),
       confirmLabel: 'Prepare', danger: Boolean(replacesDraft) }) || !isCurrent()) return;
     if (!await exploration.selectForNextResponse(isCurrent) || !isCurrent()) return;
@@ -1246,7 +1291,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     if (!await showActionDialog({ title: 'Regenerate response?',
       description: (hasFollowing ? 'Once successful, the new response will replace this response and remove all following messages.'
         : 'Once successful, the new response will replace this response.')
-        + ' Uses the original attachments unless you changed the selection in Attach or removed a file from the composer.'
+        + ' Uses the attachments saved with the original message.'
         + ` ${exploration?.describeSelection() || 'Work tools are off for this response.'}`,
       confirmLabel: 'Regenerate', danger: hasFollowing })) return;
     if (state.generating || state.conversationId !== conversationId || state.conversationVersion !== version) return;
@@ -1311,6 +1356,15 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   return { init, newChat, forgetRemovedConversations, prepareExploration, resumeWorkRun, stopWorkRun, setPausedRun, updateComposerState, setUsageVisibility, setResponseUsageVisibility, renderUsageContent, usageFooter, isGenerating: () => state.generating,
-    setWorkspaceVersion(id, version) { if (id === state.conversationId && Number.isSafeInteger(version)) state.conversationVersion = version; }
+    setWorkspaceVersion(id, version, binding) {
+      if (id !== state.conversationId || !Number.isSafeInteger(version)) return;
+      state.conversationVersion = version;
+      for (const message of chat.querySelectorAll('.message.user')) {
+        const metadata = messageMetadata.get(message);
+        if (!metadata?.attachment_sources?.some(source => source.source === 'workspace')) continue;
+        metadata.attachment_workspace = binding;
+        messageAttachments.get(message)?.setSources(metadata.attachment_sources, metadata.attachment_files, binding);
+      }
+    }
   };
 }

@@ -154,9 +154,17 @@ The shared notice at the top of Attach files explains the host location and atta
 
 Use **Add files** beside the **Selected files** heading, then review and remove files in one list. The dialog grows with its content, and long selections scroll within the list area, like Profiles in Settings. **Selection check** shows guidance before checking. Use **Check files → Attach files** to review delivery and check results before applying. Cancel, the close X, backdrop clicks, and Escape ask before discarding unapplied selection changes. Add files becomes **Stop** during native selection. Use it or close Attach to cancel; dismissal waits for cancellation acknowledgement before checking unapplied changes. Cancelling or failing a new selection preserves the previous selection, and an incomplete new batch is rolled back. The check verifies local preparation, not model acceptance.
 
-Attachment copies remain included with new messages until removed. Later edits or moves of the source file and Workspace changes do not alter copies already added. Reopening a conversation restores its latest user message's attachment references. Regeneration uses that message's original attachments unless you applied a selection in Attach or removed a composer attachment; then it uses your changed selection. Changed selections are checked again, and failed regeneration preserves the previous reply and its saved references.
+Attachments belong to the message you send. Once Helios saves that message, the files appear on it and the next message starts with an empty attachment selection. If sending fails before the message is saved, the selection stays in the composer. Reopening the conversation shows its sent attachments on their messages. Later changes to the original file or Workspace leave those copies intact.
 
-Workspace path references in older conversations retain their original live-file behavior. Changing or disconnecting a folder removes only those path attachments. Restored stale references display **Unavailable**; a same-named file in another folder is never substituted. Select them again or remove them.
+While a message remains in the original history sent to the model, Helios can restore its UTF-8 text or extracted Office content from the local copy. The current question and its selected files take priority. Helios includes each older copy at most once, starting with the most recent messages, within the estimated input and local file limits. The reply notice identifies earlier attachments skipped because of limits or unavailable copies.
+
+When memory covers a message, later requests that use that summary carry the facts retained in the summary. The summary is built from the conversation text and saved work results. The sent files remain visible on their messages.
+
+Use **Use in next message** to send an earlier file explicitly, for example after summarization or to include an image or PDF. Helios opens **Attach files** with the same copy and keeps files already selected for the next message. You can add new files and check the combined selection. Editing and regenerating a sent message use its saved attachments and keep the next-message selection separate. If a saved copy is unavailable, you can attach the original again in a new message.
+
+Copies still referenced by saved messages, open drafts, or active or paused work are protected from removal in **Storage cleanup**. Sending the same copy again links both messages to that copy.
+
+Workspace path references in older conversations still point to the original Workspace connection. If that connection is unavailable or changed, the attachment is marked **Unavailable**. To use the file in a new message, choose it through **Add files**.
 
 | Format | Content sent to the model |
 | --- | --- |

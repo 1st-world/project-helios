@@ -18,6 +18,7 @@ from threading import RLock
 from time import monotonic, time
 from uuid import UUID, uuid4
 
+from models.attachment import is_upload_id
 from services.attachment_errors import AttachmentError, AttachmentReferencesUnavailableError
 from services.local_work import check_local_cancelled
 from services.project_access import directory_identity, is_link
@@ -182,6 +183,57 @@ class AttachmentStore:
                 for row in rows
             ]
 
+    def describe_copies(self, attachment_ids: set[str]) -> dict[str, dict]:
+        """Look up safe display metadata without reading file contents or changing the store."""
+        identities = {identity for identity in attachment_ids if is_upload_id(identity)}
+        unavailable = {
+            identity: {"filename": None, "size_bytes": None, "available": False}
+            for identity in identities
+        }
+        if not identities:
+            return unavailable
+        copies = {}
+        try:
+            with self._lock, self._existing_manifest(allow_legacy=True) as opened:
+                if opened is None:
+                    return unavailable
+                db, root, directory, manifest = opened
+                for batch in self._batches(identities):
+                    check_local_cancelled()
+                    placeholders = ",".join("?" for _ in batch)
+                    rows = db.execute(
+                        "SELECT id, filename, size_bytes, deleted FROM uploads "
+                        f"WHERE id IN ({placeholders})", batch,
+                    )
+                    for row in rows:
+                        check_local_cancelled()
+                        identity = row["id"]
+                        filename, size = row["filename"], row["size_bytes"]
+                        if (not isinstance(filename, str) or not isinstance(size, int)
+                                or size < 0 or row["deleted"] not in (0, 1)):
+                            continue
+                        try:
+                            self.validate_filename(filename)
+                        except AttachmentError:
+                            continue
+                        path = root / f"{identity}.blob"
+                        try:
+                            info = path.lstat() if not row["deleted"] else None
+                        except OSError:
+                            info = None
+                        copies[identity] = {
+                            "filename": filename,
+                            "size_bytes": size,
+                            "available": (
+                                info is not None and not is_link(info) and stat.S_ISREG(info.st_mode)
+                                and info.st_nlink == 1 and info.st_size == size
+                            ),
+                        }
+                self._require_manifest_identity(root, directory, manifest)
+        except (OSError, sqlite3.Error):
+            return unavailable
+        return unavailable | copies
+
     def validate_originals(self, attachment_ids: list[str]) -> None:
         """Verify retained originals before reusing an exact failed-request payload."""
         for identity in set(attachment_ids):
@@ -260,7 +312,7 @@ class AttachmentStore:
         db.execute("UPDATE uploads SET deleted=1 WHERE id=?", (identity,))
 
     @contextmanager
-    def _cleanup_manifest(self, *, writable: bool = False):
+    def _existing_manifest(self, *, writable: bool = False, allow_legacy: bool = False):
         """Open only an existing safe manifest without initializing or sweeping the store."""
         root = self.root.absolute()
         manifest = root / "manifest.sqlite3"
@@ -288,19 +340,19 @@ class AttachmentStore:
         mode = "rw" if writable else "ro"
         with closing(sqlite3.connect(manifest.as_uri() + f"?mode={mode}", uri=True)) as db:
             versions = db.execute("SELECT schema_version FROM store_metadata").fetchall()
-            if versions != [(self.SCHEMA_VERSION,)]:
+            if versions != [(self.SCHEMA_VERSION,)] and not (allow_legacy and versions == [("0.1",)]):
                 raise OSError("The attachment manifest requires initialization by this app version.")
             db.row_factory = sqlite3.Row
-            self._require_cleanup_identity(root, directory, info)
+            self._require_manifest_identity(root, directory, info)
             yield db, root, directory, info
 
     @staticmethod
-    def _require_cleanup_identity(root: Path, directory: tuple, manifest_info: os.stat_result) -> None:
+    def _require_manifest_identity(root: Path, directory: tuple, manifest_info: os.stat_result) -> None:
         """Verify the same ordinary directory and manifest still own the reviewed copies."""
         current = (root / "manifest.sqlite3").lstat()
         if (directory_identity(root) != directory or not os.path.samestat(manifest_info, current)
                 or is_link(current) or not stat.S_ISREG(current.st_mode) or current.st_nlink != 1):
-            raise OSError("Attachment storage changed during cleanup.")
+            raise OSError("Attachment storage changed while it was being accessed.")
 
     def _cleanup_item(
         self, db: sqlite3.Connection, path: Path, owner: tuple, row: sqlite3.Row,
@@ -330,7 +382,7 @@ class AttachmentStore:
 
     def review_cleanup(self, offset: int, limit: int) -> dict:
         """List only physically present, registered copies without writing the manifest."""
-        with self._lock, self._cleanup_manifest() as opened:
+        with self._lock, self._existing_manifest() as opened:
             if opened is None:
                 return {"items": [], "total": 0, "next_offset": None}
             db, root, directory, manifest = opened
@@ -348,13 +400,13 @@ class AttachmentStore:
             rows.sort(key=lambda row: (str(row["created_at"]), row["id"]))
             items = [self._cleanup_item(db, root / f"{row['id']}.blob", owner, row)
                      for row in rows[offset:offset + limit]]
-            self._require_cleanup_identity(root, directory, manifest)
+            self._require_manifest_identity(root, directory, manifest)
         next_offset = offset + len(items)
         return {"items": items, "total": len(rows), "next_offset": next_offset if next_offset < len(rows) else None}
 
     def remove_reviewed_copies(self, selections: list[tuple[str, str]]) -> dict:
         """Recheck ownership and file revisions under the same lock used by automatic cleanup."""
-        with self._lock, self._cleanup_manifest(writable=True) as opened:
+        with self._lock, self._existing_manifest(writable=True) as opened:
             if opened is None:
                 return {"items": [{"attachment_id": identity, "outcome": "missing"} for identity, _ in selections]}
             db, root, directory, manifest = opened
@@ -368,7 +420,7 @@ class AttachmentStore:
                 try:
                     with db:
                         db.execute("BEGIN IMMEDIATE")
-                        self._require_cleanup_identity(root, directory, manifest)
+                        self._require_manifest_identity(root, directory, manifest)
                         row = db.execute("SELECT * FROM uploads WHERE id=?", (identity,)).fetchone()
                         if row is None:
                             item.update(outcome="missing")
@@ -384,7 +436,7 @@ class AttachmentStore:
                         if current["revision"] != revision:
                             item.update(outcome="changed")
                             continue
-                        self._require_cleanup_identity(root, directory, manifest)
+                        self._require_manifest_identity(root, directory, manifest)
                         self._mark_deleted(db, identity)
                 except (OSError, sqlite3.Error):
                     logger.warning("Could not confirm removal of a managed attachment copy.", exc_info=True)

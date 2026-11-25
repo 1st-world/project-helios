@@ -691,6 +691,79 @@ body.sidebar-collapsed:not(.mobile-layout) .workspace-card:not(:disabled):hover 
   color: var(--text-main);
   text-align: left;
 }
+.message.user .message-attachments {
+  --message-attachment-row-height: 32px;
+  --message-attachment-row-gap: 4px;
+
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  justify-content: flex-end;
+  max-width: 100%;
+  max-height: calc(3 * var(--message-attachment-row-height) + 2 * var(--message-attachment-row-gap));
+  margin: 0 0 6px;
+  padding: 0;
+  overflow-y: auto;
+  gap: var(--message-attachment-row-gap);
+  list-style: none;
+}
+.message.user .message-attachments[hidden] {
+  display: none;
+}
+.message.user .message-attachment-chip {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: min(20rem, 100%);
+  min-height: var(--message-attachment-row-height);
+  padding: 2px 8px;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-surface-elevated);
+  color: var(--text-sub);
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-control);
+}
+.message.user .message-attachment-chip:has(> .message-attachment-reuse) {
+  padding-inline-end: 4px;
+}
+.message.user .message-attachment-chip > svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+.message.user .message-attachment-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.message.user .message-attachment-status {
+  color: var(--text-muted);
+  font-size: var(--font-size-caption);
+}
+.message.user .message-attachment-reuse {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 3px;
+  background: none;
+  color: var(--text-sub);
+}
+.message.user .message-attachment-reuse:hover:not(:disabled) {
+  background: var(--bg-element-hover);
+  color: var(--accent);
+}
+.message.user .message-attachment-reuse:focus-visible {
+  outline-offset: -2px;
+}
+.message.user .message-attachment-reuse:disabled {
+  opacity: 0.45;
+}
 .message.user.editing .message-body {
   width: 100%;
   max-width: 100%;
@@ -5683,7 +5756,8 @@ button svg,
 
 .message-action-btn svg,
 .conversation-action svg,
-.context-chip button svg {
+.context-chip button svg,
+.message-attachment-chip > .message-attachment-reuse > svg {
   width: 13px;
   height: 13px;
 }

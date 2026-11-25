@@ -80,7 +80,7 @@
             <button class="attachment-rail-nav" data-attachment-direction="1" type="button" aria-label="Scroll attachments right" title="Scroll attachments right" aria-controls="composer-attachments" hidden><i data-lucide="chevron-right" aria-hidden="true"></i></button>
           </div>
           <template id="file-chip-template">
-            <div class="context-chip file" title="Attachments are included with each message until removed">
+            <div class="context-chip file" title="Attached to the next message">
               <i data-lucide="file-text" aria-hidden="true"></i>
               <span class="file-chip-name"></span>
               <span class="chip-sub file-chip-source"></span>
@@ -294,7 +294,7 @@
         <div class="attachment-selection-guidance">
           <p id="attachment-selection-notice" class="field-hint" role="status" hidden></p>
           <p id="attachment-file-status" class="field-hint" role="status" hidden></p>
-          <p class="field-hint">Attached files are included with new messages until removed.</p>
+          <p class="field-hint">Files are attached to the next message. To use a sent copy again, select it from that message.</p>
         </div>
       </section>
       <section id="attachment-inspection" class="attachment-inspection" aria-labelledby="attachment-inspection-title">
@@ -313,7 +313,7 @@
     </div>
     <div id="attachment-help-selection" class="help-popover" popover="auto" role="note" tabindex="0" aria-labelledby="attachment-help-selection-title" hidden>
       <h4 id="attachment-help-selection-title">Selected files</h4>
-      <p>Supported attachment formats: UTF-8 text, PNG, JPEG, WebP, static GIF, PDF, DOCX, XLSX, and PPTX.</p>
+      <p>Supported attachment formats: UTF-8 text, PNG, JPEG, WebP, static GIF, PDF, DOCX, XLSX, and PPTX. Saved text attachments can follow their messages into later requests while those messages are in context.</p>
     </div>
     <div id="attachment-help-check" class="help-popover" popover="auto" role="note" tabindex="0" aria-labelledby="attachment-help-check-title" hidden>
       <h4 id="attachment-help-check-title">Selection check</h4>

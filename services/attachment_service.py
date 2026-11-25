@@ -125,7 +125,9 @@ class AttachmentService:
             WorkspaceAttachment(source="workspace", path=path) for path in paths
         ])
 
-    def prepare_sources(self, sources: list[AttachmentSource]) -> PreparedAttachments:
+    def prepare_sources(
+        self, sources: list[AttachmentSource], *, first_number: int = 1,
+    ) -> PreparedAttachments:
         """Resolve source permissions separately while sharing all parser and read limits."""
         upload_ids = [
             str(source.attachment_id) for source in sources if source.source == "upload"
@@ -136,12 +138,14 @@ class AttachmentService:
             )
         release = self.store.claim(upload_ids) if upload_ids else None
         try:
-            return self._prepare_sources(sources)
+            return self._prepare_sources(sources, first_number=first_number)
         finally:
             if release is not None:
                 release()
 
-    def _prepare_sources(self, sources: list[AttachmentSource]) -> PreparedAttachments:
+    def _prepare_sources(
+        self, sources: list[AttachmentSource], *, first_number: int = 1,
+    ) -> PreparedAttachments:
         """Prepare an all-or-nothing selection against one captured workspace identity."""
         result = PreparedAttachments()
         root = self.workspace.root
@@ -196,7 +200,7 @@ class AttachmentService:
                 parts, metadata, estimate = self._prepare_file(name, data)
                 metadata.update(source=source.source, reference=reference)
                 parts = self._file_content(
-                    len(result.metadata) + 1, name, source.source,
+                    len(result.metadata) + first_number, name, source.source,
                     metadata["delivery"], parts,
                 )
                 check_local_cancelled()

@@ -76,6 +76,7 @@ from services.folder_picker_service import (
     PickerReconnectingError,
 )
 from services.context_recovery import RecoveryError
+from services.history_attachments import replay_history_attachments
 from services.memory_service import (
     MemoryPolicyChangedError, MemoryPreparation,
 )
@@ -444,12 +445,17 @@ class ChatRequest(ContextRequestOptions):
     expected_conversation_version: int | None = Field(default=None, ge=0)
     recovery_id: UUID | None = None
     operation_id: UUID | None = None
+    client_message_id: UUID | None = None
 
     @model_validator(mode="after")
-    def validate_recovery_operation(self):
-        """Require an explicit operation identifier alongside a recovery receipt."""
+    def validate_operation(self):
+        """Require recovery identifiers together and reserve send receipts for new messages."""
         if (self.recovery_id is None) != (self.operation_id is None):
             raise ValueError("Recovery and operation identifiers must be supplied together.")
+        if self.client_message_id is not None and (
+            self.regenerate_message_index is not None or self.recovery_id is not None
+        ):
+            raise ValueError("A client message identifier requires a new message.")
         if self.explore_project and (
             self.workspace_revision is None or self.workspace_session_id is None
             or self.recovery_id is not None
@@ -917,6 +923,13 @@ async def get_conversation(conversation_id: str):
             message["run_id"], conversation_id,
         )
     workspace = runtime.conversation_workspaces.for_conversation(conversation)
+    attachment_ids = {
+        source["attachment_id"] for message in data["messages"]
+        for source in message.get("attachment_sources", []) if source["source"] == "upload"
+    }
+    data["attachment_files"] = (
+        await run_local(runtime.attachment_store.describe_copies, attachment_ids) if attachment_ids else {}
+    )
     data["workspace_available"] = await run_local(workspace.is_available)
     return data
 
@@ -1333,7 +1346,7 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                 message = runtime.conversation_manager.adopt_run_reply(
                     conversation, run_id, runtime.work_run_store,
                     expected_messages=request_messages,
-                    user_attachment_sources=saved.get("attachment_sources"),
+                    user_attachment_sources=saved.get("message_attachment_sources", saved.get("attachment_sources")),
                 )
                 background_tasks.add_task(
                     request_memory.compact_if_needed, conversation,
@@ -3288,9 +3301,13 @@ async def prepare_chat(
         if attachments.content else {}
     )
     exploration_tools = project_function_tools() if payload.explore_project else None
+    reply_progress = progress or MemoryPreparation(lambda: None)
+    replay = None
     try:
-        original_context = PromptBuilder(runtime.work_run_store, conversation.id).build(
-            [replace(message) for message in request_messages[:history_end]],
+        builder = PromptBuilder(runtime.work_run_store, conversation.id)
+        history = [replace(message) for message in request_messages[:history_end]]
+        original_context = builder.build(
+            history,
             user_prompt, workspace_context,
             attachment_content=attachments.content or None,
         )
@@ -3299,7 +3316,7 @@ async def prepare_chat(
                 conversation, user_prompt, workspace_context, profile_id,
                 history_end=history_end, summary_policy=request_memory_policy,
                 input_limit=policy.input_budget if policy.mode == "block" else None,
-                progress=progress,
+                progress=reply_progress,
                 **attachment_options,
             )
         else:
@@ -3313,13 +3330,35 @@ async def prepare_chat(
                 summary_policy=request_memory_policy,
                 preflight_mode=policy.mode if policy.input_budget is not None else "off",
                 input_limit=policy.input_budget,
-                progress=progress,
+                progress=reply_progress,
                 **({
                     "reply_tools": exploration_tools,
                     "reply_instructions_suffix": EXPLORATION_INSTRUCTIONS,
                 } if payload.explore_project else {}),
                 **attachment_options,
             )
+        prepared_with_memory = (instructions, input_messages) != original_context
+        if reply_progress.history_start is not None:
+            slots = builder.attachment_history_slots(
+                history[reply_progress.history_start:], input_messages,
+            )
+            if slots:
+                limits = [
+                    value for value in (
+                        policy.input_budget if policy.mode != "off" else None,
+                        policy.declared_model_input_limit,
+                        request_memory_policy.policy.get("capacity_input_limit") if data else None,
+                    ) if value is not None
+                ]
+                replay = await run_local(
+                    replay_history_attachments, instructions, input_messages, slots,
+                    request_attachments, attachments, min(limits, default=request_budget.input_limit),
+                    tools=exploration_tools,
+                    instructions_suffix=EXPLORATION_INSTRUCTIONS if payload.explore_project else "",
+                )
+                instructions, input_messages = replay.instructions, replay.inputs
+                if not prepared_with_memory:
+                    original_context = instructions, input_messages
     except ContextBudgetExceeded as exc:
         raise HTTPException(
             status_code=413,
@@ -3360,6 +3399,12 @@ async def prepare_chat(
             "message": "The one-time summary failed. No reply call was started; any summary usage remains recorded.",
         }) from None
 
+    using_original_context = False
+
+    def active_replay():
+        """Preserve the initially admitted suffix unless its memory selection is revoked."""
+        return None if using_original_context and prepared_with_memory else replay
+
     def assess_inputs(instructions, messages) -> dict:
         """Count enabled exploration definitions without changing ordinary chat estimates."""
         if payload.explore_project:
@@ -3370,7 +3415,6 @@ async def prepare_chat(
         )
 
     context_assessment = assess_inputs(instructions, input_messages)
-    using_original_context = False
 
     def current_inputs() -> tuple[str, list[dict]]:
         """Bypass revoked memory immediately before submitting an unsent reply."""
@@ -3395,9 +3439,12 @@ async def prepare_chat(
     if pinned_profile is not None and isinstance(request_ai, AIService):
         request_ai = request_ai.with_profile(pinned_profile, prepare_reply=current_inputs)
     await anyio.lowlevel.checkpoint()
+    if not runtime.conversation_manager.is_active(conversation) or conversation.messages is not request_messages:
+        raise HTTPException(status_code=409, detail="Conversation changed while preparing input. Please retry.")
     if payload.regenerate_message_index is None:
         user_message = runtime.conversation_manager.add_message(
             conversation, "user", user_prompt, attachment_sources=saved_attachment_sources,
+            client_message_id=str(payload.client_message_id) if payload.client_message_id else None,
         )
     else:
         user_message = conversation.messages[payload.regenerate_message_index]
@@ -3413,6 +3460,7 @@ async def prepare_chat(
         completed = False
         reported_assessment = None
         reported_memory_source = None
+        reported_history_attachments = None
         run_id = None
         memory_submitted = False
         reasoning_summaries = {}
@@ -3476,16 +3524,26 @@ async def prepare_chat(
 
         def policy_events():
             """Report the final estimate again if memory revocation changed the actual input."""
-            nonlocal reported_assessment, reported_memory_source
+            nonlocal reported_assessment, reported_memory_source, reported_history_attachments
             if using_original_context and reported_memory_source in {"saved_summary", "new_summary"}:
                 reported_memory_source = "original_history"
                 yield 'data: {"type":"memory_preparation","phase":"ready","source":"original_history"}\n\n'
+            selected = active_replay()
+            if selected is not None:
+                counts = (len(selected.references), selected.limited, selected.unavailable)
+                if counts != reported_history_attachments:
+                    reported_history_attachments = counts
+                    notice = {
+                        "type": "history_attachments", "included": counts[0],
+                        "limited": counts[1], "unavailable": counts[2],
+                    }
+                    yield f"data: {json.dumps(notice)}\n\n"
             if reported_assessment == context_assessment:
                 return
             changed = reported_assessment is not None
             reported_assessment = dict(context_assessment)
             if (
-                changed or attachments.metadata or context_assessment["warning"]
+                changed or attachments.metadata or (selected and selected.references) or context_assessment["warning"]
                 or payload.context_preflight_mode is not None
                 or payload.context_input_budget is not None
                 or payload.context_input_budget_mode is not None
@@ -3502,6 +3560,8 @@ async def prepare_chat(
         try:
             outgoing_instructions, outgoing_messages = current_inputs()
             if payload.explore_project:
+                selected = active_replay()
+                replayed_sources = selected.references if selected else []
                 source_user_index = (
                     payload.regenerate_message_index
                     if payload.regenerate_message_index is not None
@@ -3536,7 +3596,8 @@ async def prepare_chat(
                             "input_messages": outgoing_messages,
                             "memory_used": (outgoing_instructions, outgoing_messages) != original_context,
                             "visual_tokens": attachments.visual_tokens,
-                            "attachment_sources": saved_attachment_sources or [],
+                            "attachment_sources": (saved_attachment_sources or []) + replayed_sources,
+                            "message_attachment_sources": saved_attachment_sources,
                             "workspace_fingerprint": resume_workspace_fingerprint,
                             "selected_files": resume_selected_files,
                             "selected_files_fingerprint": resume_selected_fingerprint,

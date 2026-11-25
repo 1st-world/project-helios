@@ -79,6 +79,25 @@ class PromptBuilder:
                 items.append({"role": message.role, "content": message.content})
         return items
 
+    def attachment_history_slots(
+        self, history: list[Message], inputs: list[dict],
+    ) -> list[tuple[int, list[dict]]]:
+        """Locate eligible user messages in the original suffix of a prepared reply."""
+        if not any(message.role == "user" and message.attachment_sources for message in history):
+            return []
+        slots = []
+        position = len(inputs) - 1  # The final input is the current question.
+        for message in reversed(history):
+            position -= len(self._run_items(message)) if message.run_id else 1
+            if position < 0:
+                return []
+            if (
+                message.role == "user" and message.attachment_sources
+                and inputs[position] == {"role": "user", "content": message.content}
+            ):
+                slots.append((position, message.attachment_sources))
+        return slots
+
     def summary_messages(self, messages: list[Message]) -> list[Message]:
         """Render completed work as indivisible summary data without opaque reasoning."""
         result = []

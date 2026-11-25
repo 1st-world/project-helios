@@ -12,7 +12,7 @@ import { createWorkToolSettings } from './work-tool-settings.js';
 const workspace = createWorkspace({
   getActiveProfileId: () => profiles.getSelectedProfileId(),
   getModelContextSignature: () => profiles.getModelContextSignature(),
-  onWorkspaceSaved: (id, version) => chat.setWorkspaceVersion(id, version)
+  onWorkspaceSaved: (id, version, binding) => chat.setWorkspaceVersion(id, version, binding)
 });
 const profiles = createProfiles({ isGenerating: () => chat.isGenerating(), onModelContextChange: () => workspace.modelContextChanged(),
   onSelectionChange: () => chat.updateComposerState() });
@@ -43,13 +43,11 @@ const chat = createChat({
   adoptModel: profiles.adoptConversation,
   refreshModelSelection: profiles.refreshModelSelection,
   getAttachmentSelection: workspace.getAttachmentSelection,
-  restoreAttachments: workspace.restoreAttachments,
-  onAttachmentsSaved: workspace.markAttachmentsSaved,
+  reuseAttachment: workspace.openFileDialog,
   getWorkspaceContext: workspace.getWorkspaceContext,
   selectWorkspace: workspace.selectConversation,
   startWorkspaceDraft: workspace.startDraft,
   adoptWorkspace: workspace.adoptConversation,
-  onAttachmentMetadata: workspace.updateAttachmentMetadata,
   clearFocusFiles: workspace.clearFocusFiles,
   openSettings: profiles.openSettings,
   onConversationChange(id) { usage.selectConversation(id); },

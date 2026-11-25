@@ -35,10 +35,11 @@ class MemoryPolicyChangedError(RuntimeError):
 
 @dataclass
 class MemoryPreparation:
-    """Observe a foreground summary submission and track whether its result was selected."""
+    """Observe foreground summary work and record the selected original-history boundary."""
 
     on_summary_submit: Callable[[], None]
     selected_new_summary: bool = False
+    history_start: int | None = None
 
 
 @dataclass
@@ -696,6 +697,7 @@ class ConversationMemoryService:
                 raise SummaryUnavailableError("The one-time summary did not produce a smaller input within the recovery allowance. No reply call was started. Edit the input or choose another deployment.")
             if progress is not None:
                 progress.selected_new_summary = True
+                progress.history_start = cutoff
             return inputs
 
     async def prepare_context(
@@ -735,10 +737,11 @@ class ConversationMemoryService:
                 visual_tokens=visual_tokens, tools=reply_tools,
             )
 
-        def admit(inputs: tuple[str, list[dict]]) -> tuple[str, list[dict]]:
+        def admit(inputs: tuple[str, list[dict]], start: int) -> tuple[str, list[dict]]:
             """Reject estimated input only when the selected policy explicitly blocks it."""
             self._check_version(conversation, version)
             if not self.memory_use_is_current(snapshot):
+                start = 0
                 inputs = builder.build(
                     original_messages[:end], user_prompt, workspace_context,
                     attachment_content=attachment_content,
@@ -751,6 +754,8 @@ class ConversationMemoryService:
                     "The estimated input exceeds the selected preflight limit. "
                     "Increase the limit, reduce the input, or change the preflight mode."
                 )
+            if progress is not None:
+                progress.history_start = start
             return inputs
 
         if (
@@ -775,12 +780,16 @@ class ConversationMemoryService:
             not memory_policy["use_saved_summaries"]
             or not self.memory_use_is_current(snapshot)
         )
+        prepared_summary = "" if memory_disabled else conversation.memory_summary
+        prepared_start = 0 if memory_disabled else conversation.summarized_message_count
+        if not prepared_summary.strip() or not 0 < prepared_start <= end:
+            prepared_start = 0
         prepared = builder.build(
             original_messages[:end],
             user_prompt,
             workspace_context,
-            "" if memory_disabled else conversation.memory_summary,
-            0 if memory_disabled else conversation.summarized_message_count,
+            prepared_summary,
+            prepared_start,
             attachment_content=attachment_content,
         )
         trigger = memory_policy["trigger_tokens"]
@@ -792,18 +801,18 @@ class ConversationMemoryService:
             and len(self.turn_boundaries(original_messages[:end])) >= 2
         )
         if not automatic:
-            return admit(prepared)
+            return admit(prepared, prepared_start)
         estimated = reply_estimate(prepared)
         auto_needed = automatic and estimated > trigger
         # Requests that already fit can proceed while background memory is being generated.
         if not auto_needed:
-            return admit(prepared)
+            return admit(prepared, prepared_start)
         if (
             conversation.id in self._running
             and estimated <= memory_policy["summary_input_limit"]
             and (preflight_mode != "block" or estimated <= limit)
         ):
-            return admit(prepared)
+            return admit(prepared, prepared_start)
         async with self._exclusive(conversation.id):
             if original_messages is not conversation.messages:
                 raise ContextChangedError(
@@ -812,7 +821,7 @@ class ConversationMemoryService:
             version = conversation.version
             self._check_version(conversation, version)
             if not self.policy_is_current(snapshot):
-                return admit(prepared)
+                return admit(prepared, prepared_start)
             history = [replace(message) for message in original_messages[:end]]
             summary, start = (
                 conversation.memory_summary,
@@ -824,7 +833,7 @@ class ConversationMemoryService:
                 history, user_prompt, workspace_context, summary, start, attachment_content=attachment_content,
             )
             if reply_estimate(inputs) <= trigger:
-                return admit(inputs)
+                return admit(inputs, start)
             original_count = start
             estimate = reply_estimate(inputs)
             cutoff = self._automatic_cutoff(
@@ -833,7 +842,7 @@ class ConversationMemoryService:
                 blocking_limit=limit if preflight_mode == "block" else None,
             )
             if cutoff <= start:
-                return admit(inputs)
+                return admit(inputs, start)
             try:
                 candidate_summary = await self._summarize_prefix(
                     conversation, version, history, start, cutoff, summary,
@@ -841,17 +850,17 @@ class ConversationMemoryService:
                     progress,
                 )
             except MemoryPolicyChangedError:
-                return admit(inputs)
+                return admit(inputs, start)
             except ContextChangedError:
                 raise
             except (ContextBudgetExceeded, SummaryUnavailableError):
                 logger.warning("Automatic conversation summary deferred; retaining original request.")
                 self._check_version(conversation, version)
-                return admit(inputs)
+                return admit(inputs, start)
             except Exception as exc:
                 logger.error("Pre-flight conversation summary failed (error_type=%s)", type(exc).__name__)
                 self._check_version(conversation, version)
-                return admit(inputs)
+                return admit(inputs, start)
             candidate_inputs = builder.build(
                 history, user_prompt, workspace_context, candidate_summary, cutoff,
                 attachment_content=attachment_content,
@@ -862,8 +871,8 @@ class ConversationMemoryService:
                 logger.warning("Automatic conversation summary did not reduce input; retaining existing context.")
             self._check_version(conversation, version)
             if not self.policy_is_current(snapshot):
-                return admit(prepared)
-            admit(inputs)
+                return admit(prepared, prepared_start)
+            inputs = admit(inputs, start)
             if persist_memory and start > original_count:
                 if not self.conversation_manager.update_memory_if_version_matches(
                     conversation, summary, start, expected_version=version

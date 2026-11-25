@@ -1,4 +1,4 @@
-/* Coordinate workspace context and a single host-file attachment selection and restoration flow. */
+/* Coordinate workspace context and the attachment selection for the next message. */
 
 import { $, closeMobileSidebar, refreshIcons, setStatusMessage, toast } from './ui.js';
 import { createWorkspacePicker } from './workspace-picker.js';
@@ -37,8 +37,6 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     generating: false,
     fileDialogVersion: 0,
     workspaceRequest: 0,
-    selectionEdited: false,
-    restoreController: null,
     inspection: null,
     inspectionFeedback: null,
     inspectionController: null
@@ -144,11 +142,9 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     }
     document.dispatchEvent(new CustomEvent('workspace-change', { detail: { changed } }));
     if (changed) {
-      const hadWorkspaceFiles = state.attachments.some(file => file.reference.source === 'workspace');
       const removed = state.pendingFiles.filter(file => file.reference.source === 'workspace').length;
       state.attachments = state.attachments.filter(file => file.reference.source === 'upload');
       state.pendingFiles = state.pendingFiles.filter(file => file.reference.source === 'upload');
-      if (hadWorkspaceFiles) state.selectionEdited = true;
       if ($('#file-dialog').open && removed) {
         $('#attachment-selection-notice').hidden = false;
         setStatusMessage($('#attachment-selection-notice'), `Workspace changed. Removed ${removed} workspace file selection${removed === 1 ? '' : 's'}. Attachment copies are kept.`, 'warning');
@@ -306,7 +302,7 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
       chip.querySelector('i[data-lucide]').setAttribute('data-lucide', attachmentIcon(file.path, file.kind));
       chip.title = [file.path, attachmentSourceLabel(file), file.reference.attachment_id || '', attachmentSummary(file), ...attachmentWarnings(file),
         file.available === false ? file.reference.source === 'workspace' ? 'Workspace changed or unavailable. Select the file again or remove this attachment.'
-          : 'Original unavailable. Select the file again or remove this attachment.' : 'Included with each new message until removed.'].filter(Boolean).join('\n');
+          : 'Original unavailable. Select the file again or remove this attachment.' : 'Attached to the next message.'].filter(Boolean).join('\n');
       chip.dataset.unavailable = String(file.available === false);
       chip.querySelector('.file-chip-name').textContent = file.path;
       chip.querySelector('.file-chip-source').textContent = file.available === false ? 'Unavailable' : chip.dataset.source === 'workspace' ? 'Workspace' : 'Copy';
@@ -317,7 +313,6 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
       remove.setAttribute('aria-label', remove.title);
       remove.onclick = () => {
         if (state.generating) return;
-        state.selectionEdited = true;
         state.attachments = state.attachments.filter(item => attachmentKey(item) !== key);
         state.pendingFiles = state.pendingFiles.filter(item => attachmentKey(item) !== key);
         invalidateInspection();
@@ -336,47 +331,19 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
   }
 
   function clearFocusFiles() {
-    state.restoreController?.abort();
-    state.restoreController = null;
     filePicker.cancel();
     state.attachments = [];
     state.pendingFiles = [];
-    state.selectionEdited = false;
     invalidateInspection();
     renderAttachments();
     updateSelection();
   }
 
-  async function restoreAttachments(sources = []) {
-    clearFocusFiles();
-    const controller = new AbortController();
-    state.restoreController = controller;
-    state.attachments = sources.map(reference => reference.source === 'workspace'
-      ? { path: reference.path, reference, available: Boolean(state.workspaceRoot) && state.workspaceAvailable
-          && reference.workspace_revision === state.workspaceRevision && reference.workspace_session_id === state.workspaceSessionId }
-      : { path: `Uploaded file (${reference.attachment_id.slice(0, 8)})`, reference });
-    state.pendingFiles = [...state.attachments];
-    renderAttachments();
-    updateSelection();
-    await Promise.all(state.attachments.filter(file => file.reference.source === 'upload').map(async file => {
-      try {
-        const response = await fetch(`/api/attachments/uploads/${file.reference.attachment_id}`, { signal: controller.signal });
-        const data = await response.json();
-        if (state.restoreController !== controller || controller.signal.aborted) return;
-        if (response.ok) Object.assign(file, { path: data.filename, size_bytes: data.size_bytes, created_at: data.created_at, available: true });
-        else if (response.status === 410) file.available = false;
-      } catch (error) {
-        if (error.name === 'AbortError') return;
-      }
-      if (state.restoreController === controller) { renderAttachments(); updateSelection(); }
-    }));
-  }
-
-  async function getAttachmentSelection({ regenerating = false } = {}) {
+  async function getAttachmentSelection() {
+    if (!state.attachments.length) return [];
     await attachmentDrafts.flush();
-    if (regenerating && !state.selectionEdited) return {};
     if (state.attachments.some(file => file.available === false)) throw new Error('Some attachments are unavailable. Select them again or remove them before sending.');
-    return { attachment_sources: state.attachments.map(file => ({ ...file.reference })) };
+    return [...state.attachments];
   }
 
   async function openWorkspaceDialog() {
@@ -404,19 +371,23 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     });
   }
 
-  async function openFileDialog() {
+  async function openFileDialog(savedFile = null) {
+    if (state.generating || $('#file-dialog').open) return;
     ++state.fileDialogVersion;
     filePicker.cancel();
     invalidateInspection();
     closeMobileSidebar();
     state.pendingFiles = [...state.attachments];
+    if (savedFile && !state.pendingFiles.some(file => attachmentKey(file) === attachmentKey(savedFile))) {
+      state.pendingFiles.push(savedFile);
+    }
     state.visiblePending = selectionPageSize;
     filePicker.clearStatus();
     $('#attachment-selection-notice').hidden = true;
     $('#file-dialog').showModal();
     $('.attachment-body').scrollTop = 0;
     updateSelection();
-    $('#choose-attachment-files').focus();
+    $(savedFile ? '#attach-selected-file' : '#choose-attachment-files').focus();
     await loadWorkspace();
   }
 
@@ -648,7 +619,7 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
         throw new Error(feedback.message);
       }
       applyWorkspace(data);
-      onWorkspaceSaved?.(state.conversationId, data.conversation_version);
+      onWorkspaceSaved?.(state.conversationId, data.conversation_version, data);
       $('#workspace-dialog').close();
       toast(path === null ? 'Workspace disconnected.' : 'Workspace updated.', 'success');
     } catch (error) {
@@ -745,23 +716,12 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     setStatusMessage(status, message, policy.blocked ? 'error' : policy.warning ? 'warning' : 'success');
   }
 
-  function updateAttachmentMetadata(files) {
-    if (!Array.isArray(files)) return;
-    for (const metadata of files) {
-      const file = state.attachments.find(item => metadata.reference ? attachmentKey(item) === attachmentKey(metadata)
-        : item.reference.source === 'workspace' && item.path === metadata.path);
-      if (file) Object.assign(file, metadata);
-    }
-    renderAttachments();
-  }
-
   async function checkOrApplySelection() {
     const files = [...state.pendingFiles];
     if (state.attachingFile || state.generating || (!files.length && !state.attachments.length) || filePicker.isPicking()) return;
     filePicker.clearNotice();
     if (!files.length || (inspectionIsCurrent() && !state.inspection.data.context_policy.blocked)) {
       state.attachments = files.length ? state.inspection.data.files.map((file, index) => ({ ...files[index], ...file })) : [];
-      state.selectionEdited = true;
       renderAttachments();
       $('#file-dialog').close();
       $('#prompt').focus();
@@ -888,15 +848,14 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
       const path = pathInput.value.trim();
       if (path && (checkedPath === path || pathValidation.showErrors())) await changeWorkspace(path);
     };
-    $('#load-file').onclick = openFileDialog;
+    $('#load-file').onclick = () => openFileDialog();
     picker.init();
   }
 
   return {
     init, load: loadWorkspace, startDraft, selectConversation, adoptConversation, clearFocusFiles, setGenerating, beforeDialogClose, beforeAttachmentDialogClose, chooseWorkspace,
-    restorePicker: picker.restore, getAttachmentSelection, restoreAttachments, getWorkspaceContext, updateAttachmentMetadata,
+    restorePicker: picker.restore, getAttachmentSelection, openFileDialog, getWorkspaceContext,
     getWorkspaceInfo() { return { root: state.workspaceRoot, revision: state.workspaceRevision, sessionId: state.workspaceSessionId }; },
-    modelContextChanged() { invalidateInspection(); updateSelection(); },
-    markAttachmentsSaved() { state.selectionEdited = false; }
+    modelContextChanged() { invalidateInspection(); updateSelection(); }
   };
 }
