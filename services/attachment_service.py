@@ -16,13 +16,13 @@ from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
 from PIL import Image
-from pptx import Presentation
 from pypdf import PdfReader
 
 from models.app_settings import DEFAULT_APP_SETTINGS
 from models.attachment import AttachmentSource, WorkspaceAttachment
 from services.attachment_docx import word_sections
 from services.attachment_errors import AttachmentError
+from services.attachment_pptx import presentation_sections
 from services.attachment_store import AttachmentStore, StagedUpload
 from services.attachment_xlsx import spreadsheet_sections
 from services.bounded_io import read_bounded
@@ -298,10 +298,8 @@ class AttachmentService:
                     notes = ["Images and page formatting are omitted."]
                     sections = word_sections(data)
                 else:
-                    notes = [
-                        "Only document text, tables, and cell formulas are included; embedded images, charts, and formatting are omitted."
-                    ]
-                    sections = self._presentation(data)
+                    notes = ["Slide visuals are omitted. Chart values come from the saved presentation."]
+                    sections = presentation_sections(data, notes)
                 text = self._bounded_text(path, sections)
                 metadata.update(kind=extension[1:], delivery="extracted_text", warnings=notes)
                 if not text.strip():
@@ -538,29 +536,3 @@ class AttachmentService:
                 "File is not a valid Office document.",
                 path,
             ) from exc
-
-    @staticmethod
-    def _presentation(data: bytes) -> Generator[str, None, None]:
-        """Extract slide text, tables, grouped shapes, and existing speaker notes."""
-        presentation = Presentation(BytesIO(data))
-
-        def shape_text(shapes) -> Generator[str, None, None]:
-            """Visit nested groups while preserving the slide's shape order."""
-            for shape in shapes:
-                check_local_cancelled()
-                if hasattr(shape, "shapes"):
-                    yield from shape_text(shape.shapes)
-                if shape.has_text_frame:
-                    yield shape.text_frame.text
-                if shape.has_table:
-                    yield from (
-                        "\t".join(cell.text for cell in row.cells)
-                        for row in shape.table.rows
-                    )
-
-        for number, slide in enumerate(presentation.slides, 1):
-            check_local_cancelled()
-            yield f"Slide: {number}"
-            yield from shape_text(slide.shapes)
-            if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
-                yield "Notes: " + slide.notes_slide.notes_text_frame.text

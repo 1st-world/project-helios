@@ -173,9 +173,9 @@ Workspace path references in older conversations still point to the original Wor
 | PDF | Original file input after local structure and page checks. Local text extraction is not required. |
 | DOCX | Text in body order, with heading levels, list nesting, and table cell positions. Saved headers and footers are labeled separately. |
 | XLSX | Stored cells by sheet and address. Formula cells include the expression and any saved result or spreadsheet error. |
-| PPTX | Text, tables, grouped shapes, and existing speaker notes from slides. |
+| PPTX | Slide text, tables, grouped shapes, speaker notes, picture alt text, and saved chart data. |
 
-Office attachments omit embedded images, charts, and formatting. Provide a PDF or image when visual content is needed. Encrypted documents and unsupported binary formats are rejected. The actual deployment determines image and PDF support.
+Office extraction reads text and saved data. Provide a PDF or image for visual content or layout. Encrypted documents and unsupported binary formats are rejected. The actual deployment determines image and PDF support.
 
 Helios reads XLSX formula results as saved workbook data that may be out of date. The attachment check reports how many formula cells have missing results or saved errors. The cell limit applies to stored cells and skips empty rectangular gaps.
 
