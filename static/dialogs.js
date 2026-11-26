@@ -50,7 +50,9 @@ export function showActionDialog({ title, description, confirmLabel, cancelLabel
   dialog.querySelector('h2').textContent = title;
   dialog.querySelector('#action-dialog-description').textContent = description;
   cancel.textContent = cancelLabel;
+  cancel.title = cancelLabel;
   confirm.textContent = confirmLabel;
+  confirm.title = confirmLabel;
   confirm.className = danger ? 'danger-btn' : 'primary-btn';
   if (field) {
     dialog.querySelector('.action-dialog-field').hidden = false;
@@ -72,6 +74,7 @@ export function showActionDialog({ title, description, confirmLabel, cancelLabel
     form.setAttribute('aria-busy', String(value));
     input.disabled = cancel.disabled = confirm.disabled = value;
     confirm.textContent = value ? 'Working...' : confirmLabel;
+    confirm.title = confirm.textContent;
   }
 
   function dismiss() {

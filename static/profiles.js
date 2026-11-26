@@ -98,15 +98,19 @@ export function createProfiles({ isGenerating, onModelContextChange = () => {}, 
     const status = $('#profile-settings-status');
     setStatusMessage(status, state.feedback?.message || '', state.feedback?.type, settingsRegistryNamePattern);
     status.dataset.state = state.feedback?.type || 'idle';
-    $('#save-profile-btn').disabled = state.saving || state.defaultSaving || !dirty;
+    const save = $('#save-profile-btn');
+    const saveName = state.saving ? 'Saving changes' : 'Save changes';
+    save.disabled = state.saving || state.defaultSaving || !dirty;
     $('#delete-profile-btn').disabled = state.saving || state.defaultSaving;
     $('#discard-profile-edit').disabled = state.saving || !dirty;
     $('#discard-profile-edit').title = state.editingProfileId
       ? 'Restore the last saved values for this profile'
       : 'Restore the new profile form';
     $('#save-profile-label').textContent = state.saving ? 'Saving...' : 'Save changes';
-    $('#save-profile-btn').setAttribute('aria-busy', String(state.saving));
-    $('#save-profile-btn').setAttribute('aria-label', state.saving ? 'Saving changes' : 'Save changes');
+    save.querySelector('.dialog-action-short').textContent = state.saving ? 'Saving' : 'Save';
+    save.setAttribute('aria-busy', String(state.saving));
+    save.setAttribute('aria-label', saveName);
+    save.title = state.saving ? saveName : 'Save changes to this profile';
     renderCatalogFeedback();
   }
 

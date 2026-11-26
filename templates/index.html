@@ -149,7 +149,7 @@
   </div>
 
   <dialog id="work-tools-settings-dialog" class="settings-dialog work-tools-settings" aria-labelledby="work-tools-settings-title">
-    <div class="dialog-heading"><div><i data-lucide="tool-case" aria-hidden="true"></i><h2 id="work-tools-settings-title">Work tools</h2></div><button class="dialog-close" type="button" data-close-dialog="work-tools-settings-dialog" aria-label="Close Work tools settings"><i data-lucide="x" aria-hidden="true"></i></button></div>
+    <div class="dialog-heading"><div><i data-lucide="tool-case" aria-hidden="true"></i><h2 id="work-tools-settings-title">Work tools</h2></div><button class="dialog-close" type="button" data-close-dialog="work-tools-settings-dialog" aria-label="Close Work tools settings" title="Close Work tools settings"><i data-lucide="x" aria-hidden="true"></i></button></div>
     <form id="work-tools-settings-form" class="work-tools-settings-form" novalidate>
       <div class="work-tools-settings-body">
         <div class="info-callout"><i data-lucide="info" aria-hidden="true"></i><p>Choose tools separately for each response. Applying settings does not turn tools on.</p></div>
@@ -174,7 +174,15 @@
           </div>
         </section>
       </div>
-      <div class="work-tools-settings-footer"><p id="work-tools-settings-status" class="field-hint" role="status"></p><div class="dialog-actions"><button class="quiet" type="button" data-close-dialog="work-tools-settings-dialog"><i data-lucide="x" aria-hidden="true"></i><span>Cancel</span></button><button id="apply-work-tools-settings" class="primary-btn" type="submit"><i data-lucide="check" aria-hidden="true"></i><span>Apply</span></button></div></div>
+      <div class="dialog-footer work-tools-settings-footer">
+        <p id="work-tools-settings-status" class="dialog-footer-status" role="status"></p>
+        <div class="dialog-actions">
+          <div class="dialog-actions-right">
+            <button class="quiet" type="button" data-close-dialog="work-tools-settings-dialog" aria-label="Cancel" title="Cancel"><i data-lucide="x" aria-hidden="true"></i><span class="dialog-action-label">Cancel</span></button>
+            <button id="apply-work-tools-settings" class="primary-btn" type="submit" aria-label="Apply Work tools settings" title="Apply Work tools settings"><i data-lucide="check" aria-hidden="true"></i><span class="dialog-action-label">Apply</span></button>
+          </div>
+        </div>
+      </div>
     </form>
     <div id="work-tools-help-limits" class="help-popover" popover="auto" role="note" tabindex="0" aria-labelledby="work-tools-help-limits-title" hidden>
       <h4 id="work-tools-help-limits-title">Run limits &amp; targets</h4>
@@ -189,7 +197,7 @@
   </dialog>
 
   <dialog id="exploration-evidence-dialog" class="settings-dialog exploration-evidence" aria-labelledby="exploration-evidence-title">
-    <div class="dialog-heading"><div><i data-lucide="file-text" aria-hidden="true"></i><h2 id="exploration-evidence-title">Saved result</h2></div><button class="dialog-close" type="button" data-close-dialog="exploration-evidence-dialog" aria-label="Close saved result"><i data-lucide="x"></i></button></div>
+    <div class="dialog-heading"><div><i data-lucide="file-text" aria-hidden="true"></i><h2 id="exploration-evidence-title">Saved result</h2></div><button class="dialog-close" type="button" data-close-dialog="exploration-evidence-dialog" aria-label="Close saved result" title="Close saved result"><i data-lucide="x" aria-hidden="true"></i></button></div>
     <div class="info-callout"><i data-lucide="info" aria-hidden="true"></i><p>This result was saved with the run. Opening it does not run the tool again or reread current files.</p></div>
     <div id="exploration-evidence-content"></div>
   </dialog>
@@ -197,7 +205,7 @@
   <dialog id="workspace-dialog" class="settings-dialog workspace-modal workspace-manager" aria-labelledby="workspace-title">
     <div class="dialog-heading">
       <div><i data-lucide="folder"></i><h2 id="workspace-title">Workspace</h2></div>
-      <button class="dialog-close" type="button" data-close-dialog="workspace-dialog" aria-label="Close"><i data-lucide="x"></i></button>
+      <button class="dialog-close" type="button" data-close-dialog="workspace-dialog" aria-label="Close Workspace" title="Close Workspace"><i data-lucide="x" aria-hidden="true"></i></button>
     </div>
     <form id="workspace-form" class="workspace-form" novalidate>
       <div class="workspace-body">
@@ -208,7 +216,7 @@
         <section class="workspace-group" aria-labelledby="workspace-folder-title">
           <div class="workspace-group-heading">
             <h3 id="workspace-folder-title">Workspace folder</h3>
-            <button id="browse-workspace-btn" class="quiet-btn" type="button"><i id="workspace-picker-browse-icon" data-lucide="folder-open" aria-hidden="true"></i><i id="workspace-picker-stop-icon" data-lucide="square" aria-hidden="true" hidden></i><span id="workspace-picker-label">Browse</span></button>
+            <button id="browse-workspace-btn" class="quiet-btn" type="button" aria-label="Browse for a workspace folder" title="Browse for a workspace folder"><i id="workspace-picker-browse-icon" data-lucide="folder-open" aria-hidden="true"></i><i id="workspace-picker-stop-icon" data-lucide="square" aria-hidden="true" hidden></i><span id="workspace-picker-label">Browse</span></button>
           </div>
           <div class="workspace-group-body" data-field-control>
             <label for="workspace-path-input">Folder path</label>
@@ -248,13 +256,13 @@
           </div>
         </section>
       </div>
-      <div class="workspace-footer">
-        <p id="workspace-status" role="status"></p>
+      <div class="dialog-footer workspace-footer">
+        <p id="workspace-status" class="dialog-footer-status" role="status"></p>
         <div class="dialog-actions">
-          <button id="disconnect-workspace" class="danger-btn workspace-leading-action" type="button" title="Disconnect this conversation's workspace" aria-label="Disconnect workspace" disabled><i data-lucide="unplug" aria-hidden="true"></i><span class="workspace-action-label">Disconnect</span></button>
+          <button id="disconnect-workspace" class="danger-btn" type="button" title="Disconnect this conversation's workspace" aria-label="Disconnect workspace" disabled><i data-lucide="unplug" aria-hidden="true"></i><span class="dialog-action-label">Disconnect</span></button>
           <div class="dialog-actions-right">
-            <button class="quiet" type="button" data-close-dialog="workspace-dialog"><i data-lucide="x" aria-hidden="true"></i><span>Cancel</span></button>
-            <button id="apply-workspace" class="primary-btn" type="submit" disabled><i data-lucide="check" aria-hidden="true"></i><span>Apply</span></button>
+            <button class="quiet" type="button" data-close-dialog="workspace-dialog" title="Cancel" aria-label="Cancel"><i data-lucide="x" aria-hidden="true"></i><span class="dialog-action-label">Cancel</span></button>
+            <button id="apply-workspace" class="primary-btn" type="submit" title="Apply workspace changes" aria-label="Apply workspace changes" disabled><i data-lucide="check" aria-hidden="true"></i><span class="dialog-action-label">Apply</span></button>
           </div>
         </div>
       </div>
@@ -273,7 +281,7 @@
   <dialog id="file-dialog" class="settings-dialog attachment-modal" aria-labelledby="file-dialog-title">
     <div class="dialog-heading">
       <div><i data-lucide="paperclip"></i><h2 id="file-dialog-title">Attach files</h2></div>
-      <button class="dialog-close" type="button" data-close-dialog="file-dialog" aria-label="Close"><i data-lucide="x"></i></button>
+      <button class="dialog-close" type="button" data-close-dialog="file-dialog" aria-label="Close Attach files" title="Close Attach files"><i data-lucide="x" aria-hidden="true"></i></button>
     </div>
     <div class="attachment-body">
       <div class="info-callout">
@@ -283,7 +291,7 @@
       <section class="attachment-selection" aria-labelledby="attachment-selection-title">
         <div class="attachment-group-heading">
           <div class="dialog-section-title"><h3 id="attachment-selection-title">Selected files</h3><button class="help-popover-trigger" type="button" popovertarget="attachment-help-selection" aria-controls="attachment-help-selection" aria-expanded="false" aria-label="About selected files" title="About selected files"><i data-lucide="info" aria-hidden="true"></i></button></div>
-          <button id="choose-attachment-files" class="quiet-btn" type="button"><i id="attachment-picker-add-icon" data-lucide="plus" aria-hidden="true"></i><i id="attachment-picker-stop-icon" data-lucide="square" aria-hidden="true" hidden></i><span id="attachment-picker-label">Add files</span></button>
+          <button id="choose-attachment-files" class="quiet-btn" type="button" aria-label="Add files" title="Add files"><i id="attachment-picker-add-icon" data-lucide="plus" aria-hidden="true"></i><i id="attachment-picker-stop-icon" data-lucide="square" aria-hidden="true" hidden></i><span id="attachment-picker-label">Add files</span></button>
         </div>
         <div class="attachment-group-body">
           <div class="attachment-selection-body">
@@ -300,12 +308,12 @@
         <p class="attachment-status-secondary" hidden></p>
       </div>
     </div>
-    <div class="file-dialog-footer">
+    <div class="dialog-footer file-dialog-footer">
       <div class="dialog-actions file-dialog-actions">
         <span id="selected-file-label" class="field-hint" role="status" hidden><span id="selected-file-count"></span><span class="attachment-count-suffix"> selected</span></span>
         <div class="dialog-actions-right">
-          <button class="quiet" type="button" data-close-dialog="file-dialog" aria-label="Cancel" title="Cancel"><i data-lucide="x" aria-hidden="true"></i><span class="attachment-cancel-label">Cancel</span></button>
-          <button id="attach-selected-file" class="primary-btn" type="button" aria-label="Attach files" title="Attach files" disabled><i data-lucide="check" aria-hidden="true"></i><span id="attach-selected-file-label" class="attachment-action-label">Attach files</span><span id="attach-selected-file-short" class="attachment-action-short" aria-hidden="true">Attach</span></button>
+          <button class="quiet" type="button" data-close-dialog="file-dialog" aria-label="Cancel" title="Cancel"><i data-lucide="x" aria-hidden="true"></i><span class="dialog-action-label">Cancel</span></button>
+          <button id="attach-selected-file" class="primary-btn" type="button" aria-label="Attach files" title="Attach files" disabled><i data-lucide="check" aria-hidden="true"></i><span id="attach-selected-file-label" class="dialog-action-label">Attach files</span><span id="attach-selected-file-short" class="dialog-action-short" aria-hidden="true">Attach</span></button>
         </div>
       </div>
     </div>
@@ -323,7 +331,7 @@
         <i data-lucide="settings-2"></i>
         <h2 id="settings-title">Settings</h2>
       </div>
-      <button class="dialog-close" type="button" data-close-dialog="settings-dialog" aria-label="Close"><i data-lucide="x"></i></button>
+      <button class="dialog-close" type="button" data-close-dialog="settings-dialog" aria-label="Close Settings" title="Close Settings"><i data-lucide="x" aria-hidden="true"></i></button>
     </div>
 
     <div class="settings-tabs" role="tablist" aria-label="Settings categories">
@@ -664,13 +672,13 @@
             </div>
           </details>
         </div>
-        <div class="settings-editor-footer">
-          <p id="app-settings-status" class="settings-editor-status" role="status"></p>
+        <div class="dialog-footer settings-editor-footer">
+          <p id="app-settings-status" class="dialog-footer-status" role="status"></p>
           <div class="dialog-actions">
-            <button id="restore-app-defaults" class="quiet settings-leading-action" type="button" title="Restore initial app values for this tab" aria-label="Restore defaults" disabled><i data-lucide="rotate-ccw" aria-hidden="true"></i><span class="settings-action-label">Restore defaults</span></button>
+            <button id="restore-app-defaults" class="quiet" type="button" title="Restore initial app values for this tab" aria-label="Restore defaults" disabled><i data-lucide="rotate-ccw" aria-hidden="true"></i><span class="dialog-action-label">Restore defaults</span><span class="dialog-action-short" aria-hidden="true">Defaults</span></button>
             <div class="dialog-actions-right">
-              <button id="discard-app-settings" class="quiet" type="button" title="Restore the last saved values for this tab" aria-label="Discard changes" disabled><i data-lucide="undo-2" aria-hidden="true"></i><span class="settings-action-label">Discard changes</span><span class="settings-action-short" aria-hidden="true">Discard</span></button>
-              <button id="save-app-settings" class="primary-btn" type="submit" title="Save context and attachment changes" aria-label="Save changes" disabled><i data-lucide="save" aria-hidden="true"></i><span id="save-app-settings-label" class="settings-action-label">Save changes</span><span class="settings-action-short" aria-hidden="true">Save</span></button>
+              <button id="discard-app-settings" class="quiet" type="button" title="Restore the last saved values for this tab" aria-label="Discard changes" disabled><i data-lucide="undo-2" aria-hidden="true"></i><span class="dialog-action-label">Discard changes</span><span class="dialog-action-short" aria-hidden="true">Discard</span></button>
+              <button id="save-app-settings" class="primary-btn" type="submit" title="Save context and attachment changes" aria-label="Save changes" disabled><i data-lucide="save" aria-hidden="true"></i><span id="save-app-settings-label" class="dialog-action-label">Save changes</span><span class="dialog-action-short" aria-hidden="true">Save</span></button>
             </div>
           </div>
         </div>
@@ -876,13 +884,13 @@
             </div>
           </section>
         </div>
-        <div class="settings-editor-footer">
-          <p id="profile-settings-status" class="settings-editor-status" role="status"></p>
+        <div class="dialog-footer settings-editor-footer">
+          <p id="profile-settings-status" class="dialog-footer-status" role="status"></p>
           <div class="dialog-actions">
-            <button id="delete-profile-btn" class="danger-btn settings-leading-action hidden" type="button" title="Delete the selected profile" aria-label="Delete"><i data-lucide="trash-2" aria-hidden="true"></i><span class="settings-action-label">Delete</span></button>
+            <button id="delete-profile-btn" class="danger-btn hidden" type="button" title="Delete the selected profile" aria-label="Delete profile"><i data-lucide="trash-2" aria-hidden="true"></i><span class="dialog-action-label">Delete</span></button>
             <div class="dialog-actions-right">
-              <button id="discard-profile-edit" class="quiet" type="button" title="Discard unsaved changes to this profile" aria-label="Discard changes" disabled><i data-lucide="undo-2" aria-hidden="true"></i><span class="settings-action-label">Discard changes</span><span class="settings-action-short" aria-hidden="true">Discard</span></button>
-              <button id="save-profile-btn" class="primary-btn" type="submit" title="Save changes to this profile" aria-label="Save changes" disabled><i data-lucide="save" aria-hidden="true"></i><span id="save-profile-label" class="settings-action-label">Save changes</span><span class="settings-action-short" aria-hidden="true">Save</span></button>
+              <button id="discard-profile-edit" class="quiet" type="button" title="Discard unsaved changes to this profile" aria-label="Discard changes" disabled><i data-lucide="undo-2" aria-hidden="true"></i><span class="dialog-action-label">Discard changes</span><span class="dialog-action-short" aria-hidden="true">Discard</span></button>
+              <button id="save-profile-btn" class="primary-btn" type="submit" title="Save changes to this profile" aria-label="Save changes" disabled><i data-lucide="save" aria-hidden="true"></i><span id="save-profile-label" class="dialog-action-label">Save changes</span><span class="dialog-action-short" aria-hidden="true">Save</span></button>
             </div>
           </div>
         </div>
@@ -982,8 +990,8 @@
               <div id="usage-calls-pagination" class="usage-history-pagination" hidden>
                 <span id="usage-calls-page" role="status" aria-atomic="true"></span>
                 <nav class="page-navigation" aria-label="Call history pages">
-                  <button id="usage-calls-previous" class="quiet-btn" type="button" aria-label="Previous page" disabled><i data-lucide="chevron-left" aria-hidden="true"></i></button>
-                  <button id="usage-calls-next" class="quiet-btn" type="button" aria-label="Next page" disabled><i data-lucide="chevron-right" aria-hidden="true"></i></button>
+                  <button id="usage-calls-previous" class="quiet-btn" type="button" aria-label="Previous page" title="Previous page" disabled><i data-lucide="chevron-left" aria-hidden="true"></i></button>
+                  <button id="usage-calls-next" class="quiet-btn" type="button" aria-label="Next page" title="Next page" disabled><i data-lucide="chevron-right" aria-hidden="true"></i></button>
                 </nav>
               </div>
               <p id="usage-calls-state" role="status" hidden></p>
@@ -1039,7 +1047,7 @@
   </dialog>
 
   <dialog id="storage-cleanup-dialog" class="settings-dialog storage-cleanup-dialog" aria-labelledby="storage-cleanup-title">
-    <div class="dialog-heading"><div><i data-lucide="broom" aria-hidden="true"></i><h2 id="storage-cleanup-title" tabindex="-1">Storage cleanup</h2></div><button class="dialog-close" type="button" data-close-dialog="storage-cleanup-dialog" aria-label="Close storage cleanup"><i data-lucide="x" aria-hidden="true"></i></button></div>
+    <div class="dialog-heading"><div><i data-lucide="broom" aria-hidden="true"></i><h2 id="storage-cleanup-title" tabindex="-1">Storage cleanup</h2></div><button class="dialog-close" type="button" data-close-dialog="storage-cleanup-dialog" aria-label="Close Storage cleanup" title="Close Storage cleanup"><i data-lucide="x" aria-hidden="true"></i></button></div>
     <div class="storage-cleanup-body">
       <div class="storage-cleanup-filters">
         <div class="field-control">
@@ -1064,34 +1072,37 @@
         <span id="storage-cleanup-range" role="status" hidden></span>
         <div class="storage-cleanup-list-buttons">
           <nav id="storage-cleanup-pages" class="page-navigation" aria-label="Cleanup pages" hidden>
-            <button id="storage-cleanup-previous" class="quiet-btn" type="button" aria-label="Previous page"><i data-lucide="chevron-left" aria-hidden="true"></i></button>
-            <button id="storage-cleanup-next" class="quiet-btn" type="button" aria-label="Next page"><i data-lucide="chevron-right" aria-hidden="true"></i></button>
+            <button id="storage-cleanup-previous" class="quiet-btn" type="button" aria-label="Previous page" title="Previous page"><i data-lucide="chevron-left" aria-hidden="true"></i></button>
+            <button id="storage-cleanup-next" class="quiet-btn" type="button" aria-label="Next page" title="Next page"><i data-lucide="chevron-right" aria-hidden="true"></i></button>
           </nav>
           <button id="refresh-storage-cleanup" class="quiet-btn" type="button"><i data-lucide="refresh-cw" aria-hidden="true"></i><span>Refresh</span></button>
         </div>
       </div>
-      <p id="storage-cleanup-status" class="storage-status" role="status" aria-atomic="true"></p>
       <p id="storage-cleanup-outcome" class="storage-status" role="status" aria-atomic="true" tabindex="-1"></p>
       <ul id="storage-cleanup-issues" class="storage-cleanup-issues" aria-label="Cleanup results that need attention" tabindex="0" hidden></ul>
       <p id="storage-cleanup-empty" class="field-hint" hidden></p>
       <div id="storage-cleanup-list" class="storage-cleanup-list" tabindex="0" role="region" aria-label="Storage cleanup candidates" hidden><ul></ul></div>
     </div>
-    <div class="dialog-actions storage-cleanup-footer">
-      <span id="storage-cleanup-selection" class="field-hint" role="status">0 selected</span>
-      <button id="remove-storage-cleanup" class="danger-btn" type="button" disabled><i data-lucide="trash-2" aria-hidden="true"></i><span>Remove selected</span></button>
+    <div class="dialog-footer storage-cleanup-footer">
+      <p id="storage-cleanup-status" class="dialog-footer-status storage-status" role="status" aria-atomic="true"></p>
+      <div class="dialog-actions">
+        <span id="storage-cleanup-selection" class="field-hint" role="status">0 selected</span>
+        <div class="dialog-actions-right">
+          <button id="remove-storage-cleanup" class="danger-btn" type="button" title="Remove selected" aria-label="Remove selected" disabled><i data-lucide="trash-2" aria-hidden="true"></i><span class="dialog-action-label">Remove selected</span><span class="dialog-action-short" aria-hidden="true">Remove</span></button>
+        </div>
+      </div>
     </div>
   </dialog>
 
   <dialog id="storage-recovery-dialog" class="settings-dialog storage-recovery-dialog" aria-labelledby="storage-recovery-title">
-    <div class="dialog-heading"><div><i data-lucide="database-backup" aria-hidden="true"></i><h2 id="storage-recovery-title" tabindex="-1">Attachment recovery</h2></div><button id="close-storage-recovery" class="dialog-close" type="button" aria-label="Close attachment recovery"><i data-lucide="x" aria-hidden="true"></i></button></div>
+    <div class="dialog-heading"><div><i data-lucide="database-backup" aria-hidden="true"></i><h2 id="storage-recovery-title" tabindex="-1">Attachment recovery</h2></div><button id="close-storage-recovery" class="dialog-close" type="button" aria-label="Close Attachment recovery" title="Close Attachment recovery"><i data-lucide="x" aria-hidden="true"></i></button></div>
     <div class="storage-recovery-body">
       <div class="info-callout"><i data-lucide="info" aria-hidden="true"></i><p>Restore attachments from a Helios backup into a separate copy. Your current storage stays unchanged.</p></div>
-      <p id="storage-recovery-submit-status" class="storage-status" role="alert"></p>
       <div id="storage-recovery-setup">
         <section id="storage-recovery-backup-step" class="storage-recovery-step" aria-labelledby="storage-recovery-backup-title">
           <div class="storage-recovery-step-heading">
             <h3 id="storage-recovery-backup-title" class="storage-recovery-step-title">Backup folder</h3>
-            <button id="browse-storage-recovery-backup" class="quiet-btn" type="button" aria-label="Browse for backup folder" disabled><i data-lucide="folder-open" aria-hidden="true"></i><span>Browse</span></button>
+            <button id="browse-storage-recovery-backup" class="quiet-btn" type="button" aria-label="Browse for backup folder" title="Browse for backup folder" disabled><i data-lucide="folder-open" aria-hidden="true"></i><span>Browse</span></button>
           </div>
           <div class="storage-recovery-step-body">
             <div class="storage-recovery-field" data-field-row data-field-control>
@@ -1120,7 +1131,7 @@
         <section id="storage-recovery-output-step" class="storage-recovery-step" aria-labelledby="storage-recovery-output-title" hidden>
           <div class="storage-recovery-step-heading">
             <h3 id="storage-recovery-output-title" class="storage-recovery-step-title">Output folder</h3>
-            <button id="browse-storage-recovery-output" class="quiet-btn" type="button" aria-label="Browse for output folder" disabled><i data-lucide="folder-open" aria-hidden="true"></i><span>Browse</span></button>
+            <button id="browse-storage-recovery-output" class="quiet-btn" type="button" aria-label="Browse for output folder" title="Browse for output folder" disabled><i data-lucide="folder-open" aria-hidden="true"></i><span>Browse</span></button>
           </div>
           <div class="storage-recovery-step-body">
             <div class="storage-recovery-field" data-field-row data-field-control>
@@ -1149,12 +1160,17 @@
         </div>
       </section>
     </div>
-    <div class="dialog-actions storage-recovery-footer" hidden>
-      <button id="back-storage-recovery" class="quiet" type="button" hidden><i data-lucide="arrow-left" aria-hidden="true"></i><span>Back</span></button>
-      <button id="use-storage-recovery-preview" class="quiet" type="button" disabled hidden><i data-lucide="history" aria-hidden="true"></i><span>Use saved preview</span></button>
-      <button id="preview-storage-recovery" class="primary-btn" type="button" disabled hidden><i data-lucide="scan-search" aria-hidden="true"></i><span>Preview recovery</span></button>
-      <button id="create-storage-recovery-copy" class="primary-btn" type="button" hidden disabled><i data-lucide="copy-plus" aria-hidden="true"></i><span>Create recovery copy</span></button>
-      <button id="restart-storage-recovery" class="quiet" type="button" hidden disabled><i data-lucide="rotate-ccw" aria-hidden="true"></i><span>Start a new preview</span></button>
+    <div class="dialog-footer storage-recovery-footer" hidden>
+      <p id="storage-recovery-submit-status" class="dialog-footer-status storage-status" role="alert"></p>
+      <div class="dialog-actions" hidden>
+        <button id="back-storage-recovery" class="quiet" type="button" title="Back" aria-label="Back" hidden><i data-lucide="arrow-left" aria-hidden="true"></i><span class="dialog-action-label">Back</span></button>
+        <div class="dialog-actions-right" hidden>
+          <button id="use-storage-recovery-preview" class="quiet" type="button" title="Use saved preview" aria-label="Use saved preview" disabled hidden><i data-lucide="history" aria-hidden="true"></i><span class="dialog-action-label">Use saved preview</span><span class="dialog-action-short" aria-hidden="true">Use saved</span></button>
+          <button id="preview-storage-recovery" class="primary-btn" type="button" title="Preview recovery" aria-label="Preview recovery" disabled hidden><i data-lucide="scan-search" aria-hidden="true"></i><span class="dialog-action-label">Preview recovery</span><span class="dialog-action-short" aria-hidden="true">Preview</span></button>
+          <button id="create-storage-recovery-copy" class="primary-btn" type="button" title="Create recovery copy" aria-label="Create recovery copy" hidden disabled><i data-lucide="copy-plus" aria-hidden="true"></i><span class="dialog-action-label">Create recovery copy</span><span class="dialog-action-short" aria-hidden="true">Create copy</span></button>
+          <button id="restart-storage-recovery" class="quiet" type="button" title="Start a new preview" aria-label="Start a new preview" hidden disabled><i data-lucide="rotate-ccw" aria-hidden="true"></i><span class="dialog-action-label">Start a new preview</span><span class="dialog-action-short" aria-hidden="true">New preview</span></button>
+        </div>
+      </div>
     </div>
   </dialog>
 

@@ -47,6 +47,8 @@ export function initializeStorageRecovery(settingsDialog, queueMaintenance, refr
   const heading = $('#storage-recovery-title');
   const body = dialog.querySelector('.storage-recovery-body');
   const footer = dialog.querySelector('.storage-recovery-footer');
+  const actions = footer.querySelector('.dialog-actions');
+  const recoveryActions = actions.querySelector('.dialog-actions-right');
   const setup = $('#storage-recovery-setup');
   const backupStep = $('#storage-recovery-backup-step');
   const previewTitle = $('#storage-recovery-preview-title');
@@ -55,7 +57,7 @@ export function initializeStorageRecovery(settingsDialog, queueMaintenance, refr
   const backButton = $('#back-storage-recovery');
   const createCopyButton = $('#create-storage-recovery-copy');
   const restartButton = $('#restart-storage-recovery');
-  const restartLabel = restartButton.querySelector('span');
+  const restartShortLabel = restartButton.querySelector('.dialog-action-short');
   const submitStatus = $('#storage-recovery-submit-status');
   const overviewStatus = $('#storage-recovery-overview-status');
   const overviewTime = $('#storage-recovery-overview-time');
@@ -226,8 +228,15 @@ export function initializeStorageRecovery(settingsDialog, queueMaintenance, refr
     approval.hidden = !previewShowing || !available || working === PREVIEW || !canApply || canChooseOutput;
     restartButton.hidden = !showingCopy || Boolean(working) || !available;
     restartButton.disabled = !enabled;
-    setText(restartLabel, canRetryOutput() ? 'Choose another output folder' : 'Start a new preview');
-    footer.hidden = [...footer.children].every(child => child.hidden);
+    const retryOutput = canRetryOutput();
+    const restartLabel = retryOutput ? 'Choose another output folder' : 'Start a new preview';
+    setButtonPresentation(restartButton, restartLabel, retryOutput ? 'folder-open' : 'rotate-ccw');
+    setText(restartShortLabel, retryOutput ? 'Change folder' : 'New preview');
+    restartButton.setAttribute('aria-label', restartLabel);
+    restartButton.title = restartLabel;
+    recoveryActions.hidden = [...recoveryActions.children].every(button => button.hidden);
+    actions.hidden = backButton.hidden && recoveryActions.hidden;
+    footer.hidden = actions.hidden && !submitStatus.textContent;
     previewButton.disabled = previewButton.hidden || !enabled || Boolean(picker) || !selected;
     usePreviewButton.disabled = usePreviewButton.hidden || !enabled || Boolean(picker) || !canChooseOutput;
     createCopyButton.disabled = createCopyButton.hidden || !enabled || Boolean(picker) || !output.value.trim();
@@ -238,7 +247,8 @@ export function initializeStorageRecovery(settingsDialog, queueMaintenance, refr
       const label = active ? 'Stop' : 'Browse';
       setButtonPresentation(item.button, label, active ? 'square' : 'folder-open');
       const folder = item.field === backup ? 'backup' : 'output';
-      item.button.setAttribute('aria-label', active ? `Stop ${folder} folder selection` : `Browse for ${folder} folder`);
+      item.button.title = active ? `Stop ${folder} folder selection` : `Browse for ${folder} folder`;
+      item.button.setAttribute('aria-label', item.button.title);
     }
   }
 
@@ -404,7 +414,6 @@ export function initializeStorageRecovery(settingsDialog, queueMaintenance, refr
     const wasShowingPreview = !setup.hidden && !previewStep.hidden;
     render(PREVIEW);
     render(APPLY);
-    updateControls();
     const recent = recentResult();
     const working = recoveryInProgress();
     if (dialog.open) shownResult = !working && (recent?.kind === APPLY || recent?.kind === PREVIEW && !choosingBackup) ? recent : null;
@@ -412,6 +421,7 @@ export function initializeStorageRecovery(settingsDialog, queueMaintenance, refr
     const busy = activity.busy && !working ? 'A storage check is in progress.' : '';
     const unavailable = !working && !recent && !canRecover() ? recoveryUnavailableMessage() : '';
     setStorageStatus(submitStatus, error || busy || unavailable, error ? 'error' : busy ? 'running' : 'info', launcherCommandPattern);
+    updateControls();
     if (dialog.open && !wasShowingPreview && !setup.hidden && !previewStep.hidden) {
       body.scrollTop = 0;
       previewTitle.focus({ preventScroll: true });

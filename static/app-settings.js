@@ -97,10 +97,14 @@ export function createAppSettings({ hasUnsavedProfileChanges, isProfileSaving })
     });
     $('#restore-app-defaults').disabled = busy || !state.saved || !defaultsDiffer;
     $('#discard-app-settings').disabled = busy || !hasUnsavedChanges();
-    $('#save-app-settings').disabled = busy || !hasUnsavedChanges();
+    const save = $('#save-app-settings');
+    const saveName = state.saving ? 'Saving changes' : 'Save changes';
+    save.disabled = busy || !hasUnsavedChanges();
     $('#save-app-settings-label').textContent = state.saving ? 'Saving...' : 'Save changes';
-    $('#save-app-settings').setAttribute('aria-busy', String(state.saving));
-    $('#save-app-settings').setAttribute('aria-label', state.saving ? 'Saving changes' : 'Save changes');
+    save.querySelector('.dialog-action-short').textContent = state.saving ? 'Saving' : 'Save';
+    save.setAttribute('aria-busy', String(state.saving));
+    save.setAttribute('aria-label', saveName);
+    save.title = state.saving ? saveName : 'Save context and attachment changes';
     renderStatus();
     $('#context-preflight-help').textContent = PREFLIGHT_HELP[fields.get('context_preflight_mode').value] || 'How to handle estimates above the selected input limits.';
     setFieldFeedback(budgetMode, $('#app-input-policy-review'), inputMode === 'legacy');

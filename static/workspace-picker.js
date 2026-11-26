@@ -16,7 +16,10 @@ export function createWorkspacePicker({ openWorkspaceDialog, getWorkspaceRoot, g
 
   function update() {
     const picking = Boolean(workspacePicker);
-    $('#browse-workspace-btn').disabled = picking ? Boolean(workspacePicker.cancelRequested && !workspacePicker.cancelFailed) : isBusy();
+    const button = $('#browse-workspace-btn');
+    button.disabled = picking ? Boolean(workspacePicker.cancelRequested && !workspacePicker.cancelFailed) : isBusy();
+    button.title = picking ? 'Stop workspace folder selection' : 'Browse for a workspace folder';
+    button.setAttribute('aria-label', button.title);
     $('#workspace-picker-browse-icon').toggleAttribute('hidden', picking);
     $('#workspace-picker-stop-icon').toggleAttribute('hidden', !picking);
     $('#workspace-picker-label').textContent = picking ? 'Stop' : 'Browse';

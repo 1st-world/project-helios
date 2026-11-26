@@ -37,7 +37,10 @@ export function createFilePicker({ getWorkspaceScope, isBusy, onSelected, onChan
 
   function update() {
     const picking = Boolean(current);
-    $('#choose-attachment-files').disabled = picking ? Boolean(current.cancelRequested && !current.cancelFailed) : isBusy();
+    const button = $('#choose-attachment-files');
+    button.disabled = picking ? Boolean(current.cancelRequested && !current.cancelFailed) : isBusy();
+    button.title = picking ? 'Stop selecting files' : 'Add files';
+    button.setAttribute('aria-label', button.title);
     $('#attachment-picker-add-icon').toggleAttribute('hidden', picking);
     $('#attachment-picker-stop-icon').toggleAttribute('hidden', !picking);
     $('#attachment-picker-label').textContent = picking ? 'Stop' : 'Add files';

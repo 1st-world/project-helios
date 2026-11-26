@@ -2159,7 +2159,7 @@ textarea::placeholder {
   flex: none;
   align-items: center;
   width: 100%;
-  padding: 12px 0;
+  padding: 12px 4px;
   gap: 10px;
   border-top: 1px solid var(--border);
   border-radius: 0;
@@ -2184,6 +2184,20 @@ textarea::placeholder {
 .model-profile-item.active {
   background: var(--bg-surface-active);
   color: var(--text-main);
+}
+.model-profile-item:focus-visible {
+  position: relative;
+  outline: none;
+  background: var(--bg-element-hover);
+  color: var(--text-main);
+}
+.model-profile-item:focus-visible::before {
+  position: absolute;
+  inset-block: 8px;
+  inset-inline-start: 0;
+  border-radius: 2px;
+  border-inline-start: 2px solid var(--accent);
+  content: "";
 }
 .model-profile-item .model-item-check {
   display: flex;
@@ -2639,9 +2653,11 @@ textarea::placeholder {
   flex-wrap: wrap;
 }
 .action-dialog .dialog-actions button {
+  max-width: 100%;
   height: auto;
   min-height: 32px;
   padding: 8px 14px;
+  overflow-wrap: anywhere;
 }
 
 .dialog-heading {
@@ -2876,34 +2892,9 @@ textarea::placeholder {
   line-height: var(--line-height-description);
   overflow-wrap: anywhere;
 }
-.work-tools-settings .work-tools-settings-footer {
-  flex: none;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-}
-.work-tools-settings #work-tools-settings-status {
-  max-height: 96px;
-  margin: 0 0 10px;
-  overflow-y: auto;
-  color: var(--text-muted);
-  font-size: var(--font-size-description);
-  line-height: var(--line-height-description);
-  overflow-wrap: anywhere;
-}
-.work-tools-settings #work-tools-settings-status:empty {
-  display: none;
-}
 .work-tools-settings [data-field-control] [aria-invalid="true"] {
   border-color: var(--danger);
   animation: settings-invalid-emphasis 0.5s ease-out;
-}
-.work-tools-settings .dialog-actions {
-  margin-top: 0;
-}
-.work-tools-settings .dialog-actions svg {
-  flex: none;
-  width: 14px;
-  height: 14px;
 }
 .work-tools-settings [hidden] {
   display: none;
@@ -3591,7 +3582,8 @@ textarea::placeholder {
   flex-direction: column;
 }
 :is(.storage-cleanup-dialog, .storage-recovery-dialog) > .dialog-heading,
-:is(.storage-cleanup-dialog, .storage-recovery-dialog) > .dialog-actions {
+.storage-cleanup-dialog > .storage-cleanup-footer,
+.storage-recovery-dialog > .storage-recovery-footer {
   flex: none;
 }
 .storage-cleanup-dialog > :is(.dialog-heading, .storage-cleanup-footer) {
@@ -3618,30 +3610,8 @@ textarea::placeholder {
 .storage-recovery-dialog .storage-recovery-body:has(+ .storage-recovery-footer:not([hidden])) {
   padding-bottom: var(--settings-content-spacing);
 }
-.storage-cleanup-dialog > .storage-cleanup-footer,
-.storage-recovery-dialog > .storage-recovery-footer {
-  flex-wrap: wrap;
-  margin-top: 0;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-}
-.storage-recovery-dialog .storage-recovery-footer > #back-storage-recovery {
-  flex-shrink: 0;
+.storage-recovery-footer #back-storage-recovery {
   margin-inline-end: auto;
-  white-space: nowrap;
-}
-:is(.storage-cleanup-dialog, .storage-recovery-dialog) > .dialog-actions button {
-  min-width: 0;
-  max-width: 100%;
-  height: auto;
-  min-height: 32px;
-  padding-block: 4px;
-  overflow-wrap: anywhere;
-}
-:is(.storage-cleanup-dialog, .storage-recovery-dialog) > .dialog-actions svg {
-  flex: none;
-  width: 14px;
-  height: 14px;
 }
 
 .storage-cleanup-dialog .storage-cleanup-filters {
@@ -3670,6 +3640,10 @@ textarea::placeholder {
   color: var(--text-muted);
   font-size: var(--font-size-description);
   font-variant-numeric: tabular-nums;
+}
+.storage-cleanup-dialog .storage-cleanup-list-actions > span,
+.preferences-dialog .usage-call-history .usage-history-pagination > span {
+  overflow-wrap: anywhere;
 }
 .storage-cleanup-dialog .storage-cleanup-list-actions {
   margin-top: var(--settings-content-spacing);
@@ -3750,8 +3724,9 @@ textarea::placeholder {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-.storage-cleanup-dialog .storage-cleanup-footer > span {
-  margin-inline-end: auto;
+.storage-cleanup-dialog .storage-cleanup-footer #storage-cleanup-selection {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .storage-cleanup-dialog .storage-cleanup-body > .field-hint:not([hidden]) {
   margin: var(--settings-content-spacing) 0 0;
@@ -3868,7 +3843,7 @@ textarea::placeholder {
   white-space: normal;
 }
 .storage-recovery-dialog [hidden],
-.storage-recovery-dialog .storage-recovery-footer > button[hidden] {
+.storage-recovery-dialog .storage-recovery-footer button[hidden] {
   display: none;
 }
 
@@ -4083,44 +4058,6 @@ textarea::placeholder {
   min-height: 0;
   padding-bottom: 16px;
   overflow-y: auto;
-}
-.preferences-dialog .settings-editor-footer {
-  container-name: dialog-footer-actions;
-  container-type: inline-size;
-  flex: none;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-}
-.preferences-dialog .settings-editor-footer .dialog-actions {
-  flex-wrap: nowrap;
-  margin-top: 0;
-}
-.preferences-dialog .settings-editor-footer .dialog-actions button {
-  flex: none;
-  white-space: nowrap;
-}
-.preferences-dialog .settings-editor-footer .dialog-actions svg {
-  flex: none;
-  width: 14px;
-  height: 14px;
-}
-.preferences-dialog .settings-editor-footer .settings-action-short {
-  display: none;
-}
-.preferences-dialog .settings-editor-footer .settings-editor-status {
-  max-height: 96px;
-  margin: 0 0 10px;
-  overflow-y: auto;
-  color: var(--text-muted);
-  font-size: var(--font-size-description);
-  line-height: var(--line-height-description);
-  overflow-wrap: anywhere;
-}
-.preferences-dialog .settings-editor-footer .settings-editor-status[data-state="error"] {
-  color: var(--danger-text);
-}
-.preferences-dialog .settings-editor-footer .settings-editor-status:empty {
-  display: none;
 }
 
 .conversation-usage .usage-details {
@@ -4689,6 +4626,47 @@ textarea::placeholder {
   justify-content: flex-end;
   margin-top: 22px;
   gap: 8px;
+}
+.dialog-footer {
+  container-name: dialog-footer-actions;
+  container-type: inline-size;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  padding-top: 12px;
+  gap: 10px;
+  border-top: 1px solid var(--border);
+}
+.dialog-footer[hidden],
+.dialog-footer > .dialog-footer-status:empty,
+.dialog-footer .dialog-action-short {
+  display: none;
+}
+.dialog-footer > .dialog-footer-status:not(:empty) {
+  max-height: 96px;
+  margin: 0;
+  overflow-y: auto;
+  font-size: var(--font-size-description);
+  line-height: var(--line-height-description);
+  overflow-wrap: anywhere;
+}
+.dialog-footer > .dialog-footer-status:where(:not(.storage-status, [data-tone])) {
+  color: var(--text-muted);
+}
+.dialog-footer > .dialog-footer-status[data-state="error"] {
+  color: var(--danger-text);
+}
+.dialog-footer .dialog-actions {
+  margin-top: 0;
+}
+.dialog-footer .dialog-actions button {
+  flex: none;
+  white-space: nowrap;
+}
+.dialog-footer .dialog-actions svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
 }
 .dialog-actions .quiet,
 .dialog-actions .primary-btn,
@@ -5342,41 +5320,6 @@ textarea::placeholder {
   margin: 0;
   overflow-wrap: anywhere;
 }
-.workspace-manager .workspace-footer {
-  container-name: workspace-actions;
-  container-type: inline-size;
-  flex: none;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-}
-.workspace-manager .workspace-footer .dialog-actions {
-  flex-wrap: nowrap;
-  margin-top: 0;
-}
-.workspace-manager #workspace-status {
-  max-height: 96px;
-  margin: 0 0 10px;
-  overflow-y: auto;
-  color: var(--text-muted);
-  font-size: var(--font-size-description);
-  line-height: var(--line-height-description);
-  overflow-wrap: anywhere;
-}
-.workspace-manager #workspace-status:empty {
-  display: none;
-}
-.workspace-manager #workspace-status[data-state="error"] {
-  color: var(--danger-text);
-}
-.workspace-manager .workspace-footer .dialog-actions button {
-  flex: none;
-  white-space: nowrap;
-}
-.workspace-manager .workspace-footer .dialog-actions svg {
-  flex: none;
-  width: 14px;
-  height: 14px;
-}
 
 .workspace-manager #workspace-path-input {
   height: calc(var(--font-size-control) * var(--line-height-input) + 20px);
@@ -5537,11 +5480,6 @@ textarea::placeholder {
   min-height: 0;
   padding-bottom: 16px;
   overflow-y: auto;
-}
-.attachment-modal .file-dialog-actions svg {
-  flex: none;
-  width: 14px;
-  height: 14px;
 }
 .attachment-modal .attachment-selection {
   min-width: 0;
@@ -5733,33 +5671,12 @@ textarea::placeholder {
   display: block;
   margin-top: 4px;
 }
-.attachment-modal .file-dialog-footer {
-  container-name: dialog-footer-actions;
-  container-type: inline-size;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-}
-.attachment-modal .file-dialog-actions {
-  margin-top: 0;
-}
 .attachment-modal #selected-file-label {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.attachment-modal .file-dialog-actions button {
-  flex: none;
-  white-space: nowrap;
-}
-.attachment-modal .attachment-action-short {
-  display: none;
-}
-.attachment-modal .dialog-actions-right {
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  max-width: 100%;
 }
 
 /* ========================================
@@ -5899,19 +5816,6 @@ button svg,
 }
 
 @media (max-width: 520px) {
-  .storage-cleanup-dialog .storage-cleanup-list-actions > span {
-    grid-column: 1 / -1;
-  }
-  .storage-cleanup-dialog .storage-cleanup-footer > span {
-    flex-basis: 100%;
-  }
-  .storage-recovery-dialog > .storage-recovery-footer {
-    flex-wrap: nowrap;
-    align-items: stretch;
-  }
-  .storage-recovery-dialog .storage-recovery-footer > button {
-    padding-inline: 8px;
-  }
   .work-tools-settings .work-tools-setting {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -6068,41 +5972,36 @@ button svg,
 }
 
 @container dialog-footer-actions (max-width: 480px) {
-  :is(.preferences-dialog .settings-editor-footer, .attachment-modal .file-dialog-footer) .dialog-actions button {
+  .dialog-footer .dialog-actions button {
     min-width: 32px;
     padding: 0 8px;
   }
-  .preferences-dialog .settings-editor-footer .settings-action-label,
-  .attachment-modal .file-dialog-footer :is(.attachment-action-label, .attachment-count-suffix) {
+  .dialog-footer .dialog-action-label:has(+ .dialog-action-short),
+  .attachment-modal .file-dialog-footer .attachment-count-suffix {
     display: none;
   }
-  .preferences-dialog .settings-editor-footer .settings-action-short,
-  .attachment-modal .file-dialog-footer .attachment-action-short {
+  .dialog-footer .dialog-action-short {
     display: inline;
   }
 }
 
-@container dialog-footer-actions (max-width: 240px) {
-  :is(.preferences-dialog .settings-editor-footer, .attachment-modal .file-dialog-footer) .dialog-actions button {
+@container dialog-footer-actions (max-width: 320px) {
+  /* A leading action and two trailing actions need more label space. */
+  .dialog-footer .dialog-actions:has(> button:not([hidden], .hidden)):has(> .dialog-actions-right > :nth-child(2 of button:not([hidden], .hidden))) button {
     width: 32px;
     padding: 0;
   }
-  .preferences-dialog .settings-editor-footer .settings-action-short,
-  .attachment-modal .file-dialog-footer :is(.attachment-action-short, .attachment-cancel-label) {
+  .dialog-footer .dialog-actions:has(> button:not([hidden], .hidden)):has(> .dialog-actions-right > :nth-child(2 of button:not([hidden], .hidden))) :is(.dialog-action-label, .dialog-action-short) {
     display: none;
   }
 }
 
-@container workspace-actions (max-width: 480px) {
-  .workspace-manager .workspace-footer .dialog-actions button {
-    min-width: 32px;
-    padding: 0 8px;
-  }
-  .workspace-manager .workspace-footer .dialog-actions .workspace-leading-action {
+@container dialog-footer-actions (max-width: 240px) {
+  .dialog-footer .dialog-actions button {
     width: 32px;
     padding: 0;
   }
-  .workspace-manager .workspace-footer .workspace-action-label {
+  .dialog-footer :is(.dialog-action-label, .dialog-action-short) {
     display: none;
   }
 }
@@ -6183,7 +6082,8 @@ button svg,
   .settings-dialog select {
     appearance: auto;
   }
-  .attachment-modal #selected-attachments > li:focus-visible::before {
+  .attachment-modal #selected-attachments > li:focus-visible::before,
+  .model-profile-item:focus-visible::before {
     border-color: Highlight;
   }
   .preferences-dialog .settings-preference-row .settings-switch,
