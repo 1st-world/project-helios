@@ -262,7 +262,11 @@ A Workspace reference is `{"source":"workspace","path":"notes.txt"}`; inspection
 
 A file-specific inspection error can include `detail.source_index`. It is the zero-based position in the inspected selection, with legacy `paths` before `attachment_sources`.
 
-XLSX extraction keeps sheet names and cell addresses. Formula records include the expression when available, plus `saved_value` or `saved_error`. A missing result is `null` and a stored empty string remains empty. Array and data-table anchors include their type and range. Inspection returns file-level notes about missing results and saved errors. The same extracted text is used for current attachments and retained-history replay.
+DOCX extraction preserves body order, heading levels, and nested lists. List markers are normalized and may differ from the numbering displayed by Word. Table cells carry row and column labels such as `R2C3`, and merged content appears once. Saved headers and footers are labeled by variant and section.
+
+XLSX extraction keeps sheet names and cell addresses. Formula records include the expression when available, plus `saved_value` or `saved_error`. A missing result is `null` and a stored empty string remains empty. Array and data-table anchors include their type and range. Inspection returns file-level notes about missing results and saved errors.
+
+Current Office attachments and retained-history replay use the same text extractor.
 
 `GET /api/attachments/uploads` lists retained copies and their availability; `GET /api/attachments/uploads/{id}` returns metadata for an available copy. API clients retain draft selections with `PUT /api/attachments/drafts/{UUID}` and `{"attachment_ids":["<upload UUID>"]}`, renewing within 24 hours. An empty list releases that draft's references. Optional `released_attachment_ids` also releases removed copies whose initial registration never reached the server; it does not override other owners or the retained selection. New unclaimed uploads receive a 24-hour grace period; released copies are cleaned in the background when no longer used. A draft response confirms the persisted release and does not wait for physical file deletion. `DELETE /api/attachments/uploads/{id}` explicitly deletes only unreferenced copies. If a conversation, draft, running request, or valid retry receipt retains a copy, deletion returns `409`. Reading a deleted or missing ID returns `410`. The UI does not expose a reusable-file library.
 

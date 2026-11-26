@@ -15,14 +15,13 @@ from math import ceil
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
-from docx import Document
-from docx.table import Table
 from PIL import Image
 from pptx import Presentation
 from pypdf import PdfReader
 
 from models.app_settings import DEFAULT_APP_SETTINGS
 from models.attachment import AttachmentSource, WorkspaceAttachment
+from services.attachment_docx import word_sections
 from services.attachment_errors import AttachmentError
 from services.attachment_store import AttachmentStore, StagedUpload
 from services.attachment_xlsx import spreadsheet_sections
@@ -295,11 +294,14 @@ class AttachmentService:
                     sections = spreadsheet_sections(
                         path, data, notes, max_cells=self.MAX_SHEET_CELLS,
                     )
+                elif extension == ".docx":
+                    notes = ["Images and page formatting are omitted."]
+                    sections = word_sections(data)
                 else:
                     notes = [
                         "Only document text, tables, and cell formulas are included; embedded images, charts, and formatting are omitted."
                     ]
-                    sections = self._word(data) if extension == ".docx" else self._presentation(data)
+                    sections = self._presentation(data)
                 text = self._bounded_text(path, sections)
                 metadata.update(kind=extension[1:], delivery="extracted_text", warnings=notes)
                 if not text.strip():
@@ -536,34 +538,6 @@ class AttachmentService:
                 "File is not a valid Office document.",
                 path,
             ) from exc
-
-    @staticmethod
-    def _word(data: bytes) -> Generator[str, None, None]:
-        """Extract ordered Word body paragraphs, tables, headers, and footers."""
-        document = Document(BytesIO(data))
-        for block in document.iter_inner_content():
-            if isinstance(block, Table):
-                yield from (
-                    "\t".join(cell.text for cell in row.cells)
-                    for row in block.rows
-                )
-            else:
-                yield block.text
-        seen = set()
-        for section in document.sections:
-            check_local_cancelled()
-            for region in (section.header, section.footer):
-                if region.part.partname in seen:
-                    continue
-                seen.add(region.part.partname)
-                yield from (
-                    paragraph.text for paragraph in region.paragraphs
-                )
-                for table in region.tables:
-                    yield from (
-                        "\t".join(cell.text for cell in row.cells)
-                        for row in table.rows
-                    )
 
     @staticmethod
     def _presentation(data: bytes) -> Generator[str, None, None]:

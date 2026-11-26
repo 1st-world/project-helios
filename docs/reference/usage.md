@@ -171,7 +171,7 @@ Workspace path references in older conversations still point to the original Wor
 | UTF-8 text | The text read from the file. UTF-8 BOM is supported. |
 | PNG, JPEG, WebP, static GIF | Original image input after local checks. Animated images are unsupported. |
 | PDF | Original file input after local structure and page checks. Local text extraction is not required. |
-| DOCX | Text from body paragraphs, tables, headers, and footers. |
+| DOCX | Text in body order, with heading levels, list nesting, and table cell positions. Saved headers and footers are labeled separately. |
 | XLSX | Stored cells by sheet and address. Formula cells include the expression and any saved result or spreadsheet error. |
 | PPTX | Text, tables, grouped shapes, and existing speaker notes from slides. |
 
