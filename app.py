@@ -4022,7 +4022,7 @@ class ChatPreparationResponse(ChatStreamingResponse):
 def create_app(settings: Settings, *, maintenance: MaintenanceSession | None = None) -> FastAPI:
     """Configure an independent app whose stores open only during ASGI startup."""
     application = FastAPI(
-        title="Helios BYOK AI Assistant", version="0.4.1-alpha", lifespan=lifespan,
+        title="Helios BYOK AI Assistant", version="0.5.0-alpha", lifespan=lifespan,
     )
     application.state.settings = settings
     application.state.storage_maintenance = maintenance
