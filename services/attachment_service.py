@@ -17,9 +17,6 @@ from zipfile import BadZipFile, ZipFile
 
 from docx import Document
 from docx.table import Table
-from openpyxl import load_workbook
-from openpyxl.utils import get_column_letter
-from openpyxl.worksheet._reader import WorkSheetParser
 from PIL import Image
 from pptx import Presentation
 from pypdf import PdfReader
@@ -28,6 +25,7 @@ from models.app_settings import DEFAULT_APP_SETTINGS
 from models.attachment import AttachmentSource, WorkspaceAttachment
 from services.attachment_errors import AttachmentError
 from services.attachment_store import AttachmentStore, StagedUpload
+from services.attachment_xlsx import spreadsheet_sections
 from services.bounded_io import read_bounded
 from services.local_work import check_local_cancelled
 from services.workspace_service import WorkspaceAccessError, WorkspaceService
@@ -292,19 +290,18 @@ class AttachmentService:
                 )
             if extension in self.OFFICE_EXTENSIONS:
                 self._validate_zip(path, data)
-                if extension == ".docx":
-                    sections = self._word(data)
-                elif extension == ".xlsx":
-                    sections = self._spreadsheet(path, data)
+                if extension == ".xlsx":
+                    notes = ["Charts, images, and formatting are omitted."]
+                    sections = spreadsheet_sections(
+                        path, data, notes, max_cells=self.MAX_SHEET_CELLS,
+                    )
                 else:
-                    sections = self._presentation(data)
+                    notes = [
+                        "Only document text, tables, and cell formulas are included; embedded images, charts, and formatting are omitted."
+                    ]
+                    sections = self._word(data) if extension == ".docx" else self._presentation(data)
                 text = self._bounded_text(path, sections)
-                metadata.update(kind=extension[1:], delivery="extracted_text")
-                metadata["warnings"] = [
-                    "Only document text, tables, and cell formulas are "
-                    "included; embedded images, charts, and formatting "
-                    "are omitted."
-                ]
+                metadata.update(kind=extension[1:], delivery="extracted_text", warnings=notes)
                 if not text.strip():
                     raise AttachmentError(
                         "attachment_empty",
@@ -567,44 +564,6 @@ class AttachmentService:
                         "\t".join(cell.text for cell in row.cells)
                         for row in table.rows
                     )
-
-    def _spreadsheet(
-        self, path: str, data: bytes
-    ) -> Generator[str, None, None]:
-        """Extract labelled spreadsheet cells and formulas without running workbook code."""
-        workbook = load_workbook(
-            BytesIO(data), read_only=True, data_only=False, keep_links=False
-        )
-        cells = 0
-        try:
-            for sheet in workbook.worksheets:
-                check_local_cancelled()
-                yield f"Sheet: {sheet.title}"
-                # The public row iterator pads gaps; inspect stored XML cells.
-                with sheet._get_source() as source:
-                    parser = WorkSheetParser(
-                        source, sheet._shared_strings, data_only=False,
-                        epoch=workbook.epoch,
-                        date_formats=workbook._date_formats,
-                        timedelta_formats=workbook._timedelta_formats,
-                    )
-                    for _, row in parser.parse():
-                        check_local_cancelled()
-                        cells += len(row)
-                        if cells > self.MAX_SHEET_CELLS:
-                            raise AttachmentError(
-                                "attachment_too_large",
-                                f"Spreadsheet exceeds the local limit of {self.MAX_SHEET_CELLS} stored cells.",
-                                path, 413,
-                            )
-                        values = [
-                            f"{get_column_letter(cell['column'])}{cell['row']}={cell['value']}"
-                            for cell in row if cell["value"] is not None
-                        ]
-                        if values:
-                            yield "\t".join(values)
-        finally:
-            workbook.close()
 
     @staticmethod
     def _presentation(data: bytes) -> Generator[str, None, None]:

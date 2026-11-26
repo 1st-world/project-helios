@@ -172,10 +172,12 @@ Workspace path references in older conversations still point to the original Wor
 | PNG, JPEG, WebP, static GIF | Original image input after local checks. Animated images are unsupported. |
 | PDF | Original file input after local structure and page checks. Local text extraction is not required. |
 | DOCX | Text from body paragraphs, tables, headers, and footers. |
-| XLSX | Stored cells and formula text. Empty rectangular gaps are not counted as cells, and formulas are not executed. |
+| XLSX | Stored cells by sheet and address. Formula cells include the expression and any saved result or spreadsheet error. |
 | PPTX | Text, tables, grouped shapes, and existing speaker notes from slides. |
 
 Office attachments omit embedded images, charts, and formatting. Provide a PDF or image when visual content is needed. Encrypted documents and unsupported binary formats are rejected. The actual deployment determines image and PDF support.
+
+Helios reads XLSX formula results as saved workbook data that may be out of date. The attachment check reports how many formula cells have missing results or saved errors. The cell limit applies to stored cells and skips empty rectangular gaps.
 
 ### Local file limits
 
