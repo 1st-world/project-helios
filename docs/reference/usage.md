@@ -166,18 +166,20 @@ Copies still referenced by saved messages, open drafts, or active or paused work
 
 Workspace path references in older conversations still point to the original Workspace connection. If that connection is unavailable or changed, the attachment is marked **Unavailable**. To use the file in a new message, choose it through **Add files**.
 
+### Supported attachment formats
+
 | Format | Content sent to the model |
 | --- | --- |
 | UTF-8 text | The text read from the file. UTF-8 BOM is supported. |
 | PNG, JPEG, WebP, static GIF | Original image input after local checks. Animated images are unsupported. |
 | PDF | Original file input after local structure and page checks. Local text extraction is not required. |
-| DOCX | Text in body order, with heading levels, list nesting, and table cell positions. Saved headers and footers are labeled separately. |
-| XLSX | Stored cells by sheet and address. Formula cells include the expression and any saved result or spreadsheet error. |
-| PPTX | Slide text, tables, grouped shapes, speaker notes, picture alt text, and saved chart data. |
+| DOCX | Body text in order, with heading levels, nested lists, and table cell positions. Headers and footers are labeled separately. |
+| XLSX | Stored cells by sheet and address, including formulas and any saved results or errors. |
+| PPTX | Slide text and tables, including those in grouped shapes, plus speaker notes, picture alt text, and saved chart data. |
 
 Office extraction reads text and saved data. Provide a PDF or image for visual content or layout. Encrypted documents and unsupported binary formats are rejected. The actual deployment determines image and PDF support.
 
-Helios reads XLSX formula results as saved workbook data that may be out of date. The attachment check reports how many formula cells have missing results or saved errors. The cell limit applies to stored cells and skips empty rectangular gaps.
+XLSX formula results and PPTX chart values come from the saved file and may be out of date. The attachment check counts missing formula results and saved errors in XLSX files and flags unavailable or unsupported chart data in PPTX files.
 
 ### Local file limits
 
@@ -194,6 +196,8 @@ Adjust these in **Context & attachments → Attachment resource limits**. **File
 | Decoded pixels per image | 50,000,000 pixels |
 | Inspected pages per PDF | 1,024 |
 | Stored cells per XLSX | 100,000 |
+
+The XLSX cell limit counts only stored cells and skips gaps between them.
 
 Oversized file content causes a selection error instead of being silently truncated. Extracted content, transmission serialization, and concurrent work can consume substantially more resources than the original file sizes suggest. Cancellation is cooperative; an individual parser or filesystem call may not stop immediately.
 

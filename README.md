@@ -59,15 +59,15 @@ Use **Workspace** to select a folder on the computer running Helios. Folder conn
 
 Hidden paths and `.gitignore` matches are not excluded by default. Select filters under **Automatic reading** or create a root `.heliosignore`. An absent file means no custom exclusions; the app does not create it automatically.
 
-Use **Attach → Add files → Check files → Attach files** to select, inspect, and apply files. The picker opens on the computer running Helios; files inside and outside the Workspace follow the same flow. Attachments are copies, so later edits to the original file do not change content already added.
+Use **Attach → Add files** to select files, then choose **Attach files** to check and apply the selection. The picker opens on the computer running Helios and works the same way inside and outside the Workspace. Attachments are copies, so later edits to the original file do not change content already added.
 
 | Format | Content sent |
 | --- | --- |
 | UTF-8 text | File text |
 | PNG, JPEG, WebP, static GIF, PDF | Original image or PDF input; the model must support that input type. |
-| DOCX, XLSX, PPTX | Extracted text, tables, cells, and related text content; embedded images, charts, and formatting are omitted. |
+| DOCX, XLSX, PPTX | Extracted text, tables, and spreadsheet cells, plus picture alt text and saved chart data from PPTX. |
 
-File selection requires the native picker. Workspace also accepts a manually entered path. See the [detailed usage guide](docs/reference/usage.md) for format handling and local resource limits.
+File selection requires the native picker. Workspace also accepts a manually entered path. See [supported formats and local file limits](docs/reference/usage.md#supported-attachment-formats).
 
 ### Explore project and progress controls
 

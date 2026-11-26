@@ -248,6 +248,8 @@ Connection validation compares actual request settings while excluding the displ
 
 ## Independent attachment API
 
+### Select and inspect files
+
 Native UI selection uses `WS /api/attachments/picker/{token}`. Browser-supplied absolute paths are not read. Only files chosen through the app-managed native picker enter the existing validation and storage path, which returns ID references. The current conversation or Workspace draft determines the initial folder.
 
 The backend API shares the preparation path used by the browser Attach dialog. Send original bytes as the body of `POST /api/attachments/uploads?filename=notes.txt` to receive an app-issued UUID and `reference`. The filename is a display basename; the API does not accept server paths or directories. Receiving and validation share existing attachment resource limits, with cleanup after failed or cancelled uploads.
@@ -262,15 +264,15 @@ A Workspace reference is `{"source":"workspace","path":"notes.txt"}`; inspection
 
 A file-specific inspection error can include `detail.source_index`. It is the zero-based position in the inspected selection, with legacy `paths` before `attachment_sources`.
 
-DOCX extraction preserves body order, heading levels, and nested lists. List markers are normalized and may differ from the numbering displayed by Word. Table cells carry row and column labels such as `R2C3`, and merged content appears once. Saved headers and footers are labeled by variant and section.
+### Manage uploaded copies
 
-XLSX extraction keeps sheet names and cell addresses. Formula records include the expression when available, plus `saved_value` or `saved_error`. A missing result is `null` and a stored empty string remains empty. Array and data-table anchors include their type and range. Inspection returns file-level notes about missing results and saved errors.
+`GET /api/attachments/uploads` lists retained copies and their availability. `GET /api/attachments/uploads/{id}` returns metadata for an available copy.
 
-PPTX extraction associates picture alt text, chart data, and speaker notes with their slides. It reads classic charts' saved series and point indices, including separate X, Y, and bubble-size values when available. Missing points stay absent. The extractor reads only the slide and chart content saved in the file, and inspection reports missing or unsupported chart data.
+API clients retain draft selections with `PUT /api/attachments/drafts/{UUID}` and `{"attachment_ids":["<upload UUID>"]}`, renewing within 24 hours. An empty list releases that draft's references. Optional `released_attachment_ids` also releases removed copies whose initial registration never reached the server, while protecting other owners' references and the retained selection. New unclaimed uploads receive a 24-hour grace period. Released copies are cleaned in the background when no longer used. A draft response confirms the persisted release. Physical file deletion runs separately.
 
-Current Office attachments and retained-history replay use the same text extractor.
+`DELETE /api/attachments/uploads/{id}` explicitly deletes only unreferenced copies. If a conversation, draft, running request, or valid retry receipt retains a copy, deletion returns `409`. Reading a deleted or missing ID returns `410`. The UI does not expose a reusable-file library.
 
-`GET /api/attachments/uploads` lists retained copies and their availability; `GET /api/attachments/uploads/{id}` returns metadata for an available copy. API clients retain draft selections with `PUT /api/attachments/drafts/{UUID}` and `{"attachment_ids":["<upload UUID>"]}`, renewing within 24 hours. An empty list releases that draft's references. Optional `released_attachment_ids` also releases removed copies whose initial registration never reached the server; it does not override other owners or the retained selection. New unclaimed uploads receive a 24-hour grace period; released copies are cleaned in the background when no longer used. A draft response confirms the persisted release and does not wait for physical file deletion. `DELETE /api/attachments/uploads/{id}` explicitly deletes only unreferenced copies. If a conversation, draft, running request, or valid retry receipt retains a copy, deletion returns `409`. Reading a deleted or missing ID returns `410`. The UI does not expose a reusable-file library.
+### Use attachments in chat
 
 Chat saves references explicitly selected for the current user message. Regeneration restores the target message's references when `attachment_sources` is omitted; an explicit `[]` clears that message's attachments on success. Changed references are saved atomically with a successful replacement reply. Legacy path fields continue using the current request selection for regeneration. One-time recovery retains the failed request's current attachments, and discards the receipt if one of those copies is deleted. Image/PDF bytes and extracted bodies are not copied into conversation JSON.
 
@@ -279,3 +281,13 @@ Reply preparation can restore older uploaded text attachments into their origina
 `GET /api/conversations/{id}` returns `attachment_files`, keyed by the upload IDs referenced in that transcript. Each entry contains `filename`, `size_bytes`, and `available`. The first two may be null if metadata cannot be read. Availability is a local metadata check. Inspection and sending still validate the copy contents.
 
 A new `POST /api/chat` turn may include a caller-generated UUID as `client_message_id`. The saved user message returns that ID in conversation detail so a caller can identify the committed turn after losing the stream. This ID does not deduplicate submissions.
+
+### Office extraction
+
+`POST /api/attachments/inspect` returns file-level warnings in `files[].warnings`. Chat uses the same text extraction for new Office attachments and copies restored from conversation history.
+
+DOCX extraction preserves body order, heading levels, and nested lists. List markers are normalized and may differ from Word's numbering. Table cells carry row and column labels such as `R2C3`. Merged content appears once. Saved headers and footers are labeled by variant and section.
+
+XLSX extraction preserves sheet names and cell addresses. Formula records include the expression when available and either `saved_value` or `saved_error`. A missing value is `null` and a saved empty string remains empty. Array and data-table formula anchors include their type and range. Inspection counts missing values and saved errors.
+
+PPTX extraction groups picture alt text, chart data, and speaker notes by slide. It reads saved series from classic charts and keeps their zero-based point indices across gaps. Saved X, Y, and bubble-size values appear separately. Inspection flags missing or unsupported saved chart data.

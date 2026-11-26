@@ -59,15 +59,15 @@ https://your-resource.services.ai.azure.com/api/projects/your-project
 
 숨김 경로와 `.gitignore` 일치 경로는 기본적으로 자동 제외하지 않습니다. **Automatic reading**에서 제외 옵션을 선택하거나 Workspace 루트에 `.heliosignore`를 둘 수 있습니다. 이 파일이 없으면 사용자 지정 제외 규칙이 없으며 앱이 자동 생성하지 않습니다.
 
-**Attach → Add files → Check files → Attach files**로 파일을 선택·검사·적용합니다. 선택창은 Helios가 실행되는 컴퓨터에서 열리며 Workspace 안팎의 파일을 같은 방식으로 가져옵니다. 첨부는 사본이므로 나중에 원래 파일을 수정해도 이미 추가한 내용은 바뀌지 않습니다.
+**Attach → Add files**에서 파일을 고른 뒤 **Attach files**로 선택을 검사하고 적용합니다. 선택창은 Helios가 실행되는 컴퓨터에서 열리며 Workspace 안팎의 파일을 같은 방식으로 가져옵니다. 첨부는 사본이므로 나중에 원래 파일을 수정해도 이미 추가한 내용은 바뀌지 않습니다.
 
 | 형식 | 전달 내용 |
 | --- | --- |
 | UTF-8 텍스트 | 파일 본문 |
 | PNG·JPEG·WebP·정적 GIF, PDF | 원본 이미지 또는 PDF 입력. 모델이 해당 입력을 지원해야 합니다. |
-| DOCX·XLSX·PPTX | 추출한 텍스트·표·셀 등의 내용. 내장 이미지·차트·서식은 포함하지 않습니다. |
+| DOCX·XLSX·PPTX | 추출한 텍스트·표·스프레드시트 셀과 PPTX의 이미지 대체 텍스트 및 저장된 차트 데이터. |
 
-파일 선택에는 네이티브 선택창이 필요합니다. Workspace는 경로 직접 입력도 지원합니다. 처리 형식과 로컬 자원 제한은 [상세 사용 가이드](docs/reference/usage.ko-kr.md)에 있습니다.
+파일 선택에는 네이티브 선택창이 필요합니다. Workspace는 경로 직접 입력도 지원합니다. 자세한 사항은 [지원하는 첨부 형식과 로컬 파일 제한](docs/reference/usage.ko-kr.md#지원하는-첨부-형식)을 참고하세요.
 
 ### Explore project와 진행 제어
 
