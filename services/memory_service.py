@@ -602,9 +602,10 @@ class ConversationMemoryService:
             )
             work[0] += 1
             try:
+                # The bundle was already projected; retain run IDs only for chunk sizing.
                 summary = await snapshot.ai_service.summarize_memory(
                     previous,
-                    chunk,
+                    [replace(message, run_id=None) if message.run_id is not None else message for message in chunk],
                     profile_id=profile_id,
                     conversation_id=conversation.id,
                     **({"on_submit": progress.on_summary_submit} if progress is not None else {}),

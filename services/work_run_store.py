@@ -20,6 +20,7 @@ from models.message import Message
 from models.reasoning import extract_reasoning_summary
 from services.call_usage_store import CallUsageStore
 from services.context_budget import ContextChangedError
+from services.json_storage import decode_storage_json
 from services.response_outcome import ResponseOutcome
 from services.work_handoff import (
     WorkHandoffError, build_handoff_material, build_work_history, render_handoff_history,
@@ -43,6 +44,12 @@ def _now() -> str:
 def _json(value: object) -> str:
     """Encode durable JSON without accepting non-finite numbers."""
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def _workspace_name(run: dict) -> str | None:
+    """Identify the saved Workspace without exposing an absolute host path."""
+    root = run.get("snapshot", {}).get("workspace", {}).get("root")
+    return root.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] if root else None
 
 
 class WorkRunStore:
@@ -1129,14 +1136,58 @@ class WorkRunStore:
             })
         return selected, tools, positions
 
-    def _portable_history(self, run_id: str) -> list[dict]:
-        """Render all committed observations without private reasoning or original prompts."""
+    def _committed_history(self, run_id: str) -> list[dict]:
+        """Validate the committed model and tool results before projecting them."""
         steps, tools, _ = self._portable_records(run_id)
         try:
-            history = build_work_history(steps=steps, tools=tools)
-            return render_handoff_history({"version": 1, "history": history["history"]})
+            return build_work_history(steps=steps, tools=tools)["history"]
         except WorkHandoffError:
             raise WorkContextUnavailableError("Saved work history cannot be replayed completely.") from None
+
+    def _portable_history(self, run_id: str) -> list[dict]:
+        """Render all committed observations for replay across execution segments."""
+        history = self._committed_history(run_id)
+        try:
+            return render_handoff_history({"version": 1, "history": history})
+        except WorkHandoffError:
+            raise WorkContextUnavailableError("Saved work history cannot be replayed completely.") from None
+
+    def completed_observations(self, run_id: str, conversation_id: str) -> dict | None:
+        """Project completed tool results as historical evidence for a new turn."""
+        run = self.get(run_id, conversation_id)
+        if run["status"] != "completed":
+            raise WorkContextUnavailableError("Saved work context is incomplete.")
+        observations = []
+        for entry in self._committed_history(run_id):
+            if entry["kind"] != "tool_result":
+                continue
+            observation = {
+                "operation": entry["tool"].removeprefix("helios_project_"),
+                "scope": {key: value for key, value in entry["arguments"].items() if key != "cursor"},
+                "status": entry["status"],
+            }
+            output = entry["output"]
+            try:
+                parsed = decode_storage_json(output)
+            except (ValueError, RecursionError):
+                parsed = output
+            if isinstance(parsed, dict):
+                parsed.pop("next_cursor", None)
+            observation["result"] = parsed
+            # Project result pages already include their paths, positions, and file version.
+            if entry["references"] and not (
+                isinstance(parsed, dict) and isinstance(parsed.get("scope"), str)
+                and isinstance(parsed.get("items"), list)
+            ):
+                observation["references"] = entry["references"]
+            observations.append(observation)
+        if not observations:
+            return None
+        return {
+            "workspace": _workspace_name(run),
+            "completed_at": run.get("finished_at"),
+            "observations": observations,
+        }
 
     def handoff_material(self, run_id: str, conversation_id: str) -> dict:
         """Project a paused boundary without claiming it or changing any saved tool request.
@@ -1202,12 +1253,7 @@ class WorkRunStore:
         """Project display metadata while omitting the host root and internal policies."""
         run = self.get(run["id"])
         snapshot = run.get("snapshot", {})
-        root = snapshot.get("workspace", {}).get("root")
         profile = self.current_segment(run["id"]).get("profile", {})
-        workspace_name = (
-            root.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
-            if root else None
-        )
         return {
             **{key: run.get(key) for key in (
                 "id", "conversation_id", "status", "kind", "started_at",
@@ -1227,7 +1273,7 @@ class WorkRunStore:
                 run["status"] == "paused" and snapshot.get("has_resume_context") is True
                 and self._checkpoint_matches(run)
             ),
-            "workspace_name": workspace_name,
+            "workspace_name": _workspace_name(run),
             "has_tool_activity": self.has_tool_activity(run["id"]),
             "profile": {
                 key: profile.get(key) for key in ("id", "name", "deployment")
