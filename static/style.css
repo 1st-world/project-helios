@@ -3971,8 +3971,7 @@ textarea::placeholder {
   opacity: 1;
 }
 
-.preferences-dialog .settings-group.settings-disclosure[open],
-.preferences-dialog .settings-group.settings-disclosure-with-help:has(> .settings-disclosure-body:not([hidden])) {
+.preferences-dialog .settings-group.settings-disclosure:where([open], .settings-disclosure-with-help:has(> .settings-disclosure-body:not([hidden]))) {
   border-color: var(--border-strong);
 }
 :is(.preferences-dialog, .storage-recovery-dialog) .settings-disclosure-header {
@@ -4025,8 +4024,7 @@ textarea::placeholder {
   color: var(--text-muted);
   transition: transform var(--motion-duration) var(--motion-easing);
 }
-:is(.preferences-dialog, .storage-recovery-dialog) .settings-disclosure[open]:not([data-expanded="false"]) > summary .settings-disclosure-chevron,
-.preferences-dialog .settings-disclosure-with-help:has(> .settings-disclosure-body:not([hidden])):not([data-expanded="false"]) > .settings-disclosure-header .settings-disclosure-chevron {
+:is(.preferences-dialog, .storage-recovery-dialog) .settings-disclosure:where([open], .settings-disclosure-with-help:has(> .settings-disclosure-body:not([hidden]))):not([data-expanded="false"]) > .settings-disclosure-header .settings-disclosure-chevron {
   transform: rotate(180deg);
 }
 :is(.preferences-dialog, .storage-recovery-dialog) .settings-disclosure .settings-disclosure-body > :first-child {
