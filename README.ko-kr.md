@@ -71,7 +71,7 @@ https://your-resource.services.ai.azure.com/api/projects/your-project
 
 ### Explore project와 진행 제어
 
-Workspace를 연결한 뒤 **Tools → Explore project**를 켜고 질문을 보냅니다. 권한은 다음 응답 한 번에 적용되며, 필요한 경우 등록된 읽기 전용 도구를 사용합니다. 파일 수정·명령 실행은 지원하지 않습니다. **Work process**에서 진행과 저장된 결과를 확인할 수 있습니다.
+Workspace를 연결한 뒤 **Tools → Explore project**를 켜고 질문을 보냅니다. 선택은 해당 대화에 저장되며 모델은 필요할 때 읽기 전용 도구를 사용할 수 있습니다. **Work process**에서 진행 상황과 저장된 결과를 확인할 수 있습니다.
 
 | 동작 | 의미 |
 | --- | --- |

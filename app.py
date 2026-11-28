@@ -43,6 +43,7 @@ from models.profile import (
     PROFILE_POLICY_FIELDS, DEFAULT_LONG_CONTEXT_THRESHOLD, ConnectionProfile,
     normalize_output_limit_settings, normalize_profile_context_settings,
 )
+from models.work_tools import WorkToolChoices, WorkToolsSelection
 from models.workspace import WorkspaceReadOptions
 from services.ai_service import AIService
 from services.app_runtime import AppRuntime, bind_runtime, configure_logging, current_runtime
@@ -438,6 +439,7 @@ class ChatRequest(ContextRequestOptions):
     workspace_session_id: str | None = Field(default=None, min_length=1, max_length=64)
     workspace_structure: WorkspaceStructureRequest | None = None
     explore_project: bool = Field(default=False, strict=True)
+    expected_work_tools_revision: int | None = Field(default=None, ge=0, strict=True)
     exploration_limits: ExplorationLimits | None = None
     profile_id: str | None = Field(default=None, min_length=1, strict=True)
     expected_profile_revision: int | None = Field(default=None, ge=0, strict=True)
@@ -463,7 +465,24 @@ class ChatRequest(ContextRequestOptions):
             raise ValueError("Project exploration requires the current Workspace revision and session, and cannot reuse a recovery receipt.")
         if self.exploration_limits is not None and not self.explore_project:
             raise ValueError("Exploration limits require explicit project exploration.")
+        if self.expected_work_tools_revision is not None and (
+            self.workspace_revision is None or self.workspace_session_id is None
+            or self.recovery_id is not None
+        ):
+            raise ValueError("A Work tools selection requires the current Workspace revision and session.")
         return self
+
+
+class WorkToolsSelectionRequest(BaseModel):
+    """Update a saved conversation or browser draft against its current scope."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_id: str | None = None
+    workspace_revision: int = Field(ge=0, strict=True)
+    workspace_session_id: str = Field(min_length=1, max_length=64)
+    enabled: WorkToolChoices
+    expected_revision: int = Field(ge=0, strict=True)
 
 
 class WorkRunControlRequest(BaseModel):
@@ -1683,6 +1702,7 @@ def workspace_payload(workspace: WorkspaceService, entries: list[dict] | None) -
         "entries": entries if entries is not None else [],
         "available": workspace.is_available(),
         "read_options": workspace.read_options.model_dump(),
+        "work_tools": runtime.conversation_workspaces.work_tools(workspace).model_dump(mode="json"),
     }
     if entries is None:
         payload["entries_loaded"] = False
@@ -1693,6 +1713,39 @@ def workspace_payload(workspace: WorkspaceService, entries: list[dict] | None) -
             payload["conversation_id"] = owner
             payload["conversation_version"] = conversation.version
     return payload
+
+
+def work_tools_conflict(selection: WorkToolsSelection) -> HTTPException:
+    """Return the current choice so a stale client can review it before retrying."""
+    return HTTPException(status_code=409, detail={
+        "code": "work_tools_changed",
+        "message": "Work tools changed. Review the current selection and try again.",
+        "work_tools": selection.model_dump(mode="json"),
+    })
+
+
+@router.put("/api/work-tools/selection")
+async def update_work_tools_selection(payload: WorkToolsSelectionRequest):
+    """Save a scoped choice without beginning any model or tool calls."""
+    workspaces = current_runtime().conversation_workspaces
+    workspace = resolve_workspace(payload.conversation_id, payload.workspace_session_id)
+    require_workspace_revision(payload.workspace_revision, payload.workspace_session_id, workspace)
+    current = workspaces.work_tools(workspace)
+    if current.revision != payload.expected_revision:
+        raise work_tools_conflict(current)
+    if payload.enabled:
+        require_selected_workspace(workspace)
+    selection = current.with_enabled(payload.enabled)
+    try:
+        if not workspaces.set_work_tools(workspace, selection):
+            raise HTTPException(status_code=400, detail="Work tools require a conversation or browser draft.")
+    except OSError as exc:
+        logger.error("Could not save Work tools (error_type=%s)", type(exc).__name__)
+        raise HTTPException(status_code=500, detail={
+            "code": "work_tools_save_failed",
+            "message": "Could not save the Work tools selection. Please try again.",
+        }) from None
+    return selection.model_dump(mode="json")
 
 
 @router.get("/api/chat/status")
@@ -1834,6 +1887,9 @@ async def update_workspace_root(
         runtime.conversation_manager.set_workspace(
             conversation, runtime.conversation_workspaces.binding(workspace),
         )
+    elif previous_revision != workspace.revision:
+        tools = runtime.conversation_workspaces.work_tools(live_workspace)
+        runtime.conversation_workspaces.set_work_tools(live_workspace, tools.with_enabled(()))
     live_workspace.root = workspace.root
     live_workspace.revision = workspace.revision
     live_workspace.read_options = workspace.read_options
@@ -3004,6 +3060,11 @@ async def chat(payload: ChatRequest, request: Request = None):
                 )
             if chat_uses_workspace(payload):
                 require_selected_workspace(live_workspace)
+            if payload.expected_work_tools_revision is not None:
+                tools = runtime.conversation_workspaces.work_tools(live_workspace)
+                if (tools.revision != payload.expected_work_tools_revision
+                        or payload.explore_project != ("explore_project" in tools.enabled)):
+                    raise work_tools_conflict(tools)
             conversation = (
                 runtime.conversation_manager.get(payload.conversation_id or "")
                 if payload.conversation_id is not None or payload.regenerate_message_index is not None

@@ -192,7 +192,13 @@ Storage의 네이티브 폴더 선택은 `/api/storage/recovery/picker/{token}`�
 
 `POST /api/workspace/context`에 같은 범위 필드를 보내면 자동 개요를 로컬에서 미리 봅니다. 모델 호출이나 MCP 프로세스는 시작하지 않습니다. 기존 `workspace_structure`와 `POST /api/workspace/structure`는 개발용 명시적 추가 구조 요청으로 유지합니다. 깊이·항목 수·절대 경로 옵션은 이 추가 요청에만 적용되며, `workspace_structure: null`은 기본 개요를 끄지 않습니다. 프로젝트 문맥 없이 대화하려면 Workspace 연결을 해제합니다.
 
-아래 예시는 폴더 선택 응답의 revision이 `1`인 경우입니다. 실제 응답의 `revision`과 `session_id`를 사용하세요. 폴더 선택 시 revision이 증가하므로 연결 전 초안의 `0`을 연결된 요청의 고정값으로 쓰면 안 됩니다.
+### 대화별 도구 선택
+
+Workspace 응답과 대화 상세는 `enabled` 배열과 독립적인 `revision`을 담은 `work_tools`를 반환합니다. 새 초안과 저장된 선택이 없는 이전 대화는 빈 배열로 시작합니다. `PUT /api/work-tools/selection`에 `workspace_revision`, `workspace_session_id`, `enabled`, `expected_revision`을 보내 선택을 저장합니다. 저장된 대화에는 `conversation_id`도 보냅니다. 지원하는 도구 ID는 `explore_project`이며, 켜려면 사용할 수 있는 Workspace가 필요합니다. 응답은 갱신된 `work_tools` 객체입니다. 선택을 저장해도 본문의 `version`과 대화 정렬 시각은 그대로 유지합니다. 초안의 선택은 첫 대화와 함께 저장합니다. 폴더나 **Automatic reading** 옵션을 바꾸면 저장된 선택이 해제됩니다.
+
+브라우저에서 전송할 때는 `POST /api/chat`에 현재 `expected_work_tools_revision`을 보내고 `explore_project`를 저장된 선택과 맞춥니다. 저장 또는 전송에 사용한 선택이 오래됐으면 `409 work_tools_changed`와 현재 선택을 담은 `detail.work_tools`를 반환합니다. 서버는 실행 전에 Workspace와 선택을 확인합니다. `expected_work_tools_revision`을 생략하면 기존과 같이 `explore_project`를 해당 요청에만 적용하며 저장된 선택은 유지합니다.
+
+아래는 한 요청에만 적용하는 API 예시입니다. 폴더 선택 응답에 나온 실제 `revision`과 `session_id`를 사용합니다.
 
 ```json
 {"prompt":"이 프로젝트의 설정 로딩을 설명해 주세요.","explore_project":true,"workspace_revision":1,"workspace_session_id":"<current session>","exploration_limits":null}

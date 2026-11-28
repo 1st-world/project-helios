@@ -192,7 +192,13 @@ Send `{"path":"<folder path>"}` to `POST /api/workspace/path-check` to check an 
 
 Send the same scope fields to `POST /api/workspace/context` to preview the automatic overview locally without model calls or MCP processes. Existing `workspace_structure` and `POST /api/workspace/structure` remain available for explicit additional structure requests in the development API. Their depth, entry-count, and absolute-path options apply only to that additional request; `workspace_structure: null` does not disable the basic overview. Disconnect the Workspace to chat without project context.
 
-The following example assumes the folder-selection response returned revision `1`. Always use that response's actual `revision` and `session_id`; selecting a folder advances the draft's revision, so the initial disconnected revision `0` is not a fixed value for connected requests.
+### Conversation tool selection
+
+Workspace responses and conversation detail include `work_tools` with an `enabled` array and an independent `revision`. New drafts and older conversations with no saved choice start with an empty array. Save the choice using `PUT /api/work-tools/selection` with `workspace_revision`, `workspace_session_id`, `enabled` and `expected_revision`. Include `conversation_id` for a saved conversation. The only supported tool ID is `explore_project`, which requires an available Workspace. The response is the updated `work_tools` object. Saving it leaves the transcript version and conversation recency intact. A draft choice is saved with its first conversation. Changing the folder or its **Automatic reading** options clears the saved choice.
+
+For browser sends, pass the current `expected_work_tools_revision` to `POST /api/chat` and set `explore_project` to match the saved selection. A stale selection on save or send returns `409 work_tools_changed` with the current choice in `detail.work_tools`. The server validates the Workspace and selection before starting a run. Omitting `expected_work_tools_revision` keeps the one-request API behavior, where `explore_project` directly controls that request and leaves any saved choice intact.
+
+The following example uses that one-request API. Use the folder-selection response's actual `revision` and `session_id`.
 
 ```json
 {"prompt":"Explain how this project loads settings.","explore_project":true,"workspace_revision":1,"workspace_session_id":"<current session>","exploration_limits":null}

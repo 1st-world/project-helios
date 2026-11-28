@@ -1,4 +1,4 @@
-"""Persist live transcripts, memory, and independently versioned model selections as local JSON."""
+"""Persist transcripts, memory, and independently versioned composer choices as local JSON."""
 
 import json
 import logging
@@ -13,6 +13,7 @@ from uuid import UUID
 
 from models.conversation import Conversation
 from models.message import Message
+from models.work_tools import WorkToolsSelection
 from models.workspace import WorkspaceBinding
 from services.attachment_errors import AttachmentReferencesUnavailableError
 from services.project_access import signature
@@ -179,10 +180,12 @@ class ConversationManager:
     def create(
         self, workspace: WorkspaceBinding | None = None, *,
         profile_id: str | None = None,
+        work_tools: WorkToolsSelection | None = None,
     ) -> Conversation:
         """Register and persist an empty conversation, rolling back on save failure."""
         conversation = Conversation(
             workspace=workspace or WorkspaceBinding(),
+            work_tools=work_tools or WorkToolsSelection(),
             profile_id=(
                 profile_id if profile_id is not None else self._default_profile_id()
             ),
@@ -233,9 +236,25 @@ class ConversationManager:
     def set_workspace(
         self, conversation: Conversation, workspace: WorkspaceBinding,
     ) -> None:
-        """Persist a changed folder atomically with the conversation's next version."""
+        """Persist a changed Workspace and revoke its saved tool selection together."""
         if conversation.workspace != workspace:
-            self._commit_changes(conversation, workspace=workspace)
+            self._commit_changes(
+                conversation, workspace=workspace,
+                work_tools=conversation.work_tools.with_enabled(()),
+            )
+
+    def set_work_tools(self, conversation: Conversation, selection: WorkToolsSelection) -> None:
+        """Save the selected tools without changing transcript authority or recency."""
+        self._require_active(conversation)
+        previous = conversation.work_tools
+        if selection == previous:
+            return
+        conversation.work_tools = selection
+        try:
+            self._save(conversation)
+        except Exception:
+            conversation.work_tools = previous
+            raise
 
     def get(self, conversation_id: str) -> Conversation | None:
         """Return a registered conversation by identifier, or None if absent."""

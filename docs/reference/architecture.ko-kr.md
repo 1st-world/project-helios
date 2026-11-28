@@ -70,7 +70,7 @@ ignore 패턴은 대소문자를 구별하며 Git 전역 설정·전역 ignore·
 | --- | --- |
 | `profiles.json` | 연결 프로필·API 키·가격·프로필별 정책과 활성 프로필. |
 | `settings.json` | 앱의 입력·출력·요약·첨부 기본 정책. |
-| `conversation/*.json` | 저장된 대화 원문·메모리 요약·응답 사용량. |
+| `conversation/*.json` | 저장된 대화 원문·메모리 요약·응답 사용량·Workspace 연결·선택한 Work tools. |
 | `data/attachments/` | 첨부 사본과 SQLite manifest. 대화·초안·요청의 사용 여부에 따라 보존·정리합니다. |
 | `data/work_runs.sqlite3` | 탐색 실행 상태·모델 응답·원본 도구 결과·호출별 사용량 참조. 실패·교체된 실행도 보존하며 자동 만료하지 않습니다. |
 | `logs/usage_calls.sqlite3` | 호출별 사용량·상태·요금 스냅샷과 집계 원장. |

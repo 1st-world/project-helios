@@ -96,7 +96,7 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     state.workspaceController?.abort();
     state.workspaceController = null;
     if (!preserveSelection) clearFocusFiles();
-    applyWorkspace({ root: binding.root, revision: binding.revision, session_id: binding.session_id, available: binding.available, read_options: binding.read_options, entries_loaded: false });
+    applyWorkspace({ ...binding, entries_loaded: false });
     state.workspaceReady = Promise.resolve();
   }
 
@@ -141,7 +141,7 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
       if (file.reference.source === 'workspace') file.available = state.workspaceAvailable
         && file.reference.workspace_revision === revision && file.reference.workspace_session_id === sessionId;
     }
-    document.dispatchEvent(new CustomEvent('workspace-change', { detail: { changed } }));
+    document.dispatchEvent(new CustomEvent('workspace-change', { detail: { changed, workTools: data.work_tools } }));
     if (changed) {
       const removed = state.pendingFiles.filter(file => file.reference.source === 'workspace').length;
       state.attachments = state.attachments.filter(file => file.reference.source === 'upload');
@@ -934,7 +934,10 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
   return {
     init, load: loadWorkspace, startDraft, selectConversation, adoptConversation, clearFocusFiles, setGenerating, beforeDialogClose, beforeAttachmentDialogClose, chooseWorkspace,
     restorePicker: picker.restore, getAttachmentSelection, openFileDialog, getWorkspaceContext,
-    getWorkspaceInfo() { return { root: state.workspaceRoot, revision: state.workspaceRevision, sessionId: state.workspaceSessionId }; },
+    getWorkspaceInfo() {
+      return { root: state.workspaceRoot, revision: state.workspaceRevision, sessionId: state.workspaceSessionId,
+        conversationId: state.conversationId, available: state.workspaceAvailable };
+    },
     modelContextChanged() { invalidateInspection(); updateSelection(); }
   };
 }

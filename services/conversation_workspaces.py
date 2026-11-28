@@ -2,11 +2,12 @@
 
 from collections import OrderedDict
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from pydantic import ValidationError
 
+from models.work_tools import WorkToolsSelection
 from models.workspace import WorkspaceBinding
 from services.conversation_service import ConversationManager
 from services.workspace_service import WorkspaceService
@@ -18,6 +19,7 @@ class DraftWorkspace:
 
     workspace: WorkspaceService
     conversation_id: str | None = None
+    work_tools: WorkToolsSelection = field(default_factory=WorkToolsSelection)
 
 
 class ConversationWorkspaces:
@@ -51,8 +53,12 @@ class ConversationWorkspaces:
 
     def snapshot_drafts(self) -> list[dict]:
         """Retain bounded draft bindings for one managed restart without saving transcripts."""
-        return [{"binding": self.binding(draft.workspace).model_dump(), "conversation_id": draft.conversation_id}
-                for draft in self.drafts.values()]
+        return [
+            {"binding": self.binding(draft.workspace).model_dump(),
+             "conversation_id": draft.conversation_id,
+             "work_tools": draft.work_tools.model_dump(mode="json")}
+            for draft in self.drafts.values()
+        ]
 
     def restore_drafts(self, snapshot: object) -> None:
         """Rebuild the preceding worker's browser draft identities from its private handoff."""
@@ -62,11 +68,14 @@ class ConversationWorkspaces:
             try:
                 binding = WorkspaceBinding.model_validate(item["binding"])
                 conversation_id = item.get("conversation_id")
+                work_tools = WorkToolsSelection.model_validate(item.get("work_tools", {}))
             except (KeyError, TypeError, ValidationError):
                 continue
             if conversation_id is not None and not isinstance(conversation_id, str):
                 continue
-            self.drafts[binding.session_id] = DraftWorkspace(self._workspace_from(binding), conversation_id)
+            self.drafts[binding.session_id] = DraftWorkspace(
+                self._workspace_from(binding), conversation_id, work_tools,
+            )
 
     @staticmethod
     def _workspace_from(binding: WorkspaceBinding) -> WorkspaceService:
@@ -106,6 +115,7 @@ class ConversationWorkspaces:
             return conversation
         conversation = self.manager.create(
             self.binding(workspace), profile_id=profile_id,
+            work_tools=draft.work_tools if draft is not None else None,
         )
         self.saved[conversation.id] = copy(workspace)
         self.owners[id(self.saved[conversation.id])] = conversation.id
@@ -116,6 +126,30 @@ class ConversationWorkspaces:
     def owner(self, workspace: WorkspaceService) -> str | None:
         """Identify the conversation whose version and request slot guard this selection."""
         return self.owners.get(id(workspace))
+
+    def work_tools(self, workspace: WorkspaceService) -> WorkToolsSelection:
+        """Read the applicable saved or draft choice without altering either scope."""
+        owner = self.owner(workspace)
+        if owner is not None:
+            conversation = self.manager.get(owner)
+            if conversation is not None:
+                return conversation.work_tools
+        draft = self.drafts.get(workspace.session_id)
+        return draft.work_tools if draft is not None else WorkToolsSelection()
+
+    def set_work_tools(self, workspace: WorkspaceService, selection: WorkToolsSelection) -> bool:
+        """Save a conversation choice or update an active draft with no transcript."""
+        owner = self.owner(workspace)
+        if owner is not None:
+            conversation = self.manager.get(owner)
+            if conversation is not None:
+                self.manager.set_work_tools(conversation, selection)
+                return True
+        draft = self.drafts.get(workspace.session_id)
+        if draft is None or draft.conversation_id is not None:
+            return False
+        draft.work_tools = selection
+        return True
 
     def forget(self, conversation_id: str) -> None:
         """Drop cached metadata after deletion while in-flight work keeps its own guard."""

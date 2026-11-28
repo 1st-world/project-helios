@@ -71,7 +71,7 @@ File selection requires the native picker. Workspace also accepts a manually ent
 
 ### Explore project and progress controls
 
-Connect a Workspace, enable **Tools → Explore project**, and send your question. Permission applies once to the next response; the model uses registered read-only tools when needed. File edits and command execution are unsupported. Open **Work process** to inspect progress and saved results.
+Connect a Workspace, enable **Tools → Explore project**, and send your question. The choice is saved for this conversation. The model can use read-only tools when needed. Open **Work process** to inspect progress and saved results.
 
 | Action | Behavior |
 | --- | --- |

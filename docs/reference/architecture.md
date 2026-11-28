@@ -70,7 +70,7 @@ Provisional local resource limits are 64 KiB per result, 256 KiB per stdio messa
 | --- | --- |
 | `profiles.json` | Connection profiles, API keys, pricing, profile policies, and the active profile. |
 | `settings.json` | App defaults for input, output, summaries, and attachments. |
-| `conversation/*.json` | Saved original messages, memory summaries, and reply usage. |
+| `conversation/*.json` | Saved original messages, memory summaries, reply usage, Workspace binding, and selected Work tools. |
 | `data/attachments/` | Attachment copies and the SQLite manifest, retained or cleaned according to conversation, draft, and request references. |
 | `data/work_runs.sqlite3` | Exploration states, model responses, original tool results, and per-call usage references. Failed and replaced runs remain stored without automatic expiration. |
 | `logs/usage_calls.sqlite3` | Per-call usage, status, pricing snapshots, and the aggregation ledger. |

@@ -556,8 +556,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     state.conversationLoading = false;
     selectModel?.(data.id, data);
     setPausedRun(data.id, data.paused_run);
-    selectWorkspace?.(data.id, { ...data.workspace, available: data.workspace_available }, { preserveSelection: preserveScroll });
-    if (!preserveScroll) exploration?.resetChoice();
+    selectWorkspace?.(data.id, { ...data.workspace, available: data.workspace_available, work_tools: data.work_tools }, { preserveSelection: preserveScroll });
     const summaryStates = new Map();
     if (state.conversationId === id) {
       for (const [message, summary] of responseSummaries) {
@@ -613,7 +612,6 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     onConversationChange(null);
     state.requestFeedback.delete(null);
     clearFocusFiles();
-    exploration?.resetChoice();
     exploration?.show(null);
     footerDisclosure.finish();
     disposeMessageDisclosures();
@@ -762,7 +760,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     } catch (error) {
       if (error.name === 'AbortError') throw error;
     }
-    return { ...describeRequestError(payload, 'Request failed.', status), code: payload?.detail?.code };
+    return { ...describeRequestError(payload, 'Request failed.', status), code: payload?.detail?.code,
+      workTools: payload?.detail?.work_tools };
   }
 
   async function sendMessage(options = {}) {
@@ -879,7 +878,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       requestScope = workspaceContext;
       controller.signal.throwIfAborted();
       if (requestViewVersion !== state.conversationLoadVersion) throw new DOMException('Conversation changed during preparation.', 'AbortError');
-      const explorationContext = options.recoveryId || options.resumeRun ? {} : exploration?.selection() || {};
+      const explorationContext = options.recoveryId || options.resumeRun || !exploration
+        ? {} : await prepare(exploration.selection);
       if (newTurn) {
         submittedFiles = await prepare(getAttachmentSelection);
         if (submittedFiles.length) clientMessageId = crypto.randomUUID();
@@ -914,6 +914,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       if (!response.ok) {
         receiptUncertain = false;
         const feedback = await readResponseError(response);
+        if (feedback.workTools && requestViewVersion === state.conversationLoadVersion) exploration?.restoreSelection(feedback.workTools);
         if (feedback.code?.startsWith('conversation_profile_') || feedback.code?.startsWith('handoff_')) await refreshModelSelection?.(requestConversationId);
         throw Object.assign(new Error(feedback.message), { feedback });
       }
@@ -1274,10 +1275,10 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     if (!isCurrent()) return toast('The original question is no longer available in this conversation branch.', 'info');
     const replacesDraft = prompt.value.trim() && prompt.value !== source.content;
     if (!await showActionDialog({ title: 'Prepare a new request?',
-      description: 'Copy this question to the composer and select Explore project for a new request. You can reuse attachments from the original message. Review the composer and press Send when ready.'
+      description: 'Copy this question to the composer and turn on Explore project. You can reuse attachments from the original message. Review the composer and press Send when ready.'
         + (replacesDraft ? ' This replaces your current message draft.' : ''),
       confirmLabel: 'Prepare', danger: Boolean(replacesDraft) }) || !isCurrent()) return;
-    if (!await exploration.selectForNextResponse(isCurrent) || !isCurrent()) return;
+    if (!await exploration.enableExplore(isCurrent) || !isCurrent()) return;
     prompt.value = source.content;
     autoResize();
     prompt.focus();

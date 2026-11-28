@@ -1,4 +1,4 @@
-"""Represent persisted conversations, transcript memory, and independent model selections."""
+"""Represent conversations, transcript memory, and independent composer selections."""
 
 import logging
 from dataclasses import dataclass, field
@@ -6,12 +6,13 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from models.message import Message
+from models.work_tools import WorkToolsSelection
 from models.workspace import WorkspaceBinding
 
 
 @dataclass
 class Conversation:
-    """Hold transcript authority and an independent revision for the next response's model."""
+    """Hold transcript authority and independently versioned composer choices."""
 
     id: str = field(default_factory=lambda: str(uuid4()))
     title: str = "New conversation"
@@ -29,6 +30,7 @@ class Conversation:
     profile_revision: int = 0
     profile_initialized: bool = field(default=True, repr=False, compare=False)
     workspace: WorkspaceBinding = field(default_factory=WorkspaceBinding)
+    work_tools: WorkToolsSelection = field(default_factory=WorkToolsSelection)
     is_deleted: bool = field(default=False, repr=False, compare=False)
 
     def to_dict(self, include_messages: bool = True) -> dict:
@@ -42,6 +44,7 @@ class Conversation:
             "summarized_message_count": self.summarized_message_count,
             "version": self.version,
             "workspace": self.workspace.model_dump(),
+            "work_tools": self.work_tools.model_dump(mode="json"),
         }
         # Preserve absent legacy fields until the selection is initialized durably.
         if self.profile_initialized:
@@ -107,4 +110,5 @@ class Conversation:
             profile_id=profile_id, profile_revision=profile_revision,
             profile_initialized="profile_id" in data,
             workspace=WorkspaceBinding.model_validate(data.get("workspace", {})),
+            work_tools=WorkToolsSelection.model_validate(data.get("work_tools", {})),
         )
