@@ -1,6 +1,7 @@
 /* Present field feedback while preserving control descriptions and disclosure structure. */
 
 import { setStatusIcon, setStatusMessage } from './ui.js';
+import { revealDisclosureAncestors } from './disclosure.js';
 
 export function setFieldFeedback(input, feedback, visible) {
   feedback.hidden = !visible;
@@ -43,11 +44,7 @@ export function createFieldValidation(container, updateValidity = () => {}) {
   }
 
   function focusError(input) {
-    let disclosure = input.closest('details');
-    while (disclosure && container.contains(disclosure)) {
-      disclosure.open = true;
-      disclosure = disclosure.parentElement.closest('details');
-    }
+    revealDisclosureAncestors(input, container);
     input.focus();
     messages.get(input).scrollIntoView({ block: 'nearest' });
   }

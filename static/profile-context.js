@@ -7,13 +7,13 @@ import { setFieldFeedback } from './field-validation.js';
 
 export function createProfileContext({ isSaving }) {
   const dialog = $('#settings-dialog');
-  const disclosure = $('#profile-context-settings');
+  const panel = $('#profile-context-settings-body');
   const policyTitle = $('#profile-context-effective-title');
   const policyStatus = $('#profile-context-effective-status');
   const policyValues = $('#profile-context-effective');
   const retry = $('#profile-context-retry');
-  const fields = new Map([...disclosure.querySelectorAll('[data-profile-context]')].map(input => [input.dataset.profileContext, input]));
-  const resets = [...disclosure.querySelectorAll('[data-clear-profile-context]')];
+  const fields = new Map([...panel.querySelectorAll('[data-profile-context]')].map(input => [input.dataset.profileContext, input]));
+  const resets = [...panel.querySelectorAll('[data-clear-profile-context]')];
   const state = { profile: null, timer: null, controller: null, loadedKey: null, usesLegacyAppBudget: false };
 
   function savedValue(name) {
@@ -93,7 +93,7 @@ export function createProfileContext({ isSaving }) {
 
   function schedulePreview(delay = 0, { retrying = false } = {}) {
     cancelPreview();
-    if (!disclosure.open || !dialog.open || $('#settings-connections').hidden) return;
+    if (panel.hidden || !dialog.open || $('#settings-connections').hidden) return;
 
     const profileId = state.profile?.id ?? null;
     const edits = changes(Boolean(profileId));
@@ -295,7 +295,8 @@ export function createProfileContext({ isSaving }) {
         target.focus({ preventScroll: true });
       };
     });
-    disclosure.addEventListener('toggle', () => schedulePreview());
+    const panelObserver = new MutationObserver(() => schedulePreview());
+    panelObserver.observe(panel, { attributeFilter: ['hidden'] });
     retry.onclick = () => schedulePreview(0, { retrying: true });
     dialog.addEventListener('settings-panel-change', () => schedulePreview());
     dialog.addEventListener('tokenizer-changed', () => {

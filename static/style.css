@@ -3971,7 +3971,8 @@ textarea::placeholder {
   opacity: 1;
 }
 
-.preferences-dialog .settings-group.settings-disclosure[open] {
+.preferences-dialog .settings-group.settings-disclosure[open],
+.preferences-dialog .settings-group.settings-disclosure-with-help:has(> .settings-disclosure-body:not([hidden])) {
   border-color: var(--border-strong);
 }
 :is(.preferences-dialog, .storage-recovery-dialog) .settings-disclosure-header {
@@ -4005,24 +4006,27 @@ textarea::placeholder {
   line-height: var(--line-height-heading);
   overflow-wrap: anywhere;
 }
-.preferences-dialog h3.settings-disclosure-title {
+.preferences-dialog :is(h3.settings-disclosure-title, .settings-disclosure-title:has(> h3)) {
   color: var(--text-main);
   font-size: var(--font-size-title-section);
 }
 :is(.preferences-dialog, .storage-recovery-dialog) .settings-disclosure-title > svg,
+.preferences-dialog .settings-disclosure-with-help .settings-disclosure-toggle > svg,
 :is(.preferences-dialog, .storage-recovery-dialog) .settings-disclosure-chevron {
   flex: none;
   width: 14px;
   height: 14px;
 }
-:is(.preferences-dialog, .storage-recovery-dialog) .settings-disclosure-title > svg {
+:is(.preferences-dialog, .storage-recovery-dialog) .settings-disclosure-title > svg,
+.preferences-dialog .settings-disclosure-with-help .settings-disclosure-toggle > svg {
   color: var(--accent);
 }
 :is(.preferences-dialog, .storage-recovery-dialog) .settings-disclosure-chevron {
   color: var(--text-muted);
   transition: transform var(--motion-duration) var(--motion-easing);
 }
-:is(.preferences-dialog, .storage-recovery-dialog) .settings-disclosure[open]:not([data-expanded="false"]) > summary .settings-disclosure-chevron {
+:is(.preferences-dialog, .storage-recovery-dialog) .settings-disclosure[open]:not([data-expanded="false"]) > summary .settings-disclosure-chevron,
+.preferences-dialog .settings-disclosure-with-help:has(> .settings-disclosure-body:not([hidden])):not([data-expanded="false"]) > .settings-disclosure-header .settings-disclosure-chevron {
   transform: rotate(180deg);
 }
 :is(.preferences-dialog, .storage-recovery-dialog) .settings-disclosure .settings-disclosure-body > :first-child {
@@ -4040,6 +4044,48 @@ textarea::placeholder {
   padding-right: 0;
   padding-left: 0;
   border-top: 0;
+}
+
+.preferences-dialog .settings-disclosure-with-help > .settings-disclosure-header {
+  position: relative;
+  isolation: isolate;
+}
+.preferences-dialog .settings-disclosure-with-help > .settings-disclosure-body[hidden] {
+  /* A panel with hidden="until-found" still has a layout box, so remove its vertical spacing while collapsed. */
+  padding-block: 0;
+  border-top: 0;
+}
+.preferences-dialog .settings-disclosure-with-help .settings-disclosure-title > :is(h3, h4) {
+  min-width: 0;
+  margin: 0;
+  font: inherit;
+}
+.preferences-dialog .settings-disclosure-with-help .settings-disclosure-toggle {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 0;
+  gap: 6px;
+  background: transparent;
+  text-align: left;
+}
+.preferences-dialog .settings-disclosure-with-help .settings-disclosure-toggle::after {
+  /* Preserve the full header hit area around the independent help button. */
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  content: "";
+}
+.preferences-dialog .settings-disclosure-with-help .settings-disclosure-toggle:focus-visible {
+  outline: none;
+}
+.preferences-dialog .settings-disclosure-with-help .settings-disclosure-toggle:focus-visible::after {
+  outline: 2px solid var(--border-focus);
+  outline-offset: -2px;
+}
+.preferences-dialog .settings-disclosure-with-help .help-popover-trigger {
+  position: relative;
+  z-index: 2;
 }
 
 .preferences-dialog .settings-editor-panel {
@@ -5107,7 +5153,7 @@ textarea::placeholder {
 .pricing-accordion-status[data-state="invalid"] svg {
   color: var(--danger);
 }
-.pricing-accordion-body {
+.pricing-accordion-body:not([hidden]) {
   display: flex;
   flex-direction: column;
   gap: 2px;

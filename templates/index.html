@@ -597,9 +597,15 @@
               </div>
             </div>
           </section>
-          <details id="attachment-resource-settings" class="settings-group settings-attachment-resources settings-disclosure">
-            <summary class="settings-disclosure-header"><h3 class="settings-disclosure-title">Attachment resource limits<button class="help-popover-trigger" type="button" popovertarget="settings-help-attachments" aria-controls="settings-help-attachments" aria-expanded="false" aria-label="About attachment resource limits" title="About attachment resource limits"><i data-lucide="info" aria-hidden="true"></i></button></h3><i data-lucide="chevron-down" class="settings-disclosure-chevron" aria-hidden="true"></i></summary>
-            <div class="settings-disclosure-body settings-group-body">
+          <section id="attachment-resource-settings" class="settings-group settings-attachment-resources settings-disclosure settings-disclosure-with-help">
+            <div class="settings-disclosure-header">
+              <div class="settings-disclosure-title">
+                <h3><button class="settings-disclosure-toggle" type="button" aria-controls="attachment-resource-settings-body" aria-expanded="false"><span>Attachment resource limits</span></button></h3>
+                <button class="help-popover-trigger" type="button" popovertarget="settings-help-attachments" aria-controls="settings-help-attachments" aria-expanded="false" aria-label="About attachment resource limits" title="About attachment resource limits"><i data-lucide="info" aria-hidden="true"></i></button>
+              </div>
+              <i data-lucide="chevron-down" class="settings-disclosure-chevron" aria-hidden="true"></i>
+            </div>
+            <div id="attachment-resource-settings-body" class="settings-disclosure-body settings-group-body" hidden="until-found">
               <div class="settings-field-group" role="group" aria-labelledby="attachment-selection-limits-title">
                 <h4 id="attachment-selection-limits-title" class="settings-field-title">File selection</h4>
                 <div class="settings-preference-row" data-field-row>
@@ -670,7 +676,7 @@
                 </div>
               </div>
             </div>
-          </details>
+          </section>
         </div>
         <div class="dialog-footer settings-editor-footer">
           <p id="app-settings-status" class="dialog-footer-status" role="status"></p>
@@ -730,12 +736,15 @@
                 </div>
                 <span id="api-key-hint" class="field-hint">Blank keeps the saved key; a new value replaces it.</span>
               </div>
-              <details id="profile-context-settings" class="profile-context-settings settings-disclosure settings-subgroup-disclosure">
-                <summary class="settings-disclosure-header">
-                  <h4 class="settings-disclosure-title"><i data-lucide="sliders-horizontal" aria-hidden="true"></i>Context & memory<button class="help-popover-trigger" type="button" popovertarget="settings-help-profile-context" aria-controls="settings-help-profile-context" aria-expanded="false" aria-label="About profile context and memory" title="About profile context and memory"><i data-lucide="info" aria-hidden="true"></i></button></h4>
+              <section id="profile-context-settings" class="profile-context-settings settings-disclosure settings-subgroup-disclosure settings-disclosure-with-help">
+                <div class="settings-disclosure-header">
+                  <div class="settings-disclosure-title">
+                    <h4><button class="settings-disclosure-toggle" type="button" aria-controls="profile-context-settings-body" aria-expanded="false"><i data-lucide="sliders-horizontal" aria-hidden="true"></i><span>Context &amp; memory</span></button></h4>
+                    <button class="help-popover-trigger" type="button" popovertarget="settings-help-profile-context" aria-controls="settings-help-profile-context" aria-expanded="false" aria-label="About profile context and memory" title="About profile context and memory"><i data-lucide="info" aria-hidden="true"></i></button>
+                  </div>
                   <i data-lucide="chevron-down" class="settings-disclosure-chevron" aria-hidden="true"></i>
-                </summary>
-                <div class="settings-disclosure-body">
+                </div>
+                <div id="profile-context-settings-body" class="settings-disclosure-body" hidden="until-found">
                   <div class="settings-field-group" role="group" aria-labelledby="profile-input-output-title">
                     <h5 id="profile-input-output-title" class="settings-field-title">Input & output</h5>
                     <div class="settings-preference-row" data-field-row>
@@ -826,14 +835,17 @@
                     <div id="profile-context-effective" class="settings-policy-values"></div>
                   </section>
                 </div>
-              </details>
-              <details id="profile-pricing-accordion" class="pricing-accordion settings-disclosure settings-subgroup-disclosure">
-                <summary class="settings-disclosure-header">
-                  <h4 class="settings-disclosure-title"><i data-lucide="calculator" aria-hidden="true"></i>Token pricing<button class="help-popover-trigger" type="button" popovertarget="settings-help-pricing" aria-controls="settings-help-pricing" aria-expanded="false" aria-label="About token pricing" title="About token pricing"><i data-lucide="info" aria-hidden="true"></i></button></h4>
+              </section>
+              <section id="profile-pricing-accordion" class="pricing-accordion settings-disclosure settings-subgroup-disclosure settings-disclosure-with-help">
+                <div class="settings-disclosure-header">
+                  <div class="settings-disclosure-title">
+                    <h4><button class="settings-disclosure-toggle" type="button" aria-controls="profile-pricing-accordion-body" aria-expanded="false" aria-describedby="pricing-accordion-status"><i data-lucide="calculator" aria-hidden="true"></i><span>Token pricing</span></button></h4>
+                    <button class="help-popover-trigger" type="button" popovertarget="settings-help-pricing" aria-controls="settings-help-pricing" aria-expanded="false" aria-label="About token pricing" title="About token pricing"><i data-lucide="info" aria-hidden="true"></i></button>
+                  </div>
                   <span class="pricing-accordion-status" id="pricing-accordion-status" data-state="empty"><i data-lucide="circle-dashed" aria-hidden="true"></i> Not configured</span>
                   <i data-lucide="chevron-down" class="settings-disclosure-chevron" aria-hidden="true"></i>
-                </summary>
-                <div class="pricing-accordion-body settings-disclosure-body">
+                </div>
+                <div id="profile-pricing-accordion-body" class="pricing-accordion-body settings-disclosure-body" hidden="until-found">
                   <p id="pricing-completeness-status" class="pricing-completeness field-hint" role="status" hidden></p>
                   <div class="pricing-tier-block">
                     <div class="tier-header">
@@ -880,7 +892,7 @@
                     <span id="long-pricing-hint" class="field-hint">Long-context rates apply above the input-token breakpoint, including cache tokens. A blank breakpoint uses 272,000 tokens. Each blank rate uses its corresponding standard rate.</span>
                   </div>
                 </div>
-              </details>
+              </section>
             </div>
           </section>
         </div>

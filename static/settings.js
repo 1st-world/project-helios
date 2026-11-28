@@ -20,10 +20,14 @@ function panelScroller(panel) {
 function initializeSettingsDisclosures() {
   const dialog = $('#settings-dialog');
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-  const disclosures = [...dialog.querySelectorAll('.settings-disclosure')].map(details => ({ details,
-    controller: createDisclosure(details, details.querySelector(':scope > .settings-disclosure-body'), reducedMotion) }));
+  const disclosures = [...dialog.querySelectorAll('.settings-disclosure')].map(group => {
+    const body = group.querySelector(':scope > .settings-disclosure-body');
+    const header = group.querySelector(':scope > .settings-disclosure-header');
+    const button = header.querySelector('.settings-disclosure-toggle');
+    return { group, controller: createDisclosure(group, body, reducedMotion, { header, button }) };
+  });
   dialog.addEventListener('settings-panel-change', () => {
-    disclosures.filter(({ details }) => details.closest('.settings-panel').hidden).forEach(({ controller }) => controller.finish());
+    disclosures.filter(({ group }) => group.closest('.settings-panel').hidden).forEach(({ controller }) => controller.finish());
   });
   dialog.addEventListener('close', () => {
     if (!dialog.open) disclosures.forEach(({ controller }) => controller.finish());
