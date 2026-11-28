@@ -18,14 +18,28 @@ The current version is **`0.5.0-alpha`**. The app UI is in English.
 
 ## Getting started
 
-These commands use **Windows PowerShell and Python 3.12**. You need a Microsoft Foundry Deployment that supports the Responses API, its API key, and a browser. No Node.js or frontend build is required.
+Helios requires **Python 3.12 or later**. Installation and server shutdown were verified on Windows with Python 3.12 and 3.13. Versions newer than 3.13 may have dependency or runtime compatibility issues.
 
-Run from the project root:
+You also need a Microsoft Foundry Deployment that supports the Responses API, its API key, and a browser. No Node.js or frontend build is required.
+
+Run the commands for your operating system from the project root.
+
+**Windows (PowerShell or Command Prompt)**
 
 ```powershell
+python --version
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe app.py
+```
+
+**macOS or Linux**
+
+```sh
+python3 --version
+python3 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
+./.venv/bin/python app.py
 ```
 
 Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser. Press `Ctrl + C` in the terminal to stop the server.

@@ -32,8 +32,16 @@ UI 문장이나 동작 문구에서 특정 모델·프로필·대화 등의 이�
 
 `python app.py`는 관리 실행기를 시작합니다. 워커는 자신의 설정과 유지보수 세션을 `create_app()`에 전달합니다. 개발 중 자동 리로드가 필요하면 Uvicorn을 직접 실행합니다. 이때 `app:app`은 같은 팩터리로 만든 기본 앱을 제공하며 Settings에서 기본 검사를 실행할 수 있습니다. [관리 실행기](#settings에서-실행하는-검사)로 시작하면 Settings에서 심층 검사도 실행할 수 있습니다.
 
+**Windows**
+
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn app:app --reload --host 127.0.0.1 --port 8000
+```
+
+**Linux 또는 macOS**
+
+```sh
+./.venv/bin/python -m uvicorn app:app --reload --host 127.0.0.1 --port 8000
 ```
 
 앱 팩터리는 라우트를 등록하고 정적 자원을 연결합니다. 앱은 ASGI 시작 단계에서 저장소 잠금을 획득한 뒤 서비스를 초기화합니다. 종료 시 백그라운드 작업을 중단하고 파일·폴더 선택 세션, Provider 클라이언트, 데이터베이스 연결을 정리한 뒤 잠금을 해제합니다. 테스트 등에서 ASGI 앱을 직접 호출할 때는 수명 주기도 실행해야 합니다.

@@ -2,7 +2,9 @@
 
 import argparse
 import asyncio
+import logging
 import os
+import socket
 import subprocess
 import sys
 from contextlib import suppress
@@ -24,6 +26,8 @@ from services.storage_recovery import (
     RecoveryError, plan_attachment_recovery, recovery_preview_report, resolve_recovery_backup, restore_attachment_copy,
 )
 
+
+logger = logging.getLogger(__name__)
 
 OFFLINE_LABELS = {None: "deep check", RECOVERY_PREVIEW: "recovery preview", RECOVERY_APPLY: "recovery copy"}
 
@@ -142,22 +146,28 @@ def _save_result(root: Path, result: dict) -> None:
 
 def _wait_for_worker(command: list[str]) -> tuple[int, bool]:
     """Wait for normal exit and request graceful stop when the launcher is interrupted."""
-    options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+    windows = os.name == "nt"
+    options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if windows
                else {"start_new_session": True})
+    # Timed waits let Windows dispatch Ctrl+C both before and during shutdown.
+    timeout = 0.2 if windows else None
+    interrupted = False
     with subprocess.Popen(command, cwd=PROJECT_ROOT, stdin=subprocess.PIPE, **options) as child:
-        try:
-            if os.name != "nt":
-                return child.wait(), False
-            # Windows can dispatch Ctrl+C in Python between timed process waits.
-            while True:
-                try:
-                    return child.wait(timeout=0.2), False
-                except subprocess.TimeoutExpired:
-                    continue
-        except KeyboardInterrupt:
-            child.stdin.close()
-            child.wait()
-            return 130, True
+        while True:
+            try:
+                exit_code = child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                continue
+            except KeyboardInterrupt:
+                if not interrupted:
+                    child.stdin.close()
+                    interrupted = True
+                elif windows:
+                    print("Helios is waiting for the worker to finish shutting down.", file=sys.stderr, flush=True)
+                else:
+                    raise
+            else:
+                return (130 if interrupted else exit_code), interrupted
 
 
 def run_managed(root: Path, port: int) -> int:
@@ -191,6 +201,37 @@ def run_managed(root: Path, port: int) -> int:
             print("Starting Helios again.", flush=True)
 
 
+def _windows_worker_loop() -> asyncio.AbstractEventLoop:
+    """Keep Windows subprocess support and let disconnected client sockets finish closing."""
+    from asyncio.windows_events import IocpProactor, ProactorEventLoop
+    from errno import WSAECONNABORTED, WSAECONNRESET, WSAENOTCONN
+
+    class AcceptedSocket(socket.socket):
+        """Let the Proactor detach an accepted socket even if shutdown fails."""
+
+        def shutdown(self, how: int) -> None:
+            """Continue final transport cleanup after a Windows socket shutdown error."""
+            try:
+                super().shutdown(how)
+            except OSError as error:
+                if how != socket.SHUT_RDWR:
+                    raise
+                # A failed full shutdown must still reach socket close and server detach.
+                if getattr(error, "winerror", None) not in (WSAECONNABORTED, WSAECONNRESET, WSAENOTCONN):
+                    logger.warning("Windows client socket shutdown failed. Continuing connection cleanup.", exc_info=True)
+
+    class WorkerProactor(IocpProactor):
+        """Use the worker's socket cleanup handling for incoming connections."""
+
+        def _get_accept_socket(self, family: int) -> socket.socket:
+            """Create the nonblocking socket used by the next accept operation."""
+            client = AcceptedSocket(family)
+            client.setblocking(False)
+            return client
+
+    return ProactorEventLoop(WorkerProactor())
+
+
 def _serve_worker(root: Path, channel: Path, port: int) -> int:
     """Run one isolated server child and gracefully stop if its launcher exits."""
     import uvicorn
@@ -221,7 +262,7 @@ def _serve_worker(root: Path, channel: Path, port: int) -> int:
         Thread(target=watch_launcher, args=(asyncio.get_running_loop(),), daemon=True).start()
         await server.serve()
 
-    asyncio.run(serve())
+    asyncio.run(serve(), loop_factory=_windows_worker_loop if sys.platform == "win32" else None)
     return 0 if server.started else 1
 
 

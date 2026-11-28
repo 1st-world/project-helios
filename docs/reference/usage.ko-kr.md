@@ -120,10 +120,18 @@ Context window와 최대 입력을 모두 선언하면 메모리는 더 작은 �
 
 Helios를 실행하는 컴퓨터에서 **Settings → Context & attachments → Token estimation**을 엽니다. 파일이 없으면 **Download vocabulary**를, 무결성 검증에 실패하면 **Repair vocabulary**를 선택합니다. Helios는 받은 용량과, 다운로드 서버가 제공하는 경우 전체 용량을 표시합니다. 다운로드를 검증해 설치하면 새 요청부터 바로 적용되며 오프라인에서도 사용할 수 있습니다. 다운로드에는 모델 API 호출이 발생하지 않습니다.
 
-콘솔에서는 다음 명령으로 같은 설치 동작을 실행할 수 있습니다.
+터미널에서 어휘 파일을 설치하려면 다음 명령을 운영체제에 맞게 실행합니다.
+
+**Windows**
 
 ```powershell
 .\.venv\Scripts\python.exe -m services.token_estimator --download
+```
+
+**Linux 또는 macOS**
+
+```sh
+./.venv/bin/python -m services.token_estimator --download
 ```
 
 어휘 파일은 사용자가 요청할 때만 내려받습니다. 프로필의 입력 추정 방식은 **Saved effective policy**에서 확인할 수 있습니다.

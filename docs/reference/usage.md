@@ -120,10 +120,18 @@ Local estimation uses a verified `o200k_base` vocabulary when available. Otherwi
 
 On the computer running Helios, open **Settings → Context & attachments → Token estimation**. Select **Download vocabulary** if the file is missing or **Repair vocabulary** if verification failed. Helios shows how much it has received and the total when the source provides it, then verifies the download before installation. New requests use the vocabulary immediately, and it remains available offline. The download makes no model API calls.
 
-For console setup, run the same installer with the following command.
+To install the vocabulary from a terminal, use the following command for your operating system.
+
+**Windows**
 
 ```powershell
 .\.venv\Scripts\python.exe -m services.token_estimator --download
+```
+
+**Linux or macOS**
+
+```sh
+./.venv/bin/python -m services.token_estimator --download
 ```
 
 The app downloads the vocabulary only on request. The profile's **Saved effective policy** shows which method it uses for its input estimate.

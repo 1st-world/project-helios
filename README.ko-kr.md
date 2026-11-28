@@ -18,14 +18,28 @@ Microsoft Foundry에 배포한 모델을 자신의 API 키로 사용하는 로�
 
 ## 시작하기
 
-아래 명령은 **Windows PowerShell과 Python 3.12** 기준입니다. Responses API를 지원하는 Microsoft Foundry Deployment와 API 키, 브라우저가 필요합니다. Node.js나 프런트엔드 빌드는 필요하지 않습니다.
+Helios를 실행하려면 **Python 3.12 이상**이 필요합니다. Windows에서 Python 3.12와 3.13으로 설치 및 서버 종료를 검증했습니다. 3.13보다 최신 버전에서는 의존성 설치나 앱 실행에 문제가 있을 수 있습니다.
 
-프로젝트 루트에서 실행합니다.
+Responses API를 지원하는 Microsoft Foundry Deployment와 API 키, 브라우저도 필요합니다. Node.js나 프런트엔드 빌드는 필요하지 않습니다.
+
+프로젝트 루트에서 운영체제에 맞는 명령을 실행합니다.
+
+**Windows (PowerShell 또는 명령 프롬프트)**
 
 ```powershell
+python --version
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe app.py
+```
+
+**macOS 또는 Linux**
+
+```sh
+python3 --version
+python3 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
+./.venv/bin/python app.py
 ```
 
 브라우저에서 [http://127.0.0.1:8000](http://127.0.0.1:8000)을 엽니다. 종료할 때는 터미널에서 `Ctrl + C`를 누릅니다.

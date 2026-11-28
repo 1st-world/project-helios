@@ -32,8 +32,16 @@ Use `“name”` when UI prose or action text refers directly to a specific mode
 
 `python app.py` starts the managed launcher. The worker passes its settings and maintenance session to `create_app()`. For automatic reload during development, run Uvicorn directly. `app:app` serves the default instance from the same factory and supports basic checks in Settings. The [managed launcher](#checks-from-settings) also supports deep checks from Settings.
 
+**Windows**
+
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn app:app --reload --host 127.0.0.1 --port 8000
+```
+
+**Linux or macOS**
+
+```sh
+./.venv/bin/python -m uvicorn app:app --reload --host 127.0.0.1 --port 8000
 ```
 
 The factory registers routes and mounts static assets. During ASGI startup, the app acquires the storage lock before initializing services. During shutdown, it stops its background tasks and closes picker sessions, Provider clients, and databases before releasing the lock. Tests and other code that call the ASGI app directly must run its lifespan.
