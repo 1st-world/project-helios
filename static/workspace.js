@@ -414,7 +414,7 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
   function setGenerating(value) {
     state.generating = value;
     if (value) { invalidateInspection(); filePicker.cancel(); }
-    ['load-file', 'workspace-card', 'workspace-context-chip'].forEach((id) => {
+    ['workspace-card', 'workspace-context-chip'].forEach((id) => {
       const el = $(`#${id}`);
       if (el) el.disabled = value;
     });

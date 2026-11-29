@@ -147,7 +147,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     const selection = getModelSelection();
     $('#composer-inputs').dataset.locked = String(locked);
     $('#composer-context-inputs').disabled = locked || state.conversationLoading;
-    $('#composer-option-inputs').disabled = optionsLocked;
+    $('#load-file').disabled = optionsLocked;
+    exploration?.setComposerLocked(optionsLocked);
     prompt.disabled = locked || state.conversationLoading;
     $('#composer-pause-notice').hidden = !locked;
     if (locked) setStatusMessage($('#composer-pause-notice'), `Paused on ${nameInText(state.pausedRun.profile?.name || state.pausedRun.profile?.deployment, 'the saved model')}. Choose a model to resume, or discard this run before sending another message.`, 'paused');

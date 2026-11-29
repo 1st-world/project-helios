@@ -25,6 +25,7 @@ function node(tag, text, className) {
 export function createExploration({ getWorkspace, chooseWorkspace, getLimits = () => ({}), onAction = () => {}, renderContent = render => render(), onPausedChange = () => {}, onSelectionChange = () => {} }) {
   const choice = $('#explore-project');
   const tools = $('#work-tools');
+  const toolSettings = $('#work-tools-settings');
   const evidence = $('#exploration-evidence-dialog');
   const region = node('section', null, 'exploration-history exploration-records');
   region.setAttribute('aria-label', 'Work history');
@@ -37,6 +38,7 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
   let conversationId = null;
   let generation = 0;
   let busy = false;
+  let composerLocked = false;
   let pageLoading = false;
   let nextBefore = null;
   let historyController = null;
@@ -55,7 +57,7 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
   let pendingChoice = null;
 
   function updateChoice() {
-    choice.disabled = busy || !getWorkspace().sessionId;
+    choice.disabled = composerLocked || busy || !getWorkspace().sessionId;
     choice.setAttribute('aria-disabled', String(choice.disabled || pendingChoice !== null));
 
     choice.checked = pendingChoice?.enabled ?? savedChoice.enabled.includes('explore_project');
@@ -965,6 +967,12 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
     progress(event, targets) { renderContent(() => updateProgress(event, targets)); },
     describeSelection: () => choice.checked ? 'Explore project is selected for this response.' : 'Work tools are off for this response.',
     setGenerating(value) { busy = value; updateChoice(); },
+    setComposerLocked(value) {
+      if (composerLocked === value) return;
+      composerLocked = value;
+      toolSettings.disabled = value;
+      updateChoice();
+    },
     setUsageVisibility(value) {
       historyVisibility = value;
       cards.forEach(card => {
