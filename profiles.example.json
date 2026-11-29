@@ -8,6 +8,7 @@
         "name": "Global Standard - GPT-6.1 Sol",
         "endpoint": "https://your-resource.cognitiveservices.azure.com/",
         "deployment": "gpt-6.1-sol",
+        "reasoning_summary": "off",
         "input_price_per_million": 2.0,
         "output_price_per_million": 10.0,
         "long_context_threshold": 272000,
@@ -26,15 +27,16 @@
         "model_max_input_tokens": null,
         "output_token_limit": null,
         "declared_model_max_output_tokens": null,
-        "memory_enabled": false,
         "memory_output_headroom": null,
+        "memory_enabled": false,
         "api_key": "YOUR_API_KEY_HERE"
       },
       {
         "id": "bbbbbbbb-0000-0000-0000-000000000002",
         "name": "Global Standard - GPT-6 Luna",
-        "endpoint": "https://your-resource.cognitiveservices.azure.com/",
+        "endpoint": "https://your-resource.services.ai.azure.com/api/projects/your-project",
         "deployment": "gpt-6-luna",
+        "reasoning_summary": "off",
         "input_price_per_million": 0.1,
         "output_price_per_million": 0.5,
         "long_context_threshold": 272000,
@@ -53,8 +55,8 @@
         "model_max_input_tokens": null,
         "output_token_limit": null,
         "declared_model_max_output_tokens": null,
-        "memory_enabled": false,
         "memory_output_headroom": null,
+        "memory_enabled": false,
         "api_key": "YOUR_API_KEY_HERE"
       }
     ]
