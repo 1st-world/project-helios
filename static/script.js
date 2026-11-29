@@ -38,7 +38,7 @@ const exploration = createExploration({
     if (action === 'attachments') return document.querySelector('#load-file').click();
     return profiles.openSettings({ connections: 'connections', usage: 'usage', limits: 'context' }[action]);
   },
-  renderContent: render => chat.renderUsageContent(render),
+  renderContent: (render, options) => chat.renderUsageContent(render, options),
   onPausedChange: (id, run) => chat.setPausedRun(id, run)
 });
 const chat = createChat({

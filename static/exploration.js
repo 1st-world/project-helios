@@ -167,6 +167,11 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
     if (!region.isConnected) $('#chat').append(region);
   }
 
+  function renderHistoryUpdate(render, paginating) {
+    if (paginating) render();
+    else renderContent(render, { bottomThreshold: 1 });
+  }
+
   function linkedMessage(card) {
     const answers = messageTargets.filter(message => message.role === 'assistant' && message.run_id === card.run.id);
     if (answers.length > 1) return null;
@@ -573,12 +578,17 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
 
   async function loadActivity(card, offset = 0) {
     if (card.loading) return;
+    const renderPage = render => renderHistoryUpdate(render, offset > 0);
     card.loading = true;
-    card.more?.remove();
-    card.error?.remove();
-    const loading = node('p', 'Loading work process…');
-    setStatusIcon(loading, 'running');
-    card.body.append(loading);
+    const loading = offset > 0 || !card.stepViews.size ? node('p', 'Loading work process…') : null;
+    if (loading) {
+      setStatusIcon(loading, 'running');
+      renderPage(() => {
+        card.more?.remove();
+        card.error?.remove();
+        card.body.append(loading);
+      });
+    }
     const version = generation;
     const revision = card.activityRevision || 0;
     const token = {};
@@ -587,35 +597,47 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
     try {
       const data = await json(`${base()}/${encodeURIComponent(card.run.id)}?offset=${offset}`, historyController?.signal, 'Work process');
       if (version !== generation || card.activityToken !== token || revision !== (card.activityRevision || 0)) return;
-      card.run = { ...card.run, ...data.run, usage: data.usage };
-      updateCard(card);
-      card.sourceIdentity = null;
-      placeCards();
-      data.steps.forEach((step, index) => {
-        const current = card.stepData.get(stepKey(step, offset + index));
-        appendStep(card, card.live && current ? { ...step, ...current, record: step.record || current.record } : step, offset + index);
+      renderPage(() => {
+        loading?.remove();
+        card.run = { ...card.run, ...data.run, usage: data.usage };
+        updateCard(card);
+        card.sourceIdentity = null;
+        placeCards();
+        data.steps.forEach((step, index) => {
+          const current = card.stepData.get(stepKey(step, offset + index));
+          appendStep(card, card.live && current ? { ...step, ...current, record: step.record || current.record } : step, offset + index);
+        });
+        updateCard(card);
+        placeCards();
+        if (offset === 0 && !card.stepViews.size && !data.steps.length && data.next_offset == null && !activeStates.has(card.run.status)) {
+          card.empty = node('p', 'No model or tool steps were recorded.', 'exploration-activity-empty');
+          card.steps.append(card.empty);
+        }
+        const replaceMore = data.next_offset !== card.nextOffset || card.error?.isConnected;
+        card.error?.remove();
+        if (data.next_offset == null) card.more?.remove();
+        else if (replaceMore || card.more?.parentElement !== card.body) {
+          card.more?.remove();
+          card.more = button('Show more steps', () => loadActivity(card, data.next_offset));
+          card.body.append(card.more);
+        }
       });
-      updateCard(card);
-      placeCards();
-      if (offset === 0 && !card.stepViews.size && !data.steps.length && data.next_offset == null && !activeStates.has(card.run.status)) {
-        card.empty = node('p', 'No model or tool steps were recorded.', 'exploration-activity-empty');
-        card.steps.append(card.empty);
-      }
-      if (data.next_offset != null) {
-        card.more = button('Show more steps', () => loadActivity(card, data.next_offset));
-        card.body.append(card.more);
-      }
       card.nextOffset = data.next_offset;
       card.loaded = true;
     } catch (error) {
       if (error.name !== 'AbortError' && version === generation && card.activityToken === token && revision === (card.activityRevision || 0)) {
-        card.more = button(offset === 0 ? 'Reload steps' : 'Retry loading more steps', () => loadActivity(card, offset));
-        card.error = node('p', error.message);
-        setStatusIcon(card.error, 'error');
-        card.body.append(card.error, card.more);
+        renderPage(() => {
+          loading?.remove();
+          card.more?.remove();
+          card.error?.remove();
+          card.more = button(offset === 0 ? 'Reload steps' : 'Retry loading more steps', () => loadActivity(card, offset));
+          card.error = node('p', error.message);
+          setStatusIcon(card.error, 'error');
+          card.body.append(card.error, card.more);
+        });
       }
     } finally {
-      loading.remove();
+      if (loading?.isConnected) renderPage(() => loading.remove());
       if (card.activityToken === token) {
         card.loading = false;
         card.loadingNode = null;
@@ -668,43 +690,52 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
 
   async function loadPage(before = null) {
     if (!conversationId || pageLoading) return;
+    const renderPage = render => renderHistoryUpdate(render, before != null);
     pageLoading = true;
     const version = generation;
     const revisions = new Map([...cards].map(([id, card]) => [id, card.activityRevision || 0]));
     const stateRevision = runStateRevision;
-    if (before != null) historyMore?.remove();
-    historyRetry?.remove();
-    historyError?.remove();
-    const status = node('p', 'Loading work history…');
-    setStatusIcon(status, 'running');
-    region.append(status);
+    const status = before != null || !cards.size ? node('p', 'Loading work history…') : null;
+    if (status) setStatusIcon(status, 'running');
+    renderPage(() => {
+      if (before != null) historyMore?.remove();
+      historyRetry?.remove();
+      historyError?.remove();
+      if (status) region.append(status);
+    });
     try {
       const data = await json(`${base()}${before == null ? '' : `?before=${before}`}`, historyController.signal, 'Work history');
       if (version !== generation) return;
-      [...data.runs].reverse().forEach(run => {
-        const card = cards.get(run.id);
-        if (run.status === 'paused' && card?.live && activeStates.has(card.run.status)
-            && revisions.get(run.id) !== (card.activityRevision || 0)) return;
-        addCard(run);
+      renderPage(() => {
+        status?.remove();
+        [...data.runs].reverse().forEach(run => {
+          const card = cards.get(run.id);
+          if (run.status === 'paused' && card?.live && activeStates.has(card.run.status)
+              && revisions.get(run.id) !== (card.activityRevision || 0)) return;
+          addCard(run);
+        });
+        if (stateRevision === runStateRevision && Object.hasOwn(data, 'paused_run')) {
+          onPausedChange(conversationId, data.paused_run);
+        }
+        if (before != null || !historyPaged) nextBefore = data.next_before;
+        if (before != null) historyPaged = true;
+        if (nextBefore != null && historyMore?.parentElement !== region) {
+          historyMore = button('Show older runs', () => loadPage(nextBefore));
+          region.prepend(historyMore);
+        } else if (nextBefore == null) historyMore?.remove();
       });
-      if (stateRevision === runStateRevision && Object.hasOwn(data, 'paused_run')) {
-        onPausedChange(conversationId, data.paused_run);
-      }
-      if (before != null || !historyPaged) nextBefore = data.next_before;
-      if (before != null) historyPaged = true;
-      if (nextBefore != null && historyMore?.parentElement !== region) {
-        historyMore = button('Show older runs', () => loadPage(nextBefore));
-        region.prepend(historyMore);
-      } else if (nextBefore == null) historyMore?.remove();
     } catch (error) {
       if (error.name !== 'AbortError' && version === generation) {
         historyError = node('p', error.message);
         setStatusIcon(historyError, 'error');
         historyRetry = button(before == null ? 'Reload work history' : 'Retry loading older runs', () => loadPage(before));
-        region.append(historyError, historyRetry);
+        renderPage(() => {
+          status?.remove();
+          region.append(historyError, historyRetry);
+        });
       }
     } finally {
-      status.remove();
+      if (status?.isConnected) renderPage(() => status.remove());
       if (version === generation) {
         pageLoading = false;
         clearTimeout(refreshTimer);

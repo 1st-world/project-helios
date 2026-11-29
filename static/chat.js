@@ -219,8 +219,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     if (wasNearBottom) scrollDown(false);
   }
 
-  function renderUsageContent(render) {
-    const wasNearBottom = isNearBottom();
+  function renderUsageContent(render, { bottomThreshold } = {}) {
+    const wasNearBottom = isNearBottom(bottomThreshold);
     render();
     if (wasNearBottom) scrollDown(false);
   }
