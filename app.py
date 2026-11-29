@@ -83,6 +83,7 @@ from services.memory_service import (
 )
 from services.local_work import check_local_cancelled, run_local
 from services.live_storage_diagnostics import inspect_live_storage
+from services.model_context import reply_input_capacity
 from services.prompt_builder import PromptBuilder
 from services.project_access import ProjectReadError
 from services.project_context import (
@@ -425,11 +426,26 @@ class WorkspaceContextPreviewRequest(BaseModel):
     workspace_session_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
+class ContextEstimateRequest(BaseModel):
+    """Pin the Composer input to the selected model, Workspace, and paused boundary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_id: str | None = None
+    workspace_revision: int = Field(ge=0, strict=True)
+    workspace_session_id: str = Field(min_length=1, max_length=64)
+    profile_id: str = Field(min_length=1)
+    prompt: str = ""
+    attachment_sources: list[AttachmentSource] = Field(default_factory=list)
+    paused_run_id: str | None = Field(default=None, min_length=1)
+
+
 class ChatRequest(ContextRequestOptions):
     """Validate a new chat turn or regeneration request and its context selection."""
 
     prompt: str = Field(min_length=1)
     stream_preparation: bool = Field(default=False, strict=True)
+    report_input_context: bool = Field(default=False, strict=True)
     conversation_id: str | None = None
     workspace_file: str | None = None
     workspace_files: list[str] = Field(default_factory=list)
@@ -498,6 +514,7 @@ class WorkRunResumeRequest(WorkRunControlRequest):
     """Pin an optional model handoff to a confirmed selection and paused boundary."""
 
     target_profile_id: str | None = Field(default=None, min_length=1)
+    report_input_context: bool = Field(default=False, strict=True)
     expected_profile_revision: int | None = Field(default=None, ge=0, strict=True)
     expected_checkpoint_revision: int | None = Field(default=None, ge=0, strict=True)
     expected_execution_revision: int | None = Field(default=None, ge=0, strict=True)
@@ -1080,6 +1097,12 @@ def work_profile_snapshot(profile: ConnectionProfile) -> dict:
     )}
 
 
+def work_handoff_inputs(run_id: str, conversation_id: str) -> tuple[dict, list[dict]]:
+    """Prepare the portable input for the first call on a different model."""
+    material = current_runtime().work_run_store.handoff_material(run_id, conversation_id)
+    return material, [*material["input_messages"], *render_handoff_history(material)]
+
+
 def require_resume_authority(run: dict, conversation, workspace, saved: dict | None = None) -> dict:
     """Reject changed branches, bindings, tools, connections, and memory permissions."""
     runtime = current_runtime()
@@ -1117,6 +1140,12 @@ def require_resume_authority(run: dict, conversation, workspace, saved: dict | N
         ) != context.get("connection_fingerprint")):
             raise ContextChangedError("A connection or policy used by this work changed. Prepare a new request.")
     return saved
+
+
+def require_resume_workspace(workspace: WorkspaceService, saved: dict) -> None:
+    """Verify that the visible Workspace still matches the paused manifest."""
+    if workspace_fingerprint(workspace, project_protected_paths()) != saved.get("workspace_fingerprint"):
+        raise ContextChangedError("Workspace files changed while paused. Prepare a new request instead of resuming saved work.")
 
 
 @router.post("/api/work-runs/{run_id}/pause")
@@ -1173,8 +1202,7 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
 
         def validate_checkpoint():
             """Recheck local input identities without opening a Provider or MCP session."""
-            if workspace_fingerprint(workspace, project_protected_paths()) != saved.get("workspace_fingerprint"):
-                raise ContextChangedError("Workspace files changed while paused. Prepare a new request instead of resuming saved work.")
+            require_resume_workspace(workspace, saved)
             if selected_files_fingerprint(
                 workspace, saved.get("selected_files", []),
                 max_total_bytes=runtime.attachment_service.MAX_TOTAL_BYTES,
@@ -1239,7 +1267,7 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
             })
         if switching:
             try:
-                material = runtime.work_run_store.handoff_material(run_id, conversation.id)
+                material, handoff_inputs = work_handoff_inputs(run_id, conversation.id)
                 check_exploration_limits(runtime.work_run_store, run_id, runtime.call_usage_store, limits)
             except (WorkContextUnavailableError, ExplorationError) as exc:
                 raise HTTPException(status_code=409, detail={
@@ -1249,7 +1277,7 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
             policy = resolve_context_policy(profile_id, profile_data=profile)
             active_saved = {
                 **saved, "instructions": material["instructions"],
-                "input_messages": [*material["input_messages"], *render_handoff_history(material)],
+                "input_messages": handoff_inputs,
                 "memory_used": bool(memory_used),
                 "connection_fingerprint_version": CONNECTION_FINGERPRINT_VERSION,
                 "connection_fingerprint": target_fingerprint,
@@ -1268,6 +1296,8 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
         else:
             policy = ContextPolicy(**original_segment["context_policy"])
         request_ai = runtime.ai_service.with_output_limit(policy.max_output_tokens).with_profile(profile)
+        if payload.report_input_context:
+            request_ai = request_ai.with_reply_input_report(active_saved.get("visual_tokens", 0))
         background_tasks = BackgroundTasks()
 
         def authority():
@@ -2765,6 +2795,147 @@ def resolve_context_policy(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+async def estimate_resume_context(run: dict, conversation, workspace, profile: ConnectionProfile, request: Request | None):
+    """Size the saved continuation without claiming it or running pending tools."""
+    runtime = current_runtime()
+    store = runtime.work_run_store
+    run_id = run["id"]
+    try:
+        saved = require_resume_authority(run, conversation, workspace)
+        memory_used = saved.get("memory_used") or PromptBuilder.has_memory_context(
+            saved["instructions"], saved["input_messages"],
+        )
+        if memory_used and not runtime.memory_service.capture_policy(profile.id).policy["use_saved_summaries"]:
+            raise ContextChangedError("The selected model does not allow the memory used by this checkpoint.")
+        segment = store.current_segment(run_id)
+        pending_tools = False
+        if segment["profile"]["id"] == profile.id:
+            replay = store.paused_context(run_id, conversation.id)
+            base = store.segment_context(run_id, segment["id"])
+            if not base:
+                raise WorkContextUnavailableError("The current model's saved input is unavailable.")
+            instructions, inputs = base["instructions"], [*base["input_messages"], *replay]
+            visual_tokens = base.get("visual_tokens", 0)
+            policy = ContextPolicy(**segment["context_policy"])
+            pending_tools = bool(store.pending_tools(run_id))
+        else:
+            material, inputs = work_handoff_inputs(run_id, conversation.id)
+            instructions = material["instructions"]
+            visual_tokens = saved.get("visual_tokens", 0)
+            policy = resolve_context_policy(profile.id, profile_data=profile)
+
+        def estimate():
+            """Check the paused Workspace before sizing its stored input."""
+            require_resume_workspace(workspace, saved)
+            return ContextBudget.estimate(
+                instructions + EXPLORATION_INSTRUCTIONS + RESUMED_INSTRUCTIONS, inputs,
+                tools=project_function_tools(), visual_tokens=visual_tokens,
+            )
+
+        tokens = await until_disconnect(request, run_local, estimate)
+        current = store.get(run_id, conversation.id)
+        if current != run or runtime.profile_service.get_profile(profile.id) != profile:
+            raise ContextChangedError("The paused checkpoint or model changed. Refresh the estimate.")
+        require_resume_authority(current, conversation, workspace, saved)
+    except (ContextChangedError, WorkContextUnavailableError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {
+        "scope": "resume", "pending_tool_results": pending_tools,
+        "estimated_input_tokens": tokens,
+        "declared_model_input_limit": reply_input_capacity(profile, policy.max_output_tokens),
+    }
+
+
+@router.post("/api/context/estimate")
+async def estimate_saved_context(payload: ContextEstimateRequest, request: Request = None):
+    """Estimate the draft or paused input without starting chat, tools, or a summary."""
+    runtime = current_runtime()
+    live_workspace = resolve_workspace(payload.conversation_id, payload.workspace_session_id)
+    require_workspace_revision(payload.workspace_revision, payload.workspace_session_id, live_workspace)
+    workspace = copy(live_workspace)
+    conversation_id = runtime.conversation_workspaces.owner(live_workspace)
+    conversation = runtime.conversation_manager.get(conversation_id) if conversation_id is not None else None
+    profile = runtime.profile_service.get_profile(payload.profile_id)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Profile not found.")
+    paused = runtime.work_run_store.paused_run(conversation.id) if conversation else None
+    if payload.paused_run_id is not None and (not paused or paused["id"] != payload.paused_run_id):
+        raise HTTPException(status_code=409, detail="The paused checkpoint changed. Reopen the conversation.")
+    if paused:
+        if not profile.is_configured:
+            raise HTTPException(status_code=409, detail="Choose a model with a configured connection to preview Resume.")
+        return await estimate_resume_context(paused, conversation, live_workspace, profile, request)
+
+    history = conversation.messages if conversation else []
+    version = conversation.version if conversation else None
+    choice = runtime.conversation_workspaces.work_tools(live_workspace)
+    tools = project_function_tools() if "explore_project" in choice.enabled else None
+    suffix = EXPLORATION_INSTRUCTIONS if tools else ""
+
+    policy = resolve_context_policy(payload.profile_id, profile_data=profile)
+    budget, memory = runtime.context_budget, runtime.memory_service
+    use_summary = memory.capture_policy(payload.profile_id).policy["use_saved_summaries"]
+    summary = conversation.memory_summary if conversation and use_summary else ""
+    start = conversation.summarized_message_count if summary.strip() else 0
+    if not 0 < start <= len(history):
+        start = 0
+    limits = [value for value in (
+        policy.input_budget if policy.mode != "off" else None,
+        policy.declared_model_input_limit,
+    ) if value is not None]
+    attachments = copy(runtime.attachment_service)
+    attachments.workspace = workspace
+    sources = payload.attachment_sources
+    validate_selection_entries(sources, attachments)
+    if any(source.source == "workspace" for source in sources):
+        require_selected_workspace(workspace)
+    protected = project_protected_paths()
+    prepare_attachments = runtime.context_preview_attachments.prepare
+
+    def estimate():
+        """Assemble current files first, then admit saved copies to the remaining budget."""
+        draft_attachments = prepare_attachments(attachments, sources)
+        builder = PromptBuilder(runtime.work_run_store, conversation_id)
+        instructions, inputs = builder.build(
+            history, payload.prompt.strip(), build_project_overview(workspace, protected),
+            summary, start, attachment_content=draft_attachments.content,
+        )
+        slots = builder.attachment_history_slots(history[start:], inputs)
+        if slots:
+            replay = replay_history_attachments(
+                instructions, inputs, slots, attachments, draft_attachments,
+                min(limits, default=budget.input_limit), tools=tools, instructions_suffix=suffix,
+                preview_prepare=prepare_attachments,
+            )
+            instructions, inputs = replay.instructions, replay.inputs
+        return budget.estimate(
+            instructions + suffix, inputs, tools=tools, visual_tokens=draft_attachments.visual_tokens,
+        )
+
+    try:
+        tokens = await until_disconnect(request, run_local, estimate)
+    except WorkContextUnavailableError as exc:
+        raise HTTPException(status_code=409, detail="Saved work context is unavailable.") from exc
+    except AttachmentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
+    require_workspace_revision(payload.workspace_revision, payload.workspace_session_id, live_workspace)
+    if (
+        resolve_workspace(payload.conversation_id, payload.workspace_session_id) is not live_workspace
+        or runtime.conversation_workspaces.work_tools(live_workspace) != choice
+        or (conversation is not None and (
+            conversation.version != version or runtime.work_run_store.paused_run(conversation.id) is not None
+        ))
+        or runtime.profile_service.get_profile(payload.profile_id) != profile
+        or runtime.memory_service is not memory
+    ):
+        raise HTTPException(status_code=409, detail="The saved context changed. Refresh the estimate.")
+    return {
+        "scope": "draft",
+        "estimated_input_tokens": tokens,
+        "declared_model_input_limit": reply_input_capacity(profile, policy.max_output_tokens),
+    }
+
+
 def context_policy_response(profile: ConnectionProfile | None) -> dict:
     """Describe the effective policy and its sources against saved app settings."""
     runtime = current_runtime()
@@ -3042,6 +3213,7 @@ async def chat(payload: ChatRequest, request: Request = None):
             payload = ChatRequest(
                 prompt=data["prompt"], conversation_id=conversation.id,
                 profile_id=data["profile_id"],
+                report_input_context=payload.report_input_context,
                 regenerate_message_index=data["user_index"],
                 expected_conversation_version=data["version"],
                 attachment_sources=data.get("attachment_sources"),
@@ -3500,6 +3672,8 @@ async def prepare_chat(
 
     if pinned_profile is not None and isinstance(request_ai, AIService):
         request_ai = request_ai.with_profile(pinned_profile, prepare_reply=current_inputs)
+        if payload.report_input_context:
+            request_ai = request_ai.with_reply_input_report(attachments.visual_tokens)
     await anyio.lowlevel.checkpoint()
     if not runtime.conversation_manager.is_active(conversation) or conversation.messages is not request_messages:
         raise HTTPException(status_code=409, detail="Conversation changed while preparing input. Please retry.")

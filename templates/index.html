@@ -96,9 +96,12 @@
                 <button id="load-file" class="quiet composer-control" type="button" aria-label="Attach files" title="Attach files"><i data-lucide="paperclip"></i><span>Attach</span></button>
                 <details id="work-tools" class="work-tools">
                   <summary class="quiet composer-control" aria-label="Work tools: no tools enabled" id="work-tools-trigger" title="Work tools for the next response"><i data-lucide="tool-case"></i><span id="work-tools-label">Tools</span><span id="work-tools-count" class="work-tools-count" aria-hidden="true" hidden>0</span></summary>
-                  <div class="tools-popover">
-                    <div class="tools-popover-header"><strong>Work tools</strong><button id="work-tools-settings" class="tools-popover-settings" type="button" aria-label="Work tools settings" aria-haspopup="dialog" aria-controls="work-tools-settings-dialog">Settings</button></div>
-                    <p>Choose tools for the next response.</p>
+                  <div class="composer-popover tools-popover">
+                    <div class="composer-popover-header">
+                      <h3>Work tools</h3>
+                      <button id="work-tools-settings" class="tools-popover-settings" type="button" aria-label="Work tools settings" aria-haspopup="dialog" aria-controls="work-tools-settings-dialog">Settings</button>
+                    </div>
+                    <p class="composer-popover-description">Choose tools for the next response.</p>
                     <div class="work-tools-list" role="group" aria-label="Available work tools" tabindex="0">
                       <label class="work-tool-choice" for="explore-project"><i data-lucide="folder-search" aria-hidden="true"></i><span class="work-tool-copy"><strong id="explore-project-label">Explore project</strong><small id="explore-project-description">Read-only · repeated model calls</small></span><input id="explore-project" class="work-tool-switch" type="checkbox" role="switch" data-work-tool aria-labelledby="explore-project-label" aria-describedby="explore-project-description" disabled></label>
                       <button type="button" disabled><i data-lucide="git-compare-arrows"></i><span><strong>Propose changes</strong><small>Review changes across files</small></span><span class="planned-badge">Planned</span></button>
@@ -108,22 +111,32 @@
                   </div>
                 </details>
               </fieldset>
-              <details id="model-picker" class="model-picker">
-                <summary class="quiet composer-control model-trigger" id="model-trigger" aria-label="Select model profile" title="Model for the next response">
-                  <i data-lucide="bot"></i>
-                  <span id="model-name-label" class="model-name-label">{{ model_name }}</span>
-                  <i data-lucide="chevron-up" class="model-chevron"></i>
-                </summary>
-                <div class="model-popover">
-                  <div class="model-popover-header">
-                    <strong>Conversation model</strong>
-                    <button type="button" id="model-popover-settings" class="model-popover-link" aria-label="Connection settings" aria-haspopup="dialog" aria-controls="settings-dialog">Settings</button>
+              <div class="composer-model-controls" role="group" aria-label="Model and context">
+                <details id="model-picker" class="model-picker">
+                  <summary class="quiet composer-control model-trigger" id="model-trigger" aria-label="Select model profile" title="Model for the next response">
+                    <i data-lucide="bot"></i>
+                    <span id="model-name-label" class="model-name-label">{{ model_name }}</span>
+                    <i data-lucide="chevron-up" class="model-chevron"></i>
+                  </summary>
+                  <div class="composer-popover model-popover">
+                    <div class="composer-popover-header">
+                      <h3>Conversation model</h3>
+                      <button type="button" id="model-popover-settings" class="model-popover-link" aria-label="Connection settings" aria-haspopup="dialog" aria-controls="settings-dialog">Settings</button>
+                    </div>
+                    <p class="composer-popover-description">Choose a model for the next response.</p>
+                    <div id="model-profile-list" class="model-profile-list" role="listbox" aria-label="Available models" tabindex="0"></div>
+                    <button type="button" id="reload-model-selection" class="model-popover-link" hidden><i data-lucide="refresh-cw" aria-hidden="true"></i> Reload selection</button>
                   </div>
-                  <p>Choose a model for the next response.</p>
-                  <div id="model-profile-list" class="model-profile-list" role="listbox" aria-label="Available models" tabindex="0"></div>
-                  <button type="button" id="reload-model-selection" class="model-popover-link" hidden><i data-lucide="refresh-cw" aria-hidden="true"></i> Reload selection</button>
-                </div>
-              </details>
+                </details>
+                <details class="context-usage" id="context-usage" data-level="unknown">
+                  <summary class="quiet composer-control" aria-label="Context usage" title="Context usage"><svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle class="context-usage-track" cx="10" cy="10" r="8" pathLength="100"/><circle class="context-usage-fill" cx="10" cy="10" r="8" pathLength="100"/></svg></summary>
+                  <div class="composer-popover context-usage-popover">
+                    <div class="composer-popover-header"><h3>Context usage</h3></div>
+                    <p class="composer-popover-description context-usage-scope">Estimated input for the next message, including draft text and attachments.</p>
+                    <div class="context-usage-readout" role="status" aria-atomic="true" aria-busy="false"><strong hidden></strong><p>Waiting for a model…</p></div>
+                  </div>
+                </details>
+              </div>
               <select id="profile-select" class="sr-only" aria-hidden="true" tabindex="-1"><option>{{ model_name }}</option></select>
             </div>
             <div class="composer-submit">

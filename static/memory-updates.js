@@ -31,7 +31,7 @@ export function createMemoryUpdates(onNotice) {
       try { phase = JSON.parse(event.data)?.phase; }
       catch { phase = null; }
       const notice = typeof phase === 'string' && Object.hasOwn(notices, phase) ? notices[phase] : null;
-      onNotice(id, notice);
+      onNotice(id, notice, phase);
     };
     current.onclose = event => {
       if (socket !== current) return;

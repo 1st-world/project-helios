@@ -8,18 +8,27 @@ import { initializeSettings } from './settings.js';
 import { createUsage } from './usage.js';
 import { createExploration } from './exploration.js';
 import { createWorkToolSettings } from './work-tool-settings.js';
+import { createContextUsage } from './context-usage.js';
 
 const workspace = createWorkspace({
   getActiveProfileId: () => profiles.getSelectedProfileId(),
   getModelContextSignature: () => profiles.getModelContextSignature(),
-  onWorkspaceSaved: (id, version, binding) => chat.setWorkspaceVersion(id, version, binding)
+  onWorkspaceSaved: (id, version, binding) => chat.setWorkspaceVersion(id, version, binding),
+  onAttachmentsChange: () => contextUsage.refresh()
 });
 const profiles = createProfiles({ isGenerating: () => chat.isGenerating(), onModelContextChange: () => workspace.modelContextChanged(),
-  onSelectionChange: () => chat.updateComposerState() });
+  onSelectionChange() {
+    chat.updateComposerState();
+    contextUsage.refresh();
+  } });
+const contextUsage = createContextUsage({ getWorkspace: workspace.getWorkspaceInfo,
+  getModelSelection: profiles.getModelSelection, getAttachments: workspace.getAttachmentReferences,
+  getPausedRun: () => chat.getPausedRun() });
 const exploration = createExploration({
   getWorkspace: workspace.getWorkspaceInfo,
   chooseWorkspace: workspace.chooseWorkspace,
   getLimits: () => workToolSettings.limits(),
+  onSelectionChange: () => contextUsage.refresh({ force: true }),
   onAction(action, context) {
     if (action === 'work-settings') return workToolSettings.open({ focusLimits: true });
     if (action === 'prepare-request') return chat.prepareExploration(context);
@@ -50,8 +59,15 @@ const chat = createChat({
   adoptWorkspace: workspace.adoptConversation,
   clearFocusFiles: workspace.clearFocusFiles,
   openSettings: profiles.openSettings,
-  onConversationChange(id) { usage.selectConversation(id); },
+  onInputContextEvent: contextUsage.updateCall,
+  onDraftChange: contextUsage.refresh,
+  onMemoryUpdated: () => contextUsage.refresh({ force: true }),
+  onConversationChange(id) {
+    usage.selectConversation(id);
+    contextUsage.refresh({ force: true });
+  },
   onGeneratingChange(value) {
+    contextUsage.setGenerating(value);
     workspace.setGenerating(value);
     profiles.setGenerating(value);
     usage.setGenerating(value);
@@ -62,6 +78,11 @@ const chat = createChat({
 const workToolSettings = createWorkToolSettings({ getWorkspace: workspace.getWorkspaceInfo, isGenerating: chat.isGenerating });
 const usage = createUsage({ footer: chat.usageFooter, renderFooter: chat.renderUsageContent });
 usage.init();
+
+document.addEventListener('workspace-change', () => contextUsage.refresh());
+for (const type of ['app-settings-saved', 'tokenizer-changed']) {
+  document.querySelector('#settings-dialog').addEventListener(type, () => contextUsage.refresh({ force: true }));
+}
 
 const settings = initializeSettings({
   onConversationUsageVisibilityChange(visible) {

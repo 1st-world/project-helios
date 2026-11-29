@@ -286,7 +286,7 @@ export function initializeUI({ beforeDialogClose }) {
 
   const composerActions = $('.composer-actions');
   const composerFooter = composerActions.closest('footer');
-  const composerPopovers = [...composerActions.querySelectorAll('.tools-popover, .model-popover')];
+  const composerPopovers = [...composerActions.querySelectorAll('.composer-popover')];
 
   function positionComposerPopovers() {
     const bounds = composerFooter.getBoundingClientRect();
@@ -362,16 +362,17 @@ export function initializeUI({ beforeDialogClose }) {
     sidebarBackdrop.onclick = () => setMobileSidebarOpen(false);
   }
 
-  const workTools = $('#work-tools');
-  document.addEventListener('click', (event) => {
-    if (!workTools.contains(event.target)) workTools.open = false;
-  });
-  workTools.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') {
-      workTools.open = false;
-      workTools.querySelector('summary').focus();
-      event.stopPropagation();
-    }
+  composerActions.querySelectorAll('#work-tools, #context-usage').forEach((details) => {
+    document.addEventListener('click', (event) => {
+      if (!details.contains(event.target)) details.open = false;
+    });
+    details.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && details.open) {
+        details.open = false;
+        details.querySelector('summary').focus();
+        event.stopPropagation();
+      }
+    });
   });
 
   window.addEventListener('resize', () => {

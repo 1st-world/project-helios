@@ -128,6 +128,31 @@ Older conversations without selection fields initialize once, during list/detail
 
 The API can update the next-response choice during active or paused work. Already started requests and one-use recovery keep their prepared profile without overwriting a newer choice. Resume keeps the current execution segment's model by default; only an explicit model-switch request uses another profile. Composer saves the conversation's choice, while the Connections default initializes new chats. The Composer can save a model choice while paused without starting work. Resume confirmation identifies the current and target models, the target host, shared context and cumulative costs. Selection is reread before and after confirmation; changed profile settings require fresh consent. Cancel keeps both the new selection and the original paused checkpoint. Connections can still change the new-chat default.
 
+## Context usage estimate API
+
+### Preview draft or resumed input
+
+`POST /api/context/estimate` requires `profile_id`, `workspace_revision`, and `workspace_session_id`. Include `conversation_id` for a saved conversation. For a draft, `prompt` and `attachment_sources` are optional. The response returns `estimated_input_tokens`, `declared_model_input_limit`, and `scope` (`draft` or `resume`). Previewing can use applicable saved memory and requires no Provider call.
+
+A paused conversation uses the saved checkpoint and the requested profile. Send `paused_run_id` to require a particular checkpoint. HTTP `409` indicates a conflict, such as a stale checkpoint ID or a changed Workspace manifest. A Workspace mismatch during preview preserves the checkpoint.
+
+A same-model preview includes saved model outputs and completed tool results from the current execution segment. `pending_tool_results: true` means pending tools can add input before the next model call. A model switch estimates the first handoff call and returns `pending_tool_results: false`.
+
+### Calculate the display limit
+
+`declared_model_input_limit` supplies the denominator for **Context usage**. The server takes the smaller of these limits when both are available.
+
+- `model_max_input_tokens` supplies the declared input limit.
+- `model_context_window` supplies `max(0, context window − output headroom)` when headroom is known.
+
+Output headroom is the smallest available value among `context_output_reserve`, `output_token_limit`, and `declared_model_max_output_tokens`. For same-model resumption, the saved effective output cap supplies the value to compare with `declared_model_max_output_tokens`.
+
+The server returns the one available limit or `null` when neither is available. A context window alone yields `null`. A limit of zero means there is no room for input. Preflight and memory planning use their own policies.
+
+### Read live input estimates
+
+Set `report_input_context: true` on `POST /api/chat` or `POST /api/work-runs/{run_id}/resume` for live estimates of reply calls. A `call_context` event carries `call_id`, `estimated_input_tokens` (`null` if estimation failed), and `declared_model_input_limit` for the submitted input. Match reported `usage.input_tokens` from `usage` or `work_usage` with the same `call_id`. Each Work tools follow-up has its own call ID and estimate. This option controls reporting only.
+
 ## Token estimation vocabulary API
 
 `GET /api/settings/tokenizer` returns `state` (`ready`, `missing`, `invalid`, or `installing`) and `can_install`. It checks the local file without accessing the network. Install with `POST /api/settings/tokenizer` from loopback using `localhost` or `127.0.0.1` and `X-Helios-Tokenizer: install`. The request has no body. Helios downloads the configured public file, verifies it before replacing the local copy, and uses it for new requests.

@@ -15,7 +15,7 @@ import { createConversationNotice } from './conversation-notice.js';
 import { createMemoryUpdates } from './memory-updates.js';
 import { describeResume, resumeBoundary, resumeSelection } from './work-resume.js';
 
-export function createChat({ getActiveProfileId, getModelSelection = () => ({}), onPausedModelChange = () => {}, prepareRequestProfile = async () => ({ profile_id: getActiveProfileId() }), selectModel, startModelDraft, adoptModel, refreshModelSelection, getAttachmentSelection, reuseAttachment, getWorkspaceContext = () => ({}), selectWorkspace, startWorkspaceDraft, adoptWorkspace, clearFocusFiles, onGeneratingChange, onConversationChange, openSettings, exploration }) {
+export function createChat({ getActiveProfileId, getModelSelection = () => ({}), onPausedModelChange = () => {}, prepareRequestProfile = async () => ({ profile_id: getActiveProfileId() }), selectModel, startModelDraft, adoptModel, refreshModelSelection, getAttachmentSelection, reuseAttachment, getWorkspaceContext = () => ({}), selectWorkspace, startWorkspaceDraft, adoptWorkspace, clearFocusFiles, onGeneratingChange, onConversationChange, onMemoryUpdated = () => {}, onInputContextEvent = () => {}, onDraftChange = () => {}, openSettings, exploration }) {
   const state = {
     conversationId: null,
     conversationVersion: null,
@@ -46,7 +46,10 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   const send = $('#send');
   const pauseResponse = $('#pause-response');
   const conversationNotice = createConversationNotice($('#composer-conversation-notices'), renderUsageContent);
-  const memoryUpdates = createMemoryUpdates(conversationNotice.show);
+  const memoryUpdates = createMemoryUpdates((id, notice, phase) => {
+    conversationNotice.show(id, notice);
+    if (phase === 'updated') onMemoryUpdated();
+  });
   const feedbackRegion = document.createElement('aside');
   feedbackRegion.className = 'chat-request-notices';
   feedbackRegion.setAttribute('aria-label', 'Latest request status');
@@ -148,7 +151,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     prompt.disabled = locked || state.conversationLoading;
     $('#composer-pause-notice').hidden = !locked;
     if (locked) setStatusMessage($('#composer-pause-notice'), `Paused on ${nameInText(state.pausedRun.profile?.name || state.pausedRun.profile?.deployment, 'the saved model')}. Choose a model to resume, or discard this run before sending another message.`, 'paused');
-    document.querySelectorAll('.composer-options details').forEach(details => {
+    document.querySelectorAll('#model-picker, #work-tools').forEach(details => {
       const disabled = details.id === 'model-picker' ? modelLocked : optionsLocked;
       const summary = details.querySelector('summary');
       summary.setAttribute('aria-disabled', String(disabled));
@@ -894,10 +897,12 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         body: JSON.stringify(options.resumeRun ? {
           conversation_id: requestConversationId,
           expected_conversation_version: options.expectedConversationVersion,
+          report_input_context: true,
           ...options.resumeTarget
         } : {
           prompt: text,
           stream_preparation: true,
+          report_input_context: true,
           conversation_id: requestConversationId,
           ...(newTurn ? { attachment_sources: submittedFiles.map(file => file.reference), client_message_id: clientMessageId } : {}),
           ...workspaceContext,
@@ -961,6 +966,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
                 clearFocusFiles();
               }
             }
+            onInputContextEvent(event);
             const attachmentFiles = Object.fromEntries(submittedFiles.filter(file => file.reference.source === 'upload')
               .map(file => [file.reference.attachment_id, { filename: file.path, size_bytes: file.size_bytes, available: true }]));
             if (event.user_created_at) user?.setMeta({ created_at: event.user_created_at,
@@ -970,10 +976,13 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
           if (event.type === 'done' && workRunId) {
             assistant.setMeta({ run_id: workRunId, reasoning_summary: [...summaryCalls.values()].flat() });
           }
-          if (state.conversationId === requestFeedback.conversationId) exploration?.progress(workRunId ? { ...event, run_id: event.run_id || workRunId } : event, {
-            user: user?.el || [...chat.querySelectorAll('.message.user')].find(message => Number(message.dataset.messageIndex) === (event.user_index ?? options.regenerateMessageIndex ?? options.resumeUserIndex)),
-            assistant: assistant.el, startedAt: workStartedAt
-          });
+          if (['call_context', 'usage', 'work_usage'].includes(event.type)) onInputContextEvent(event);
+          if (state.conversationId === requestFeedback.conversationId) {
+            if (event.type !== 'call_context') exploration?.progress(workRunId ? { ...event, run_id: event.run_id || workRunId } : event, {
+              user: user?.el || [...chat.querySelectorAll('.message.user')].find(message => Number(message.dataset.messageIndex) === (event.user_index ?? options.regenerateMessageIndex ?? options.resumeUserIndex)),
+              assistant: assistant.el, startedAt: workStartedAt
+            });
+          }
           if (event.type === 'context_policy') contextPolicy = event;
           if (event.type === 'attachments' && Array.isArray(event.files)) {
             const notes = describeAttachmentNotes(event.files);
@@ -1281,6 +1290,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     if (!await exploration.enableExplore(isCurrent) || !isCurrent()) return;
     prompt.value = source.content;
     autoResize();
+    onDraftChange();
     prompt.focus();
     toast('Request prepared with Explore project. Review the current settings and press Send when ready.', 'info');
   }
@@ -1356,7 +1366,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     };
   }
 
-  return { init, newChat, forgetRemovedConversations, prepareExploration, resumeWorkRun, stopWorkRun, setPausedRun, updateComposerState, setUsageVisibility, setResponseUsageVisibility, renderUsageContent, usageFooter, isGenerating: () => state.generating,
+  return { init, newChat, forgetRemovedConversations, prepareExploration, resumeWorkRun, stopWorkRun, setPausedRun, updateComposerState, setUsageVisibility, setResponseUsageVisibility, renderUsageContent, usageFooter, isGenerating: () => state.generating, getPausedRun: () => state.pausedRun,
     setWorkspaceVersion(id, version, binding) {
       if (id !== state.conversationId || !Number.isSafeInteger(version)) return;
       state.conversationVersion = version;

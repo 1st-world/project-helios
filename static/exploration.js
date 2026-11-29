@@ -22,7 +22,7 @@ function node(tag, text, className) {
   return element;
 }
 
-export function createExploration({ getWorkspace, chooseWorkspace, getLimits = () => ({}), onAction = () => {}, renderContent = render => render(), onPausedChange = () => {} }) {
+export function createExploration({ getWorkspace, chooseWorkspace, getLimits = () => ({}), onAction = () => {}, renderContent = render => render(), onPausedChange = () => {}, onSelectionChange = () => {} }) {
   const choice = $('#explore-project');
   const tools = $('#work-tools');
   const evidence = $('#exploration-evidence-dialog');
@@ -75,6 +75,7 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
   }
 
   function restoreSelection(data) {
+    const previousRevision = savedChoice.revision;
     const scope = workScope();
     if (scope !== choiceScope) {
       choiceScope = scope;
@@ -85,6 +86,7 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
       savedChoice = data;
     }
     updateChoice();
+    if (savedChoice.revision !== previousRevision) onSelectionChange();
   }
 
   async function selection() {

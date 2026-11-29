@@ -49,6 +49,16 @@ For a supported deployment, choose **On** under **Settings → Connections → p
 
 When a public summary arrives, **Reasoning summary** opens by default above the answer and shows its streamed content. The status, elapsed time, and disclosure share one header. It folds once when the final answer starts. A manual collapse during generation is respected, and reopening after the final-answer transition is also preserved. When a tool is actually called, Explore project combines each call’s public summaries, visible model output, tool steps, saved-result actions, and per-call usage inside **Work process** in call order. Before tool-call classification is complete, exploration model output appears in the progress record; confirmed final output moves into the answer area without duplication. Copy content includes only the answer. Long records scroll internally, and saved records start collapsed. Ordinary replies without a summary have no empty section.
 
+## Context usage
+
+Open **Context usage** next to **Conversation model** to see the estimated input for your next message. The estimate includes your draft and selected attachments, applicable history and saved memory, eligible attachment copies and tool observations, the Workspace overview, app instructions, and enabled tool definitions. It refreshes about 1.5 seconds after you stop typing; opening the popover requests an immediate refresh. Preparing the request after **Send** can change the input, for example by generating a memory summary.
+
+**Declared maximum input** supplies a limit for the percentage on its own. **Declared context window** needs an applicable **Output limit** or **Declared maximum output** to yield an input limit. If both methods yield a limit, the ring uses the smaller one. With only a context window configured, the popover shows a token count. **Input budget** and **Input check** govern preflight. See the [Context usage estimate API](api.md#context-usage-estimate-api) for the calculation.
+
+During generation, the ring shows the estimate for each model call, including Work tools follow-ups. It updates to the Provider's reported input count when available for that call. After the reply, it estimates the next message. **Conversation usage** shows totals across calls.
+
+While paused, the ring estimates the input for resume with the selected model. The same model uses completed tool results, and pending results can add to the next call. Selecting another model shows the estimate for its handoff input.
+
 ## Input, output, and memory settings
 
 **Settings → Context & attachments** contains app-wide settings. **Connections → profile → Context & memory** contains profile settings. A profile can replace the app's input budget and Input check mode. For output, the smaller explicit app or profile limit applies. Saved changes apply to new requests.
@@ -77,9 +87,11 @@ Policies imported from older versions may show **Previous policy** under **Input
 
 Memory optionally summarizes older conversation text and uses the summary in later requests in place of some original text. This makes **additional paid API calls**. Saved original messages remain intact.
 
-1. Enter verified capacity information in the profile's **Deployment information**. You can use Declared maximum input or Declared context window.
-2. Planning from a context window requires output headroom. Values are selected in this order: **Summary output headroom → effective Output limit → Declared maximum output**. Planning from maximum input alone is shown as having unverified shared input/output capacity.
+1. Enter verified capacity in **Declared maximum input** or **Declared context window** under the profile's **Deployment information**.
+2. If you declare a context window size, make sure **Summary output headroom**, an effective **Output limit**, or **Declared maximum output** is available.
 3. Select **Conversation memory → On**, check generation readiness in **Draft effective policy**, and save. Missing capacity information prevents new automatic summaries. Permitted saved memory can still be used.
+
+Memory planning uses the first available headroom value in the order listed above. If you enter a context window, headroom is required even when you also enter a maximum input. Memory uses the smaller of the maximum input and the window minus headroom when both are available. With only a maximum input, memory plans from that value and shows shared input/output capacity as unverified. **Summary output headroom** applies only to memory planning.
 
 Choose app-wide behavior under **Settings → Context & attachments → Memory summaries**.
 
@@ -104,15 +116,13 @@ When a background check starts a summary call, **Updating conversation memory** 
 | Recent history target | 65,536 tokens | Preferred amount of recent original text to retain, bounded by half the post-summary input target. Complete turns are preserved, so this target can be exceeded. |
 | Summary call limit | 8 | Maximum API calls allowed in one summary operation. |
 
-If both a context window and maximum input are declared, memory uses the smaller input allowance. Summary output headroom is a planning allowance; it does not set an API output cap.
-
 Once input exceeds the trigger, foreground and background preparation plan one older prefix using a soft input target of 20% of that trigger: 18% of the declared input allowance in automatic mode. Half of this target is allocated to recent originals and half to summary text. Fixed instructions, the current question, Workspace, attachments and tool definitions can reduce the recent-history target further. The newest complete turn remains intact even when this makes the target unattainable. The selected input check still decides whether the resulting request can proceed.
 
 The summary-text target is also bounded by one quarter of the per-call summary input allowance, available output headroom, explicit output limits and declared maximum output. Length guidance prefers the shortest summary that preserves required information, exact identifiers and source limits. The token budget is not a quota to fill; a longer summary is allowed when required to avoid information loss. Complete beneficial summaries are not locally truncated. These ratios are Helios planning heuristics awaiting real-model quality validation, not Provider limits or universal defaults. **Saved effective policy** shows deployment-specific targets; the existing API output cap is unchanged.
 
 Missing a soft target does not start another summary pass. A planned prefix can still require multiple calls to transport long history or recover from a summary context-limit rejection, within Summary call limit. When valid memory is already saved and input still fits the declared allowance and any blocking input limit, a refresh waits until newly eligible original history reaches the summary-text target. This prevents rewriting large memory for a small new prefix. Initial compaction and requests exceeding those input limits do not wait for that amount of new history; crossing the summary trigger remains required.
 
-Recent-history size includes the saved model and tool records replayed for completed Work tools runs. Automatic summary candidates are adopted only when they reduce the assembled input; candidates that keep or increase its size are discarded. Calls already made remain in usage totals.
+Recent-history size includes retained observations from completed Work tools runs. Automatic summary candidates are adopted only when they reduce the assembled input; candidates that keep or increase its size are discarded. Calls already made remain in usage totals.
 
 ### Token estimation
 

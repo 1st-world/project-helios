@@ -1,8 +1,21 @@
-"""Plan summary input capacity from explicit declarations without enabling memory."""
+"""Resolve display and summary capacity from declared model limits."""
 
 from dataclasses import dataclass
 
 from models.profile import ConnectionProfile
+
+
+def reply_input_capacity(profile: ConnectionProfile, output_limit: int | None) -> int | None:
+    """Calculate display capacity with known space for output and reasoning."""
+    headroom = min((limit for limit in (
+        output_limit, profile.declared_model_max_output_tokens,
+    ) if limit is not None), default=None)
+    limits = []
+    if profile.model_max_input_tokens is not None:
+        limits.append(profile.model_max_input_tokens)
+    if profile.model_context_window is not None and headroom is not None:
+        limits.append(max(0, profile.model_context_window - headroom))
+    return min(limits, default=None)
 
 
 @dataclass(frozen=True)

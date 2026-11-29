@@ -1,12 +1,13 @@
 """Restore immutable attachments on retained history within reply and local read limits."""
 
 import sqlite3
+from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass
 from pathlib import PurePath
 from uuid import UUID
 
-from models.attachment import UploadedAttachment
+from models.attachment import AttachmentSource, UploadedAttachment
 from services.attachment_errors import AttachmentError
 from services.attachment_service import AttachmentService, PreparedAttachments
 from services.context_budget import ContextBudget
@@ -29,6 +30,7 @@ def replay_history_attachments(
     instructions: str, inputs: list[dict], slots: list[tuple[int, list[dict]]],
     service: AttachmentService, current: PreparedAttachments, limit: int, *,
     tools: list[dict] | None = None, instructions_suffix: str = "",
+    preview_prepare: Callable[[AttachmentService, list[AttachmentSource], int], PreparedAttachments] | None = None,
 ) -> HistoryAttachments:
     """Give current files priority, then restore each old copy once at its newest message."""
     reply = HistoryAttachments(instructions, list(inputs), [])
@@ -79,8 +81,10 @@ def replay_history_attachments(
         reader.MAX_TOTAL_BYTES = remaining_bytes
         remaining_bytes -= copy_info["size_bytes"]
         try:
-            prepared = reader.prepare_sources(
-                [UploadedAttachment(source="upload", attachment_id=UUID(identity))], first_number=number,
+            sources = [UploadedAttachment(source="upload", attachment_id=UUID(identity))]
+            prepared = (
+                preview_prepare(reader, sources, number) if preview_prepare is not None
+                else reader.prepare_sources(sources, first_number=number)
             )
         except AttachmentError as exc:
             if exc.status_code == 413:

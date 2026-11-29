@@ -16,8 +16,10 @@ from models.message import Message
 from models.profile import ConnectionProfile
 from services.attachment_errors import ProviderAttachmentError
 from services.call_usage_store import CallUsageStore, utc_timestamp
+from services.context_budget import ContextBudget
+from services.local_work import run_local
+from services.model_context import MemoryCapacity, reply_input_capacity
 from services.profile_service import ProfileService
-from services.model_context import MemoryCapacity
 from services.prompt_builder import PromptBuilder
 from services.provider_errors import (
     ConnectionConfigurationError, ProviderFailure, provider_metadata,
@@ -80,6 +82,7 @@ class AIService:
         self._on_summary_submit: Callable[[], None] | None = None
         self._summary_target_tokens: int | None = None
         self._prepare_reply: Callable[[], tuple[str, list[dict]]] | None = None
+        self._reply_input_visual_tokens: int | None = None
 
     def output_limit(self, profile: ConnectionProfile) -> int | None:
         """Return the smallest explicit output cap or defer to the provider."""
@@ -129,6 +132,12 @@ class AIService:
         snapshot._on_summary_submit = on_summary_submit
         snapshot._prepare_reply = prepare_reply
         snapshot._summary_target_tokens = summary_target_tokens
+        return snapshot
+
+    def with_reply_input_report(self, visual_tokens: int) -> "AIService":
+        """Enable input diagnostics for reply calls without changing Provider options."""
+        snapshot = copy(self)
+        snapshot._reply_input_visual_tokens = visual_tokens
         return snapshot
 
     async def close(self) -> None:
@@ -489,6 +498,22 @@ class AIService:
             ))
             if self._run_id:
                 yield {"type": "call_started", "call_id": call["id"]}
+            if self._reply_input_visual_tokens is not None:
+                try:
+                    estimate = await run_local(
+                        ContextBudget.estimate, instructions, input_messages,
+                        visual_tokens=self._reply_input_visual_tokens,
+                        tools=(response_options or {}).get("tools"),
+                    )
+                except Exception as exc:
+                    logger.warning("Could not estimate submitted input (error_type=%s)", type(exc).__name__)
+                    estimate = None
+                context = {
+                    "estimated_input_tokens": estimate,
+                    "declared_model_input_limit": reply_input_capacity(profile, self.output_limit(profile)),
+                }
+                call["input_context"] = context
+                yield {"type": "call_context", "call_id": call["id"], **context}
             async for event in stream:
                 accumulator.observe(event)
                 summary_event = summaries.observe(event)

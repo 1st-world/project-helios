@@ -344,7 +344,7 @@ class ProjectExplorer:
                                        "call_id": event["call_id"], "delta": event["text"]}
                             elif event["type"] == "usage":
                                 yield {**event, "type": "work_usage", "run_id": self.run_id}
-                            elif event["type"] == "reasoning_summary":
+                            elif event["type"] in {"call_context", "reasoning_summary"}:
                                 yield {**event, "run_id": self.run_id}
                     self._guard()
                     if (outcome is None or outcome.status != "completed"

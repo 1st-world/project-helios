@@ -14,7 +14,7 @@ import { createFieldValidation } from './field-validation.js';
 
 const ignoreFilePattern = /(\.heliosignore\b|\.gitignore\b)/g;
 
-export function createWorkspace({ getActiveProfileId, getModelContextSignature = getActiveProfileId, onWorkspaceSaved }) {
+export function createWorkspace({ getActiveProfileId, getModelContextSignature = getActiveProfileId, onWorkspaceSaved, onAttachmentsChange = () => {} }) {
   // Bound selected-file rendering without changing attachment resource limits.
   const selectionPageSize = 200;
   const state = {
@@ -347,6 +347,7 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     refreshIcons(track);
     attachmentRail.refresh();
     focusedRemove?.focus({ preventScroll: true });
+    onAttachmentsChange();
   }
 
   function clearFocusFiles() {
@@ -934,6 +935,7 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
   return {
     init, load: loadWorkspace, startDraft, selectConversation, adoptConversation, clearFocusFiles, setGenerating, beforeDialogClose, beforeAttachmentDialogClose, chooseWorkspace,
     restorePicker: picker.restore, getAttachmentSelection, openFileDialog, getWorkspaceContext,
+    getAttachmentReferences: () => state.attachments.map(file => file.reference),
     getWorkspaceInfo() {
       return { root: state.workspaceRoot, revision: state.workspaceRevision, sessionId: state.workspaceSessionId,
         conversationId: state.conversationId, available: state.workspaceAvailable };

@@ -1554,6 +1554,20 @@ class WorkRunStore:
                 raise WorkContextUnavailableError("Multi-model work requires an explicit segment for raw replay.")
             segment_id = committed[0]["id"]
         segment_id = self._segment_id(run, segment_id)
+        return self._segment_context_items(run_id, segment_id)
+
+    def paused_context(self, run_id: str, conversation_id: str) -> list[dict]:
+        """Read the saved portion of a continuation before pending tools produce results."""
+        run = self.get(run_id, conversation_id)
+        if (run["status"] != "paused" or not self._checkpoint_matches(run)
+                or not self._checkpoint_valid(run_id, run["checkpoint"]["phase"])):
+            raise WorkContextUnavailableError("The paused checkpoint is unavailable.")
+        return self._segment_context_items(run_id, self._segment_id(run), allow_pending=True)
+
+    def _segment_context_items(
+        self, run_id: str, segment_id: str, *, allow_pending: bool = False,
+    ) -> list[dict]:
+        """Rebuild responses and confirmed results within a single model segment."""
         items = []
         for step in self.steps(run_id, segment_id=segment_id):
             outcome = step["outcome"]
@@ -1565,16 +1579,18 @@ class WorkRunStore:
             )
             for call in outcome["function_calls"]:
                 row = self.connection.execute(
-                    "SELECT data FROM tool_steps WHERE run_id=? "
-                    "AND segment_id=? AND response_id=? AND call_id=? "
-                    "AND status IN ('completed', 'failed')",
+                    "SELECT status, data FROM tool_steps WHERE run_id=? "
+                    "AND segment_id=? AND response_id=? AND call_id=?",
                     (run_id, segment_id, outcome["response_id"], call["call_id"]),
                 ).fetchone()
-                if row is None or json.loads(row[0])["output"] is None:
+                if row is not None and allow_pending and row[0] == "pending":
+                    continue
+                output = json.loads(row[1])["output"] if row and row[0] in {"completed", "failed"} else None
+                if output is None:
                     raise WorkContextUnavailableError("A saved tool result is missing.")
                 items.append({
                     "type": "function_call_output", "call_id": call["call_id"],
-                    "output": json.loads(row[0])["output"],
+                    "output": output,
                 })
         return items
 

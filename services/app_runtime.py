@@ -19,6 +19,7 @@ from services.attachment_service import AttachmentService
 from services.attachment_store import AttachmentStore
 from services.call_usage_store import CallUsageStore
 from services.context_budget import ContextBudget
+from services.context_preview_attachments import ContextPreviewAttachments
 from services.context_recovery import ContextRecoveryRegistry
 from services.conversation_profiles import ConversationProfiles
 from services.conversation_service import ConversationManager
@@ -78,6 +79,7 @@ class AppRuntime:
         self.workspace_service = WorkspaceService(settings.workspace_root)
         self.conversation_workspaces = ConversationWorkspaces(self.conversation_manager)
         self.context_recovery = ContextRecoveryRegistry()
+        self.context_preview_attachments = ContextPreviewAttachments()
         self.summary_usage_store = SummaryUsageStore(self.databases[SUMMARY_USAGE])
         resources.callback(self.summary_usage_store.close)
         self.call_usage_store = CallUsageStore(self.databases[CALL_USAGE])

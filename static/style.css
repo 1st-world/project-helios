@@ -1734,6 +1734,13 @@ textarea::placeholder {
   gap: inherit;
 }
 
+.composer-model-controls {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+}
+
 .quiet {
   display: inline-flex;
   align-items: center;
@@ -1788,8 +1795,7 @@ textarea::placeholder {
   line-height: var(--line-height-control);
 }
 .composer-control:not(:disabled):not([aria-disabled="true"]):hover,
-.work-tools[open] > summary:not([aria-disabled="true"]),
-.model-picker[open] > summary:not([aria-disabled="true"]) {
+:is(.work-tools, .model-picker, .context-usage)[open] > summary:not([aria-disabled="true"]) {
   background: var(--bg-element);
   color: var(--text-main);
 }
@@ -1806,6 +1812,44 @@ textarea::placeholder {
   height: 34px;
   padding: 0;
   border-radius: 8px;
+}
+
+.context-usage {
+  position: relative;
+  flex: none;
+}
+.context-usage > summary {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  padding: 0;
+  list-style: none;
+  cursor: pointer;
+}
+.context-usage > summary::-webkit-details-marker {
+  display: none;
+}
+.context-usage > summary > svg {
+  width: 18px;
+  height: 18px;
+  transform: rotate(-90deg);
+  fill: none;
+  stroke-width: 2;
+}
+.context-usage .context-usage-track {
+  stroke: var(--text-tertiary);
+}
+.context-usage[data-level="unknown"] .context-usage-track {
+  stroke-dasharray: 6 4;
+}
+.context-usage .context-usage-fill {
+  stroke: var(--accent);
+  stroke-dasharray: 100;
+  stroke-dashoffset: calc(100 - var(--context-used, 0));
+  transition: stroke-dashoffset var(--motion-duration) var(--motion-easing-default);
+}
+.context-usage[data-level="over"] .context-usage-fill {
+  stroke: var(--danger);
 }
 
 .composer-caption {
@@ -1895,7 +1939,7 @@ textarea::placeholder {
   display: none;
 }
 
-.tools-popover {
+.composer-popover {
   display: flex;
   z-index: 20;
   position: absolute;
@@ -1913,19 +1957,28 @@ textarea::placeholder {
   background: var(--bg-surface-elevated);
   box-shadow: var(--shadow-lg);
 }
-.tools-popover .tools-popover-header {
+.composer-popover > .composer-popover-header {
   display: flex;
   flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
-.tools-popover .tools-popover-header strong {
+.composer-popover > .composer-popover-header > h3 {
+  margin: 0;
   color: var(--text-main);
   font-weight: var(--font-weight-heading);
   font-size: var(--font-size-title-group);
   line-height: var(--line-height-heading);
 }
+.composer-popover > .composer-popover-description {
+  flex: none;
+  margin: 5px 0 12px;
+  color: var(--text-muted);
+  font-size: var(--font-size-body-compact);
+  line-height: var(--line-height-body-compact);
+}
+
 .tools-popover .tools-popover-settings {
   flex: none;
   padding: 0;
@@ -1936,13 +1989,6 @@ textarea::placeholder {
 }
 .tools-popover .tools-popover-settings:hover {
   text-decoration: underline;
-}
-.tools-popover > p {
-  flex: none;
-  margin: 5px 0 12px;
-  color: var(--text-muted);
-  font-size: var(--font-size-body-compact);
-  line-height: var(--line-height-body-compact);
 }
 .tools-popover .work-tools-list {
   flex: 0 1 auto;
@@ -2055,9 +2101,10 @@ textarea::placeholder {
   position: relative;
   flex: 0 1 auto;
   min-width: 0;
+  max-width: 260px;
 }
 .model-trigger {
-  max-width: min(260px, 100%);
+  max-width: 100%;
   list-style: none;
   cursor: pointer;
 }
@@ -2081,44 +2128,36 @@ textarea::placeholder {
 .model-picker[open] .model-chevron {
   transform: rotate(180deg);
 }
-.model-popover {
-  display: flex;
-  z-index: 20;
-  position: absolute;
-  bottom: calc(100% + 8px);
-  left: 0;
-  flex-direction: column;
-  width: min(350px, calc(100vw - 32px));
-  max-width: var(--popover-max-width, none);
-  max-height: var(--popover-max-height, calc(100dvh - 32px));
-  padding: 16px;
-  overflow: hidden;
-  transform: translateX(var(--popover-offset-x, 0px));
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
-  background: var(--bg-surface-elevated);
-  box-shadow: var(--shadow-lg);
+
+.context-usage-popover {
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
 }
-.model-popover .model-popover-header {
-  display: flex;
+.context-usage-popover .context-usage-readout {
+  display: grid;
   flex: none;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  padding-top: 12px;
+  gap: 4px;
+  border-top: 1px solid var(--border);
 }
-.model-popover .model-popover-header strong {
+.context-usage-popover .context-usage-readout > strong {
   color: var(--text-main);
-  font-weight: var(--font-weight-heading);
-  font-size: var(--font-size-title-group);
-  line-height: var(--line-height-heading);
+  font-weight: var(--font-weight-emphasis);
+  font-size: var(--font-size-metric);
+  line-height: var(--line-height-compact);
+  font-variant-numeric: tabular-nums;
 }
-.model-popover > p {
-  flex: none;
-  margin: 5px 0 12px;
+.context-usage[data-level="over"] .context-usage-readout > strong {
+  color: var(--danger-text);
+}
+.context-usage-popover .context-usage-readout > p {
+  margin: 0;
   color: var(--text-muted);
-  font-size: var(--font-size-body-compact);
-  line-height: var(--line-height-body-compact);
+  font-size: var(--font-size-description);
+  line-height: var(--line-height-description);
 }
+
 .model-picker .model-popover > .model-popover-link {
   display: inline-flex;
   align-items: center;
@@ -5831,21 +5870,22 @@ button svg,
   footer {
     padding: 16px 12px 12px;
   }
-  .composer-actions,
+  .composer-actions {
+    gap: 8px;
+  }
   .composer-options {
     gap: 4px;
   }
   .composer-control {
     padding: 0 6px;
   }
-  .model-popover {
-    right: 0;
-    left: auto;
+  .composer-popover {
     width: min(320px, calc(100vw - 72px));
   }
-  .tools-popover {
-    left: 0;
-    width: min(320px, calc(100vw - 72px));
+  .model-popover,
+  .context-usage-popover {
+    right: 0;
+    left: auto;
   }
   .composer-control:not(.model-trigger) > span:not(.work-tools-count),
   .composer-caption .hint {
@@ -6059,6 +6099,9 @@ button svg,
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .context-usage .context-usage-fill {
+    transition: none;
+  }
   .toast-entering {
     animation: none;
   }

@@ -128,6 +128,31 @@ Storage의 네이티브 폴더 선택은 `/api/storage/recovery/picker/{token}`�
 
 진행 중이거나 Paused인 실행의 다음 응답용 선택도 API로 변경할 수 있습니다. 이미 시작한 요청과 일회성 복구는 준비 당시 프로필을 유지하며 새 선택을 덮어쓰지 않습니다. Resume는 기본적으로 현재 실행 구간의 모델을 유지하고, 명시적인 모델 전환 요청만 새 프로필을 사용합니다. Composer는 대화별 선택을 저장하고, Connections의 기본값은 새 채팅을 초기화합니다. Paused 상태에서도 Composer에서 대화별 모델 선택을 저장할 수 있으며, 선택만으로 실행하지 않습니다. Resume 확인창은 현재 모델과 대상 모델·연결 호스트, 인계 범위와 누적 비용을 설명합니다. 확인 전후로 저장된 선택을 다시 조회하고 승인한 프로필 설정이 달라졌으면 재확인을 요구합니다. 취소하면 새 선택과 기존 Paused 지점을 모두 유지합니다. Connections의 기본값 변경도 가능합니다.
 
+## 컨텍스트 사용량 추정 API
+
+### 초안 및 재개 입력 미리보기
+
+`POST /api/context/estimate`에는 `profile_id`, `workspace_revision`, `workspace_session_id`가 필요합니다. 저장된 대화에는 `conversation_id`도 보냅니다. 초안에는 `prompt`와 `attachment_sources`를 선택적으로 보냅니다. 응답은 `estimated_input_tokens`, `declared_model_input_limit`, `scope`(`draft` 또는 `resume`)를 반환합니다. 미리보기는 적용 가능한 저장 요약을 사용할 수 있으며 Provider를 호출하지 않습니다.
+
+일시 중지된 대화에서는 저장된 체크포인트와 요청한 프로필을 사용합니다. 특정 체크포인트를 지정하려면 `paused_run_id`를 보냅니다. 유효하지 않은 체크포인트 ID나 Workspace 변경 등 충돌이 발생하면 HTTP `409`를 반환합니다. 미리보기에서 Workspace 변경을 감지해도 체크포인트는 보존합니다.
+
+같은 모델의 미리보기에는 현재 실행 구간의 저장된 모델 출력과 완료한 도구 결과가 포함됩니다. `pending_tool_results: true`는 대기 중인 도구의 결과가 다음 모델 호출에 추가될 수 있다는 뜻입니다. 모델을 바꾸면 첫 인계 호출의 입력을 추정하고 `pending_tool_results: false`를 반환합니다.
+
+### 표시용 입력 한도 계산
+
+`declared_model_input_limit`은 **Context usage** 비율의 분모입니다. 서버는 다음 두 한도를 모두 구할 수 있으면 더 작은 값을 사용합니다.
+
+- `model_max_input_tokens`는 선언된 입력 한도입니다.
+- `model_context_window`가 있고 출력 여유를 알 수 있으면 `max(0, 컨텍스트 창 크기 − 출력 여유)`를 입력 한도로 사용합니다.
+
+출력 여유는 `context_output_reserve`, `output_token_limit`, `declared_model_max_output_tokens` 중 설정된 최솟값입니다. 같은 모델로 재개할 때는 실행에 저장된 적용 출력 상한과 `declared_model_max_output_tokens`를 비교합니다.
+
+계산할 수 있는 값이 하나면 해당 값을 반환하고, 둘 다 구할 수 없으면 `null`을 반환합니다. 컨텍스트 창 크기만 있으면 `null`입니다. 한도가 0이면 입력에 사용할 공간이 없다는 뜻입니다. 전송 전 검사와 메모리 계획에는 각각의 정책이 적용됩니다.
+
+### 실행 중 입력 추정치 받기
+
+실행 중 답변 호출의 추정치를 받으려면 `POST /api/chat` 또는 `POST /api/work-runs/{run_id}/resume`에 `report_input_context: true`를 보냅니다. `call_context` 이벤트는 제출한 입력의 `call_id`, `estimated_input_tokens`(추정 실패 시 `null`), `declared_model_input_limit`을 담습니다. 같은 `call_id`를 가진 `usage` 또는 `work_usage` 이벤트의 `usage.input_tokens`가 해당 호출의 보고값입니다. Work tools의 후속 호출마다 별도의 호출 ID와 추정치가 있습니다. 이 옵션은 추정치 보고 여부만 제어합니다.
+
 ## 토큰 추정 어휘 파일 API
 
 `GET /api/settings/tokenizer`는 `state`(`ready`, `missing`, `invalid`, `installing` 중 하나)와 `can_install`을 반환합니다. 네트워크에 접속하지 않고 로컬 파일을 확인합니다. 설치하려면 루프백에서 `localhost` 또는 `127.0.0.1`에 `X-Helios-Tokenizer: install` 헤더를 붙여 본문 없이 `POST /api/settings/tokenizer`를 보냅니다. Helios는 지정된 공개 파일을 내려받아 검증한 뒤 로컬 사본을 교체하고 새 요청부터 사용합니다.
