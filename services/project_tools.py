@@ -85,24 +85,20 @@ def tool_definitions() -> list[dict]:
     }
     definitions = []
     descriptions = {
-        "list_files": (
-            "List one directory's files and subdirectories in filesystem order. "
-            "Use search_filename when you know the filename and need its path."
-        ),
+        "list_files": "List the immediate files and subdirectories under `path` in filesystem order.",
         "search_filename": (
-            "Find filenames within the supplied path and its subdirectories. "
-            "The default exact mode matches case-sensitive names. "
-            "Choose contains for case-insensitive literal filename fragments. "
-            "Supply alternatives to match any of the given terms in one traversal."
+            "Find filenames within `path` and its subdirectories. "
+            "The default `exact` value for `match` compares full names with case sensitivity. "
+            "Set `match` to `contains` for case-insensitive literal filename fragments. "
+            "In one traversal, return files matching `filename` or any term in `alternatives`."
         ),
         "search_text": (
-            "Search inside visible, nonignored UTF-8 files for a case-sensitive literal. "
-            "Collect matches locally up to the work and result limits. A next_cursor means the search is partial. "
-            "Use search_filename to locate filenames."
+            "Search inside visible, nonignored UTF-8 files for a case-sensitive literal `query`. "
+            "Collect matches locally up to the work and result limits. A non-null `next_cursor` marks a partial result."
         ),
         "read_file": (
-            "Read lines from a known Workspace-relative UTF-8 file in bounded fragments. "
-            "Columns are zero-based Unicode positions; byte ranges exclude the end offset."
+            "Read lines from a UTF-8 file at the Workspace-relative `path` in bounded fragments. "
+            "Columns are zero-based Unicode positions and `byte_end` is exclusive."
         ),
     }
     for name in TOOL_NAMES:
