@@ -1382,8 +1382,8 @@ class WorkRunStore:
             (run_id, run_id, limit + 1, offset),
         ).fetchall()
         names = {
-            "helios_project_list_files", "helios_project_search_text",
-            "helios_project_read_file",
+            "helios_project_list_files", "helios_project_search_filename",
+            "helios_project_search_text", "helios_project_read_file",
         }
         steps = []
         for kind, call_id, status, response_id, segment_id in rows[:limit]:

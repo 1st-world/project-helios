@@ -59,7 +59,7 @@ export function evidenceView(result, toolName) {
   try { payload = JSON.parse(result.output); } catch { return null; }
   if (!payload || payload.contract_version !== '0.1' || !Array.isArray(payload.items)) return null;
   const kind = toolName?.replace('helios_project_', '');
-  if (!['read_file', 'list_files', 'search_text'].includes(kind)) return null;
+  if (!['read_file', 'list_files', 'search_filename', 'search_text'].includes(kind)) return null;
   if (kind === 'read_file' && !payload.items.every(item => item && typeof item.text === 'string'
       && Number.isSafeInteger(item.line) && item.line >= 1 && Number.isSafeInteger(item.column) && item.column >= 0)) return null;
   const view = { kind, scope: payload.scope === '.' ? 'Workspace' : payload.scope, payload,
@@ -76,7 +76,7 @@ export function evidenceView(result, toolName) {
   } else {
     const count = payload.items.length;
     view.returned = kind === 'list_files' ? `${count} ${count === 1 ? 'entry' : 'entries'}` : `${count} ${count === 1 ? 'match' : 'matches'}`;
-    view.status = payload.next_cursor ? 'More results are available'
+    view.status = payload.next_cursor ? (kind === 'list_files' ? 'More results are available' : 'Search can be continued')
       : payload.complete === true ? (kind === 'list_files' ? 'Folder listing finished' : 'Search finished within this scope') : 'Partial result';
   }
   const sources = new Map();
@@ -161,7 +161,7 @@ export function renderExplorationEvidence(target, result, toolName) {
         content.append(section);
       }
       if (content !== target) target.append(content);
-    } else if (view.kind === 'list_files') {
+    } else if (view.kind === 'list_files' || view.kind === 'search_filename') {
       const list = node('ul', null, 'evidence-entries');
       for (const item of view.payload.items) {
         const entry = node('li');
@@ -172,7 +172,7 @@ export function renderExplorationEvidence(target, result, toolName) {
         list.append(entry);
       }
       if (list.childElementCount) {
-        const content = scrollRegion('Folder listing');
+        const content = scrollRegion(view.kind === 'search_filename' ? 'Matching files' : 'Folder listing');
         content.append(list);
         target.append(content);
       }

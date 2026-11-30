@@ -1059,19 +1059,32 @@ def require_resolved_pause(conversation_id: str) -> None:
         })
 
 
-def work_resume_configuration(app_settings=None) -> dict:
+def work_resume_configuration(app_settings=None, *, recorded_tools: list[dict] | None = None) -> dict:
     """Fingerprint execution policy independently of the saved private model input."""
     runtime = current_runtime()
+    tools = project_function_tools()
+    if isinstance(recorded_tools, list):
+        # Use the recorded wording to keep description edits compatible with saved fingerprints.
+        descriptions = {
+            tool["name"]: tool["description"] for tool in recorded_tools
+            if isinstance(tool, dict) and isinstance(tool.get("name"), str)
+            and isinstance(tool.get("description"), str)
+        }
+        # Older fingerprints predate filename lookup within the same read-only scope.
+        if "helios_project_search_filename" not in descriptions:
+            tools = [tool for tool in tools if tool["name"] != "helios_project_search_filename"]
+        for tool in tools:
+            tool["description"] = descriptions.get(tool["name"], tool["description"])
     return {
         "version": 1,
         "settings": (app_settings or runtime.settings_service.current).to_dict(),
-        "tools": project_function_tools(),
+        "tools": tools,
         "resource_limits": asdict(ProjectReadLimits()),
     }
 
 
 def work_connection_fingerprint(
-    profile_id: str, *, version: int = CONNECTION_FINGERPRINT_VERSION,
+    profile_id: str, run: dict, *, version: int = CONNECTION_FINGERPRINT_VERSION,
     legacy_name: str | None = None,
 ) -> str:
     """Compare current credentials and memory permission without persisting either."""
@@ -1081,7 +1094,7 @@ def work_connection_fingerprint(
         raise ContextChangedError("The saved connection is no longer available. Prepare a new request.")
     return connection_fingerprint(
         profile, runtime.memory_service.capture_policy(profile_id),
-        context=work_resume_configuration(),
+        context=work_resume_configuration(recorded_tools=run.get("snapshot", {}).get("tools")),
         version=version, legacy_name=legacy_name,
     )
 
@@ -1122,7 +1135,7 @@ def require_resume_authority(run: dict, conversation, workspace, saved: dict | N
             or workspace.revision != binding.get("revision")
             or workspace.session_id != binding.get("session_id")
             or work_connection_fingerprint(
-                snapshot.get("profile", {}).get("id"),
+                snapshot.get("profile", {}).get("id"), run,
                 version=saved.get("connection_fingerprint_version", 1),
                 legacy_name=snapshot.get("profile", {}).get("name"),
             )
@@ -1134,7 +1147,7 @@ def require_resume_authority(run: dict, conversation, workspace, saved: dict | N
         context = runtime.work_run_store.segment_authority(run["id"], segment["id"])
         profile = segment.get("profile", {})
         if (not context or work_connection_fingerprint(
-                profile.get("id"),
+                profile.get("id"), run,
                 version=context.get("connection_fingerprint_version", 1),
                 legacy_name=profile.get("name"),
         ) != context.get("connection_fingerprint")):
@@ -1253,7 +1266,7 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
         active_saved = runtime.work_run_store.segment_context(run_id, original_segment["id"])
         if not active_saved:
             raise ContextChangedError("The current model's saved input is unavailable. Prepare a new request.")
-        target_fingerprint = work_connection_fingerprint(profile_id)
+        target_fingerprint = work_connection_fingerprint(profile_id, run)
         memory_used = bool(saved.get("memory_used")) or PromptBuilder.has_memory_context(
             saved["instructions"], saved["input_messages"],
         )
@@ -1309,7 +1322,7 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                    for snapshot in source_memory_policies.values()):
                 raise ContextChangedError("The saved connection or memory policy changed during resumed work. Prepare a new request.")
             try:
-                target_current = work_connection_fingerprint(profile_id) == target_fingerprint
+                target_current = work_connection_fingerprint(profile_id, run) == target_fingerprint
             except ContextChangedError:
                 target_current = False
             if not request_memory.memory_use_is_current(resume_memory_policy) or not target_current:

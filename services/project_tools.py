@@ -8,7 +8,7 @@ from services.project_access import ProjectReadError
 
 PROTOCOL_VERSION = "2026-07-28"
 SERVER_VERSION = "0.1"
-TOOL_NAMES = ("list_files", "search_text", "read_file")
+TOOL_NAMES = ("list_files", "search_filename", "search_text", "read_file")
 INTEGER = {"type": "integer", "minimum": 0}
 LINE = {"type": "integer", "minimum": 1}
 VERSION = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
@@ -82,9 +82,23 @@ def tool_definitions() -> list[dict]:
     }
     definitions = []
     descriptions = {
-        "list_files": "List one directory in filesystem order. Follow next_cursor; this is not a recursive project tree.",
-        "search_text": "Search visible, nonignored UTF-8 project files for a case-sensitive literal. Follow empty progress pages too.",
-        "read_file": "Read a UTF-8 line range as bounded fragments. Columns are zero-based Unicode positions; byte ranges exclude the end offset.",
+        "list_files": (
+            "List one directory's files and subdirectories in filesystem order. "
+            "Use search_filename when you know the filename and need its path."
+        ),
+        "search_filename": (
+            "Find visible, nonignored files by an exact, case-sensitive filename, including its extension. "
+            "Search nested directories within the given scope and return matching relative paths."
+        ),
+        "search_text": (
+            "Search inside visible, nonignored UTF-8 files for a case-sensitive literal. "
+            "Collect matches locally up to the work and result limits. A next_cursor means the search is partial. "
+            "Use search_filename to locate filenames."
+        ),
+        "read_file": (
+            "Read lines from a known Workspace-relative UTF-8 file in bounded fragments. "
+            "Columns are zero-based Unicode positions; byte ranges exclude the end offset."
+        ),
     }
     for name in TOOL_NAMES:
         properties = deepcopy(common)
@@ -104,6 +118,11 @@ def tool_definitions() -> list[dict]:
         if name == "search_text":
             properties["query"] = {"type": "string", "minLength": 1, "maxLength": 4096}
             required = ["query"]
+        elif name == "search_filename":
+            properties["filename"] = {
+                "type": "string", "minLength": 1, "maxLength": 4096, "pattern": r"^[^/\\]+$",
+            }
+            required = ["filename"]
         definitions.append({
             "name": name, "description": descriptions[name],
             "inputSchema": {"type": "object", "properties": properties,
@@ -139,8 +158,9 @@ def validate_result(name: str, arguments: dict, payload: dict, normalize) -> Non
                 or payload["complete"] != (payload["next_cursor"] is None)
                 or payload["order"] != ("filesystem" if name == "list_files" else "traversal")):
             raise ValueError()
+        item_schema = ITEM_SCHEMAS["list_files" if name == "search_filename" else name]
         for item in payload["items"]:
-            Draft202012Validator(ITEM_SCHEMAS[name]).validate(item)
+            Draft202012Validator(item_schema).validate(item)
             if "path" in item:
                 path = normalize(item["path"])
                 if path != item["path"] or path == ".":
@@ -149,6 +169,10 @@ def validate_result(name: str, arguments: dict, payload: dict, normalize) -> Non
                     raise ValueError()
                 relative = path if scope == "." else path[len(scope) + 1:]
                 if name == "list_files" and (path == scope or "/" in relative):
+                    raise ValueError()
+                if name == "search_filename" and (
+                    item["type"] != "file" or path.rsplit("/", 1)[-1] != arguments["filename"]
+                ):
                     raise ValueError()
             if name == "search_text":
                 offset = item["column"] - item["snippet_column"]

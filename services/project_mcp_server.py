@@ -35,7 +35,7 @@ async def serve() -> None:
     lock = anyio.Lock()
 
     async def list_tools(context, params):
-        """Advertise only the three built-in tools and their fixed schemas."""
+        """Advertise the built-in tools and their fixed schemas."""
         return ListToolsResult(tools=[Tool(**item) for item in tools])
 
     async def call_tool(context, params):

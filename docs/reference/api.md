@@ -231,7 +231,9 @@ The following example uses that one-request API. Use the folder-selection respon
 
 ### Tool protocol and input policy
 
-Only `helios_project_list_files`, `helios_project_search_text`, and `helios_project_read_file` are registered for an Explore turn. Multiple function calls execute serially in their original order. Within the same execution segment, subsequent calls replay model messages, function calls, encrypted reasoning state, and original results linked by `call_id`. Public reasoning summaries stay in the activity view, and intermediate response text stays separate from the final answer.
+Explore turns register `helios_project_list_files`, `helios_project_search_filename`, `helios_project_search_text`, and `helios_project_read_file`. Multiple function calls execute serially in their original order. Within the same execution segment, subsequent calls replay model messages, function calls, encrypted reasoning state, and original results linked by `call_id`. Public reasoning summaries stay in the activity view, and intermediate response text stays separate from the final answer.
+
+`helios_project_search_filename` takes an exact, case-sensitive `filename` and returns matching file paths in the optional `path` scope, including its subdirectories. `helios_project_search_text` collects matches from file contents, and `helios_project_read_file` seeks locally to the requested start line. Each result includes returned items, processed bytes, and omission counts. When a work or result limit interrupts the operation, `complete` is `false` and `next_cursor` can continue in the same tool session. A partial result can contain zero items.
 
 New turns and memory summaries use the saved final answer and historical tool observations. The observations identify the original Workspace by folder name and include the completion time, source paths, ranges, coverage, and recorded errors. New Workspace tool reads require Explore project to be enabled for the current turn.
 

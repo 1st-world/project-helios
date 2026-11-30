@@ -1,4 +1,4 @@
-"""Page project listings, literal searches, and UTF-8 line fragments within one root."""
+"""Page project listings, filename matches, text searches, and UTF-8 line fragments."""
 
 import json
 import os
@@ -12,6 +12,15 @@ from uuid import uuid4
 from models.workspace import WorkspaceReadOptions
 from services.local_work import check_local_cancelled
 from services.project_access import ProjectAccess, ProjectReadError, ProjectText, signature
+
+
+SCAN_WORK_WINDOWS = 32
+SCAN_CALL_SECONDS = 30
+
+
+def uses_scan_budget(name: str, start_line: int = 1) -> bool:
+    """Identify operations that may walk a long prefix before producing results."""
+    return name in {"search_filename", "search_text"} or (name == "read_file" and start_line > 1)
 
 
 @dataclass(frozen=True)
@@ -137,6 +146,14 @@ class ProjectReader:
             else:
                 yield from self._files(child, state, depth + 1)
 
+    def _search_filename(self, path: Path, state: _Cursor, filename: str) -> Iterator:
+        """Return matching relative paths using the same bounded traversal as text search."""
+        for kind, value in self._files(path, state):
+            if kind != "file":
+                yield kind, value
+            elif value.name == filename:
+                yield "item", {"path": value.relative_to(self.access.root).as_posix(), "type": "file"}
+
     def _read(self, path: Path, state: _Cursor, start: int, count: int) -> Iterator:
         """Read the requested line range in bounded fragments, including seek progress."""
         source = ProjectText(self.access, path, self.limits.fragment_bytes)
@@ -214,19 +231,24 @@ class ProjectReader:
                     state.checks.remove(source.check)
                     source.close()
 
-    def _page(self, state: _Cursor, maximum: int) -> dict:
-        """Advance a cursor within byte, item, and processing-time resource limits."""
+    def _page(self, state: _Cursor, maximum: int, *, extended_scan: bool) -> dict:
+        """Collect one bounded response with extra local work for scans and line seeks."""
         for check in state.checks:
             check()
         items = []
         omissions = Counter()
         worked = 0
         size = 2048
-        deadline = time.monotonic() + self.limits.call_seconds
+        windows = SCAN_WORK_WINDOWS if extended_scan else 1
+        work_seconds = self.limits.call_seconds
+        if extended_scan:
+            work_seconds = min(work_seconds * windows, SCAN_CALL_SECONDS)
+        deadline = time.monotonic() + work_seconds
+        work_bytes = self.limits.work_bytes * windows
         complete = False
-        for _ in range(self.limits.work_items):
+        for _ in range(self.limits.work_items * windows):
             check_local_cancelled()
-            if time.monotonic() >= deadline or worked >= self.limits.work_bytes:
+            if time.monotonic() >= deadline or worked >= work_bytes:
                 break
             try:
                 event = state.pending or next(state.iterator)
@@ -286,6 +308,7 @@ class ProjectReader:
             raise ProjectReadError("invalid_arguments")
         allowed = {
             "list_files": {"path", "page_size", "cursor"},
+            "search_filename": {"path", "filename", "page_size", "cursor"},
             "search_text": {"path", "query", "page_size", "cursor"},
             "read_file": {"path", "start_line", "line_count", "cursor"},
         }
@@ -304,6 +327,12 @@ class ProjectReader:
             or "\x00" in query or len(query.encode("utf-8")) > 4096
         ):
             raise ProjectReadError("invalid_query")
+        if name == "search_filename":
+            filename = arguments.get("filename")
+            if (not isinstance(filename, str) or "/" in filename
+                    or self.access.normalize(filename) == "."):
+                raise ProjectReadError("invalid_filename")
+            query = filename
         start, count = arguments.get("start_line", 1), arguments.get("line_count", 200)
         if name == "read_file" and (
             type(start) is not int or start < 1 or type(count) is not int or not 1 <= count <= 1000
@@ -327,12 +356,15 @@ class ProjectReader:
             if state.iterator is None:
                 if name == "list_files":
                     state.iterator = self._list(checked, state)
+                elif name == "search_filename":
+                    state.iterator = self._search_filename(checked, state, query)
                 elif name == "search_text":
                     state.iterator = self._search(checked, state, query)
                 else:
                     state.iterator = self._read(checked, state, start, count)
             result = self._page(
                 state, self.limits.max_fragments if name == "read_file" else maximum,
+                extended_scan=uses_scan_budget(name, start),
             )
             result["order"] = "filesystem" if name == "list_files" else "traversal"
             result["policy"] = self.access.describe_policy()

@@ -12,6 +12,7 @@ const phaseLabels = {
 };
 const toolProgress = {
   helios_project_list_files: 'Listing files',
+  helios_project_search_filename: 'Searching filenames',
   helios_project_search_text: 'Searching project',
   helios_project_read_file: 'Reading file'
 };

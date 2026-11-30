@@ -13,7 +13,7 @@ from mcp.types import CallToolResult, Tool
 from config import settings
 from services.project_access import ProjectAccess, ProjectReadError
 from services.project_mcp_transport import ProjectStdio
-from services.project_reader import ProjectReadLimits
+from services.project_reader import SCAN_CALL_SECONDS, ProjectReadLimits, uses_scan_budget
 from services.project_tools import (
     PROTOCOL_VERSION, tool_definitions, validate_arguments, validate_result,
 )
@@ -34,7 +34,7 @@ class ProjectMCPClient:
 
     def __init__(
         self, workspace: WorkspaceService, *,
-        protected: list[Path] | None = None, timeout: float = 8,
+        protected: list[Path] | None = None, timeout: float | None = None,
     ) -> None:
         """Capture a selected workspace and trusted host paths without starting a process."""
         if workspace.root is None:
@@ -56,6 +56,12 @@ class ProjectMCPClient:
         self._stop_sent = False
         self._transport = None
         self.tools = []
+
+    def _read_timeout(self, name: str = "", start_line: int = 1) -> float:
+        """Give scans and line seeks more time while honoring caller overrides."""
+        if self.timeout is not None:
+            return self.timeout
+        return SCAN_CALL_SECONDS + 3 if uses_scan_budget(name, start_line) else 8
 
     @property
     def pid(self) -> int | None:
@@ -94,7 +100,7 @@ class ProjectMCPClient:
             self._transport = self._make_transport()
             async with Client(
                 self._transport, mode=PROTOCOL_VERSION, cache=None,
-                read_timeout_seconds=self.timeout,
+                read_timeout_seconds=self._read_timeout(),
             ) as client:
                 listing = await client.list_tools()
                 actual = [item.model_dump(by_alias=True, exclude_none=True) for item in listing.tools]
@@ -111,7 +117,8 @@ class ProjectMCPClient:
                 while True:
                     name, arguments, waiting = await self._queue.get()
                     result = await client.session.call_tool(
-                        name, arguments, read_timeout_seconds=self.timeout,
+                        name, arguments,
+                        read_timeout_seconds=self._read_timeout(name, arguments.get("start_line", 1)),
                         allow_input_required=True, allow_claimed=True,
                     )
                     if not isinstance(result, CallToolResult) or result.result_type != "complete":
@@ -150,7 +157,7 @@ class ProjectMCPClient:
         self._ready = asyncio.get_running_loop().create_future()
         self._owner = asyncio.create_task(self._serve())
         try:
-            async with asyncio.timeout(self.timeout + 1):
+            async with asyncio.timeout(self._read_timeout() + 1):
                 await asyncio.shield(self._ready)
             return self
         except BaseException:
@@ -175,7 +182,7 @@ class ProjectMCPClient:
                 self._check_workspace()
                 result = asyncio.get_running_loop().create_future()
                 self._queue.put_nowait((name, deepcopy(arguments), result))
-                async with asyncio.timeout(self.timeout):
+                async with asyncio.timeout(self._read_timeout(name, arguments.get("start_line", 1))):
                     return await result
             except BaseException:
                 await self.close()
