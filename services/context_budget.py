@@ -4,8 +4,16 @@ import json
 from dataclasses import dataclass
 
 from models.app_settings import DEFAULT_APP_SETTINGS
-from services.token_estimator import text_tokens
 from services.provider_errors import ContextWindowExceeded
+from services.token_estimator import text_tokens
+
+
+_ITEM_FRAMING_TOKENS = 32
+_TOOL_TEXT_FIELDS = {
+    "function_call": ("name", "arguments"),
+    "function_call_output": ("output",),
+}
+_TOOL_METADATA_FIELDS = {"type", "id", "call_id", "response_id", "status"}
 
 
 class ContextBudgetExceeded(ValueError):
@@ -18,6 +26,23 @@ class ContextChangedError(RuntimeError):
 
 class SummaryUnavailableError(RuntimeError):
     """A complete summary could not be produced within the work budget."""
+
+
+def _typed_input_tokens(item: dict) -> int:
+    """Count plain tool text with a framing allowance or fall back to full JSON."""
+    kind = item["type"]
+    fields = _TOOL_TEXT_FIELDS.get(kind) if isinstance(kind, str) else None
+    if fields is not None:
+        contents = [item.get(field) for field in fields]
+        metadata = item.keys() - fields
+        if (
+            metadata <= _TOOL_METADATA_FIELDS
+            and all(item[key] is None or isinstance(item[key], str) for key in metadata)
+            and all(isinstance(content, str) for content in contents)
+        ):
+            # Count the original strings once instead of escaping them again for transport.
+            return _ITEM_FRAMING_TOKENS + sum(text_tokens(content) for content in contents)
+    return _ITEM_FRAMING_TOKENS + text_tokens(json.dumps(item, ensure_ascii=False))
 
 
 @dataclass(frozen=True)
@@ -52,7 +77,7 @@ class ContextBudget:
     @staticmethod
     def message_tokens(role: str, content: str) -> int:
         """Estimate one stored text message with the same framing used for requests."""
-        return 32 + text_tokens(role) + text_tokens(content)
+        return _ITEM_FRAMING_TOKENS + text_tokens(role) + text_tokens(content)
 
     @staticmethod
     def estimate(
@@ -66,15 +91,15 @@ class ContextBudget:
         has_visual = False
         for item in inputs:
             if item.get("type") is not None:
-                estimate += 32 + text_tokens(json.dumps(item, ensure_ascii=False))
+                estimate += _typed_input_tokens(item)
                 continue
             content = item["content"]
             if isinstance(content, str):
                 estimate += ContextBudget.message_tokens(item["role"], content)
                 continue
-            estimate += 32 + text_tokens(item["role"])
+            estimate += _ITEM_FRAMING_TOKENS + text_tokens(item["role"])
             for part in content:
-                estimate += 32
+                estimate += _ITEM_FRAMING_TOKENS
                 if part["type"] == "input_text":
                     estimate += text_tokens(part["text"])
                 elif part["type"] in {"input_image", "input_file"}:
