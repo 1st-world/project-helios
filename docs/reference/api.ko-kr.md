@@ -233,7 +233,9 @@ Workspace 응답과 대화 상세는 `enabled` 배열과 독립적인 `revision`
 
 Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`, `helios_project_search_text`, `helios_project_read_file`을 등록합니다. 여러 함수 호출은 원래 순서대로 직렬 실행합니다. 같은 실행 구간의 후속 호출에는 모델 메시지·함수 호출·암호화된 reasoning 상태·해당 `call_id`의 원본 도구 결과를 재사용합니다. 공개 reasoning 요약은 작업 내역 화면에 표시하며 중간 응답 텍스트는 최종 답변과 분리합니다.
 
-`helios_project_search_filename`은 대소문자까지 일치하는 `filename`을 받아 선택적 `path` 범위와 그 하위 폴더에서 일치하는 파일 경로를 반환합니다. `helios_project_search_text`는 파일 본문에서 일치 항목을 모으고, `helios_project_read_file`은 요청한 시작 줄까지 로컬에서 이동합니다. 결과에는 반환 항목, 처리한 바이트 수, 누락 집계가 포함됩니다. 작업 또는 결과 한도로 중단되면 `complete`는 `false`이며, 같은 도구 세션에서 `next_cursor`로 이어갈 수 있습니다. 일부 결과에는 반환 항목이 0개일 수도 있습니다.
+`helios_project_search_filename`은 선택적 `path` 범위와 그 하위 폴더에서 조건에 일치하는 파일 경로를 반환합니다. `helios_project_search_text`는 파일 본문에서 일치 항목을 모으고, `helios_project_read_file`은 요청한 시작 줄까지 로컬에서 이동합니다. 결과에는 반환 항목, 처리한 바이트 수, 누락 집계가 포함됩니다. 작업 또는 결과 한도로 중단되면 `complete`는 `false`이며, 같은 도구 세션에서 `next_cursor`로 이어갈 수 있습니다. 일부 결과에는 반환 항목이 0개일 수도 있습니다.
+
+파일명 검색의 `match` 기본값인 `exact`는 대소문자를 구별해 전체 이름을 비교합니다. `contains`에서는 `filename`을 리터럴 부분 문자열로 보며, Unicode 정규화와 대소문자 변환을 적용해 비교합니다. `alternatives`에 최대 7개 검색어를 추가할 수 있습니다. 선택한 방식으로 검색어 중 하나라도 파일명과 일치하면 해당 경로를 한 번 반환합니다. 커서로 이어갈 때는 같은 조건을 사용합니다.
 
 새 턴과 메모리 요약에는 저장된 최종 답변과 과거 도구 관찰 결과를 사용합니다. 관찰 결과에는 당시 Workspace의 폴더 이름, 실행 완료 시각, 출처 경로, 확인한 범위와 기록된 오류가 들어갑니다. 도구로 Workspace 파일을 새로 읽으려면 현재 턴에서 Explore project가 활성화되어 있어야 합니다.
 

@@ -1065,16 +1065,27 @@ def work_resume_configuration(app_settings=None, *, recorded_tools: list[dict] |
     tools = project_function_tools()
     if isinstance(recorded_tools, list):
         # Use the recorded wording to keep description edits compatible with saved fingerprints.
-        descriptions = {
-            tool["name"]: tool["description"] for tool in recorded_tools
+        definitions = {
+            tool["name"]: tool for tool in recorded_tools
             if isinstance(tool, dict) and isinstance(tool.get("name"), str)
             and isinstance(tool.get("description"), str)
         }
         # Older fingerprints predate filename lookup within the same read-only scope.
-        if "helios_project_search_filename" not in descriptions:
+        if "helios_project_search_filename" not in definitions:
             tools = [tool for tool in tools if tool["name"] != "helios_project_search_filename"]
         for tool in tools:
-            tool["description"] = descriptions.get(tool["name"], tool["description"])
+            recorded = definitions.get(tool["name"])
+            if recorded is None:
+                continue
+            tool["description"] = recorded["description"]
+            if tool["name"] == "helios_project_search_filename":
+                parameters = recorded.get("parameters")
+                properties = parameters.get("properties") if isinstance(parameters, dict) else None
+                if isinstance(properties, dict):
+                    # Optional filename conditions extend the old exact lookup contract.
+                    for option in ("match", "alternatives"):
+                        if option not in properties:
+                            tool["parameters"]["properties"].pop(option, None)
     return {
         "version": 1,
         "settings": (app_settings or runtime.settings_service.current).to_dict(),

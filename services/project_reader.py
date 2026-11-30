@@ -12,6 +12,7 @@ from uuid import uuid4
 from models.workspace import WorkspaceReadOptions
 from services.local_work import check_local_cancelled
 from services.project_access import ProjectAccess, ProjectReadError, ProjectText, signature
+from services.project_filename import filename_conditions, matches_filename
 
 
 SCAN_WORK_WINDOWS = 32
@@ -146,12 +147,14 @@ class ProjectReader:
             else:
                 yield from self._files(child, state, depth + 1)
 
-    def _search_filename(self, path: Path, state: _Cursor, filename: str) -> Iterator:
-        """Return matching relative paths using the same bounded traversal as text search."""
+    def _search_filename(
+        self, path: Path, state: _Cursor, conditions: tuple[str, tuple[str, ...]],
+    ) -> Iterator:
+        """Return paths matching the supplied filename conditions during one traversal."""
         for kind, value in self._files(path, state):
             if kind != "file":
                 yield kind, value
-            elif value.name == filename:
+            elif matches_filename(value.name, conditions):
                 yield "item", {"path": value.relative_to(self.access.root).as_posix(), "type": "file"}
 
     def _read(self, path: Path, state: _Cursor, start: int, count: int) -> Iterator:
@@ -308,7 +311,7 @@ class ProjectReader:
             raise ProjectReadError("invalid_arguments")
         allowed = {
             "list_files": {"path", "page_size", "cursor"},
-            "search_filename": {"path", "filename", "page_size", "cursor"},
+            "search_filename": {"path", "filename", "alternatives", "match", "page_size", "cursor"},
             "search_text": {"path", "query", "page_size", "cursor"},
             "read_file": {"path", "start_line", "line_count", "cursor"},
         }
@@ -328,11 +331,7 @@ class ProjectReader:
         ):
             raise ProjectReadError("invalid_query")
         if name == "search_filename":
-            filename = arguments.get("filename")
-            if (not isinstance(filename, str) or "/" in filename
-                    or self.access.normalize(filename) == "."):
-                raise ProjectReadError("invalid_filename")
-            query = filename
+            query = filename_conditions(arguments, self.access.normalize)
         start, count = arguments.get("start_line", 1), arguments.get("line_count", 200)
         if name == "read_file" and (
             type(start) is not int or start < 1 or type(count) is not int or not 1 <= count <= 1000

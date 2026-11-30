@@ -5,6 +5,9 @@ from copy import deepcopy
 from jsonschema import Draft202012Validator, ValidationError
 
 from services.project_access import ProjectReadError
+from services.project_filename import (
+    FILENAME_MATCH_MODES, MAX_FILENAME_ALTERNATIVES, filename_conditions, matches_filename,
+)
 
 PROTOCOL_VERSION = "2026-07-28"
 SERVER_VERSION = "0.1"
@@ -87,8 +90,10 @@ def tool_definitions() -> list[dict]:
             "Use search_filename when you know the filename and need its path."
         ),
         "search_filename": (
-            "Find visible, nonignored files by an exact, case-sensitive filename, including its extension. "
-            "Search nested directories within the given scope and return matching relative paths."
+            "Find filenames within the supplied path and its subdirectories. "
+            "The default exact mode matches case-sensitive names. "
+            "Choose contains for case-insensitive literal filename fragments. "
+            "Supply alternatives to match any of the given terms in one traversal."
         ),
         "search_text": (
             "Search inside visible, nonignored UTF-8 files for a case-sensitive literal. "
@@ -121,6 +126,11 @@ def tool_definitions() -> list[dict]:
         elif name == "search_filename":
             properties["filename"] = {
                 "type": "string", "minLength": 1, "maxLength": 4096, "pattern": r"^[^/\\]+$",
+            }
+            properties["match"] = {"type": "string", "enum": list(FILENAME_MATCH_MODES), "default": "exact"}
+            properties["alternatives"] = {
+                "type": "array", "items": deepcopy(properties["filename"]),
+                "maxItems": MAX_FILENAME_ALTERNATIVES,
             }
             required = ["filename"]
         definitions.append({
@@ -158,6 +168,7 @@ def validate_result(name: str, arguments: dict, payload: dict, normalize) -> Non
                 or payload["complete"] != (payload["next_cursor"] is None)
                 or payload["order"] != ("filesystem" if name == "list_files" else "traversal")):
             raise ValueError()
+        filename_query = filename_conditions(arguments, normalize) if name == "search_filename" else None
         item_schema = ITEM_SCHEMAS["list_files" if name == "search_filename" else name]
         for item in payload["items"]:
             Draft202012Validator(item_schema).validate(item)
@@ -170,8 +181,8 @@ def validate_result(name: str, arguments: dict, payload: dict, normalize) -> Non
                 relative = path if scope == "." else path[len(scope) + 1:]
                 if name == "list_files" and (path == scope or "/" in relative):
                     raise ValueError()
-                if name == "search_filename" and (
-                    item["type"] != "file" or path.rsplit("/", 1)[-1] != arguments["filename"]
+                if filename_query is not None and (
+                    item["type"] != "file" or not matches_filename(path.rsplit("/", 1)[-1], filename_query)
                 ):
                     raise ValueError()
             if name == "search_text":
