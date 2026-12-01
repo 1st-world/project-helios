@@ -46,16 +46,32 @@ class PromptBuilder:
     def __init__(
         self, run_store: WorkRunStore | None = None,
         conversation_id: str | None = None,
+        *, observations: dict[str, dict | None] | None = None,
     ) -> None:
-        """Bind optional durable work context without creating or executing runs."""
+        """Bind a run store or its preloaded observations for prompt construction."""
         self.run_store = run_store
         self.conversation_id = conversation_id
+        self._observations = observations
 
-    def _work_observations(self, message: Message) -> str:
-        """Read completed evidence without adding earlier model state to the request."""
+    def with_loaded_observations(self, history: list[Message]) -> "PromptBuilder":
+        """Load retained work evidence into a builder that can run without SQLite."""
+        run_ids = dict.fromkeys(message.run_id for message in history if message.run_id is not None)
+        return PromptBuilder(observations={run_id: self._read_observations(run_id) for run_id in run_ids})
+
+    def _read_observations(self, run_id: str) -> dict | None:
+        """Read one completed run from preloaded evidence or the bound store."""
+        if self._observations is not None:
+            try:
+                return self._observations[run_id]
+            except KeyError as exc:
+                raise WorkContextUnavailableError("Saved work context is unavailable.") from exc
         if self.run_store is None or self.conversation_id is None:
             raise WorkContextUnavailableError("Saved work context is unavailable.")
-        evidence = self.run_store.completed_observations(message.run_id, self.conversation_id)
+        return self.run_store.completed_observations(run_id, self.conversation_id)
+
+    def _work_observations(self, run_id: str) -> str:
+        """Render completed evidence without adding earlier model state to the request."""
+        evidence = self._read_observations(run_id)
         if evidence is None:
             return ""
         return self.WORK_OBSERVATIONS_LABEL + json.dumps(
@@ -64,7 +80,7 @@ class PromptBuilder:
 
     def _history_items(self, message: Message) -> list[dict]:
         """Put historical observations before the final answer they informed."""
-        observations = self._work_observations(message) if message.run_id is not None else ""
+        observations = self._work_observations(message.run_id) if message.run_id is not None else ""
         items = [{"role": "user", "content": observations}] if observations else []
         items.append({"role": message.role, "content": message.content})
         return items

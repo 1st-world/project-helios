@@ -2916,10 +2916,9 @@ async def estimate_saved_context(payload: ContextEstimateRequest, request: Reque
     protected = project_protected_paths()
     prepare_attachments = runtime.context_preview_attachments.prepare
 
-    def estimate():
+    def estimate_inputs(builder: PromptBuilder) -> int:
         """Assemble current files first, then admit saved copies to the remaining budget."""
         draft_attachments = prepare_attachments(attachments, sources)
-        builder = PromptBuilder(runtime.work_run_store, conversation_id)
         instructions, inputs = builder.build(
             history, payload.prompt.strip(), build_project_overview(workspace, protected),
             summary, start, attachment_content=draft_attachments.content,
@@ -2936,8 +2935,13 @@ async def estimate_saved_context(payload: ContextEstimateRequest, request: Reque
             instructions + suffix, inputs, tools=tools, visual_tokens=draft_attachments.visual_tokens,
         )
 
+    async def estimate() -> int:
+        """Load retained observations on the thread that owns the SQLite connection."""
+        builder = PromptBuilder(runtime.work_run_store, conversation_id)
+        return await run_local(estimate_inputs, builder.with_loaded_observations(history[start:]))
+
     try:
-        tokens = await until_disconnect(request, run_local, estimate)
+        tokens = await until_disconnect(request, estimate)
     except WorkContextUnavailableError as exc:
         raise HTTPException(status_code=409, detail="Saved work context is unavailable.") from exc
     except AttachmentError as exc:
