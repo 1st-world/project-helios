@@ -35,6 +35,7 @@ EXPLORATION_INSTRUCTIONS = (
     f"Use `{FUNCTION_PREFIX}list_files` to inspect a directory's immediate contents. "
     f"Use `{FUNCTION_PREFIX}search_text` for literal matches in file contents. "
     "A non-null `next_cursor` marks a partial result. Continue when more coverage is needed, even after an empty result. "
+    "If a tool returns `mcp_argument_limit`, shorten the arguments before making another call. "
     "State omissions, partial coverage and errors; a page is not the whole project. "
     "Cite relative paths and line ranges. "
     "Columns are zero-based Unicode positions. For read results, `byte_end` is exclusive. "
@@ -45,6 +46,14 @@ RESUMED_INSTRUCTIONS = (
     "Saved results are historical; old cursors are expired. "
     "Restart unfinished listings, searches or reads without cursors and reuse completed evidence instead of repeating reads unnecessarily."
 )
+MCP_FAILURE_MESSAGES = {
+    "mcp_startup_failed": "The local project tool server could not start.",
+    "mcp_startup_timeout": "The local project tool server did not start in time.",
+    "mcp_tool_timeout": "The local project tool call did not finish in time.",
+    "mcp_tool_contract_changed": "The local project tool contract does not match this app.",
+    "mcp_server_exited": "The local project tool server disconnected unexpectedly.",
+    "project_tool_unavailable": "The local project tool session stopped.",
+}
 
 
 class ExplorationLimits(BaseModel):
@@ -390,9 +399,14 @@ class ProjectExplorer:
         except ContextBudgetExceeded:
             self._finish("stopped", "input_policy_blocked")
             raise
-        except (ProjectReadError, TimeoutError):
-            self._finish("failed", "project_tool_unavailable")
-            raise ExplorationError("project_tool_unavailable", "The local project tool session stopped. No automatic retry was started.") from None
+        except (ProjectReadError, TimeoutError) as exc:
+            code = getattr(exc, "code", "project_tool_unavailable")
+            if code == "mcp_process_boundary_unavailable":
+                code = "mcp_startup_failed"
+            if code not in MCP_FAILURE_MESSAGES:
+                code = "project_tool_unavailable"
+            self._finish("failed", code)
+            raise ExplorationError(code, MCP_FAILURE_MESSAGES[code]) from None
         except (asyncio.CancelledError, GeneratorExit):
             self._finish("cancelled", "request_cancelled")
             raise

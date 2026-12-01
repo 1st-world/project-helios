@@ -51,6 +51,14 @@ const PROVIDER_TITLES = {
   provider_error: 'Provider request failed',
 };
 
+const PROJECT_TOOL_OUTCOMES = {
+  mcp_startup_failed: ['Explore project could not start', 'The local project tool server could not start.'],
+  mcp_startup_timeout: ['Explore project startup timed out', 'The local project tool server did not start in time.'],
+  mcp_tool_timeout: ['Explore project tool timed out', 'The local project tool call did not finish in time.'],
+  mcp_tool_contract_changed: ['Explore project tool contract mismatch', 'The local project tool contract does not match this app.'],
+  mcp_server_exited: ['Explore project tool server disconnected', 'The local project tool server disconnected unexpectedly.']
+};
+
 function recoveryActions(code) {
   if (code.startsWith('handoff_')) return ['model', 'connections', 'usage'];
   if (code.startsWith('conversation_profile_')) return ['model', 'connections'];
@@ -83,7 +91,9 @@ export function describeRequestError(payload, fallback = 'Request failed.', stat
 
   const code = cleanText(detail?.code);
   const blocked = ['context_preflight_blocked', 'handoff_input_blocked'].includes(code);
-  let title = (Object.hasOwn(PROVIDER_TITLES, code) ? PROVIDER_TITLES[code] : '') || (blocked ? 'Input check blocked'
+  const localToolFailure = code === 'project_tool_unavailable' || code.startsWith('mcp_');
+  const localTool = Object.hasOwn(PROJECT_TOOL_OUTCOMES, code) ? PROJECT_TOOL_OUTCOMES[code] : null;
+  let title = localTool?.[0] || (Object.hasOwn(PROVIDER_TITLES, code) ? PROVIDER_TITLES[code] : '') || (blocked ? 'Input check blocked'
     : code === 'provider_context_length_exceeded' ? 'Provider context limit exceeded'
     : code === 'context_recovery_unavailable' ? 'One-time recovery unavailable'
     : code === 'conversation_request_in_progress' ? 'Conversation request in progress'
@@ -97,6 +107,7 @@ export function describeRequestError(payload, fallback = 'Request failed.', stat
     : code === 'handoff_target_changed' ? 'Selected model settings changed'
     : code === 'handoff_output_unusable' ? 'Model response incompatible'
     : code === 'attachment_model_unsupported' ? 'Attachment unsupported by model'
+    : localToolFailure ? 'Explore project unavailable'
     : code.startsWith('attachment_') ? 'Attachment request failed' : 'Request failed');
   if (detail?.phase === 'summary') title = `Memory summary: ${title}`;
   const details = [];
@@ -126,11 +137,12 @@ export function describeRequestError(payload, fallback = 'Request failed.', stat
     if (detail.phase === 'summary') details.push('The summary did not complete. No reply retry was started. Any recorded summary usage is retained.');
     details.push('No automatic retry was made.');
   }
+  if (localToolFailure) details.push('Recorded work and usage are retained.', 'No automatic retry was made.');
   const statusAlreadyShown = status === `HTTP ${detail?.http_status}` && details.includes(`Provider HTTP status: ${detail?.http_status}`);
   if (status && !statusAlreadyShown) details.push(status);
-  return { title, message: message || fallback, details: details.filter(Boolean),
+  return { title, message: message || localTool?.[1] || fallback, details: details.filter(Boolean),
     ...(blocked || code === 'work_run_paused' || code.startsWith('handoff_') ? { tone: 'warning' } : {}),
-    actions: recoveryActions(code),
+    actions: localToolFailure ? ['workspace', 'usage'] : recoveryActions(code),
     ...(code === 'provider_context_length_exceeded' && detail.recovery?.available === true ? { recovery: detail.recovery } : {}) };
 }
 

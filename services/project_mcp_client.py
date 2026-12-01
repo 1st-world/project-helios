@@ -7,8 +7,8 @@ import sys
 from copy import deepcopy
 from pathlib import Path
 
-from mcp import Client
-from mcp.types import CallToolResult, Tool
+from mcp import Client, MCPError
+from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, CallToolResult, Tool
 
 from config import settings
 from services.project_access import ProjectAccess, ProjectReadError
@@ -20,6 +20,9 @@ from services.project_tools import (
 from services.workspace_service import WorkspaceService
 
 
+SDK_TIMEOUT_GRACE_SECONDS = 1
+
+
 def protected_project_paths() -> list[Path]:
     """Protect host-selected credentials, backups, and runtime storage locations."""
     return [
@@ -27,6 +30,23 @@ def protected_project_paths() -> list[Path]:
         settings.conversations_root, settings.logs_root,
         settings.attachments_root, settings.work_runs_path,
     ]
+
+
+def _session_error_code(error: BaseException, *, ready: bool) -> str:
+    """Report a safe protocol failure, including one wrapped by an SDK task group."""
+    if isinstance(error, BaseExceptionGroup):
+        known = error.subgroup(ProjectReadError) or error.subgroup((TimeoutError, MCPError))
+        return _session_error_code((known or error).exceptions[0], ready=ready)
+    if isinstance(error, ProjectReadError):
+        return error.code
+    rpc_code = error.code if isinstance(error, MCPError) else None
+    if isinstance(error, TimeoutError) or rpc_code == REQUEST_TIMEOUT:
+        return "mcp_tool_timeout" if ready else "mcp_startup_timeout"
+    if rpc_code == CONNECTION_CLOSED:
+        return "mcp_server_exited" if ready else "mcp_startup_failed"
+    if ready or isinstance(error, asyncio.CancelledError):
+        return "mcp_session_stopped"
+    return "mcp_startup_failed"
 
 
 class ProjectMCPClient:
@@ -53,6 +73,7 @@ class ProjectMCPClient:
         self._queue = asyncio.Queue(maxsize=1)
         self._lock = asyncio.Lock()
         self._closed = False
+        self._failure_code = None
         self._stop_sent = False
         self._transport = None
         self.tools = []
@@ -136,18 +157,17 @@ class ProjectMCPClient:
                         })
                     waiting = None
         except BaseException as exc:
-            self.failure_type = type(exc).__name__
-            error = exc if isinstance(exc, ProjectReadError) else ProjectReadError("mcp_session_stopped")
+            self._failure_code = self._failure_code or _session_error_code(exc, ready=self._ready.done())
             if not self._ready.done():
-                self._ready.set_exception(error)
+                self._ready.set_exception(ProjectReadError(self._failure_code))
             if waiting is not None and not waiting.done():
-                waiting.set_exception(error)
+                waiting.set_exception(ProjectReadError(self._failure_code))
         finally:
             self._closed = True
             while not self._queue.empty():
                 _, _, pending = self._queue.get_nowait()
                 if not pending.done():
-                    pending.set_exception(ProjectReadError("mcp_session_stopped"))
+                    pending.set_exception(ProjectReadError(self._failure_code or "mcp_session_stopped"))
 
     async def __aenter__(self):
         """Start a session only for an explicitly selected project operation."""
@@ -157,13 +177,17 @@ class ProjectMCPClient:
         self._ready = asyncio.get_running_loop().create_future()
         self._owner = asyncio.create_task(self._serve())
         try:
-            async with asyncio.timeout(self._read_timeout() + 1):
+            async with asyncio.timeout(self._read_timeout() + SDK_TIMEOUT_GRACE_SECONDS):
                 await asyncio.shield(self._ready)
             return self
-        except BaseException:
+        except BaseException as exc:
+            deadline_error = "mcp_startup_timeout" if isinstance(exc, TimeoutError) else None
+            self._failure_code = deadline_error or self._failure_code
             await self.close()
             if self._ready.done():
                 self._ready.exception()
+            if deadline_error:
+                raise ProjectReadError(deadline_error) from None
             raise
 
     async def call_tool(self, name: str, arguments: dict) -> dict:
@@ -173,19 +197,23 @@ class ProjectMCPClient:
     async def call_tool_result(self, name: str, arguments: dict) -> dict:
         """Submit one bounded local request and stop the session if its caller leaves."""
         validate_arguments(name, arguments)
-        if len(json.dumps(arguments, ensure_ascii=False).encode("utf-8")) > 16384:
-            raise ProjectReadError("mcp_argument_limit")
         async with self._lock:
             if self._closed or self._owner is None:
-                raise ProjectReadError("mcp_session_stopped")
+                raise ProjectReadError(self._failure_code or "mcp_session_stopped")
             try:
                 self._check_workspace()
                 result = asyncio.get_running_loop().create_future()
                 self._queue.put_nowait((name, deepcopy(arguments), result))
-                async with asyncio.timeout(self._read_timeout(name, arguments.get("start_line", 1))):
+                sdk_timeout = self._read_timeout(name, arguments.get("start_line", 1))
+                # Let the SDK report its own timeout before the host cuts off a stuck owner.
+                async with asyncio.timeout(sdk_timeout + SDK_TIMEOUT_GRACE_SECONDS):
                     return await result
-            except BaseException:
+            except BaseException as exc:
+                deadline_error = "mcp_tool_timeout" if isinstance(exc, TimeoutError) else None
+                self._failure_code = deadline_error or self._failure_code
                 await self.close()
+                if deadline_error:
+                    raise ProjectReadError(deadline_error) from None
                 raise
 
     async def close(self) -> None:

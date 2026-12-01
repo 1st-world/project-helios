@@ -1,5 +1,6 @@
 """Declare the fixed local MCP project-reading contract shared by host and server."""
 
+import json
 from copy import deepcopy
 
 from jsonschema import Draft202012Validator, ValidationError
@@ -12,6 +13,7 @@ from services.project_filename import (
 PROTOCOL_VERSION = "2026-07-28"
 SERVER_VERSION = "0.1"
 TOOL_NAMES = ("list_files", "search_filename", "search_text", "read_file")
+MAX_TOOL_ARGUMENT_BYTES = 16 * 1024
 INTEGER = {"type": "integer", "minimum": 0}
 LINE = {"type": "integer", "minimum": 1}
 VERSION = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
@@ -141,14 +143,17 @@ def tool_definitions() -> list[dict]:
 
 
 def validate_arguments(name: str, arguments: dict) -> None:
-    """Reject unknown tools and arguments before sending or executing an MCP request."""
+    """Check the tool schema and serialized byte limit before starting local work."""
     definition = next((item for item in tool_definitions() if item["name"] == name), None)
     if definition is None:
         raise ProjectReadError("unknown_tool")
     try:
         Draft202012Validator(definition["inputSchema"]).validate(arguments)
-    except ValidationError:
+        size = len(json.dumps(arguments, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    except (ValidationError, TypeError, ValueError):
         raise ProjectReadError("invalid_arguments") from None
+    if size > MAX_TOOL_ARGUMENT_BYTES:
+        raise ProjectReadError("mcp_argument_limit")
 
 
 def validate_result(name: str, arguments: dict, payload: dict, normalize) -> None:

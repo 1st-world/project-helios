@@ -237,6 +237,8 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 파일명 검색의 `match` 기본값인 `exact`는 대소문자를 구별해 전체 이름을 비교합니다. `contains`에서는 `filename`을 리터럴 부분 문자열로 보며, Unicode 정규화와 대소문자 변환을 적용해 비교합니다. `alternatives`에 최대 7개 검색어를 추가할 수 있습니다. 선택한 방식으로 검색어 중 하나라도 파일명과 일치하면 해당 경로를 한 번 반환합니다. 커서로 이어갈 때는 같은 조건을 사용합니다.
 
+도구 인자는 직렬화한 UTF-8 JSON 기준 16 KiB로 제한합니다. 한도를 넘기면 원래 `call_id`의 도구 결과에 `mcp_argument_limit`를 반환합니다. 모델은 남은 실행 한도 안에서 인자를 줄여 다시 호출할 수 있습니다.
+
 새 턴과 메모리 요약에는 저장된 최종 답변과 과거 도구 관찰 결과를 사용합니다. 관찰 결과에는 당시 Workspace의 폴더 이름, 실행 완료 시각, 출처 경로, 확인한 범위와 기록된 오류가 들어갑니다. 도구로 Workspace 파일을 새로 읽으려면 현재 턴에서 Explore project가 활성화되어 있어야 합니다.
 
 입력 추정과 명시적 Block에는 함수 정의·탐색 지침·누적 도구 결과도 포함합니다. 진행 중 실행은 요약하지 않으며 입력 초과·Provider 실패 뒤 자동 축소나 재요청을 하지 않습니다. 탐색은 `store: false`와 `reasoning.encrypted_content` 요청을 사용합니다. reasoning 항목이 반환됐는데 재사용할 암호화 상태가 없으면 호환성 오류로 중지합니다. 실제 Foundry Deployment의 지원은 별도 확인이 필요하며 모든 조합을 검증한 것은 아닙니다. 함수 계약은 [OpenAI function calling 문서](https://developers.openai.com/api/docs/guides/function-calling)를 참고하되 Foundry 지원 보장으로 해석하지 않습니다.
@@ -248,6 +250,8 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 SSE의 `start`/최종 `done`에는 `run_id`가, `work_progress`에는 단계·도구 호출 ID가 포함됩니다. `work_usage`는 호출별 사용량, `run_usage`는 별도 집계입니다. 최종 `done`과 `GET /api/conversations/{id}`의 도구 답변에는 기존 실행·사용량 저장소에서 계산한 표시용 `response_metadata`가 포함됩니다. 이 응답 전체 집계를 Message의 단일 호출 필드에 저장하거나 사용량 원장에 다시 기록하지 않습니다. 실패 응답도 실행 참조와 알려진 집계를 제공하며 저장소를 확인할 수 없으면 unknown으로 남깁니다. 연결·가격·정책·읽기 범위는 시작 시 고정하며, 대화 변경·삭제·Workspace 변경과 사용한 메모리 동의 철회는 후속 실행과 답변 채택을 중지합니다. 첫 제출 전 메모리가 철회되면 원본 이력으로 준비할 수 있지만, 이미 그 요약을 사용한 실행은 원본으로 갈아 끼워 계속하지 않습니다.
 
 실행 이력과 활동 API의 추가 `failure` 필드는 허용된 오류 코드·분류·단계·응답 상태, HTTP 상태, request ID와 retry-after만 저장·반환합니다. 오류 원문·응답 본문·자격 증명은 포함하지 않습니다. 상세 진단 저장에 실패해도 기존 종료 처리와 점유 해제는 유지하며, 해당 필드가 없는 이전 실행은 보존된 상태와 reason에 따라 표시합니다.
+
+로컬 도구 세션 장애로 실행이 끝나면 SSE 오류의 `code`를 실행의 `reason`에 저장합니다. 도구 확인 전 연결 종료나 Windows Job Object 확보 실패 등 시작 단계의 실패는 `mcp_startup_failed`로 기록합니다. 시작과 호출의 시간 초과는 각각 `mcp_startup_timeout`과 `mcp_tool_timeout`으로 구분합니다. 도구 계약 불일치는 `mcp_tool_contract_changed`, 세션 준비 후 예기치 않은 연결 종료는 `mcp_server_exited`로 기록합니다. 그 밖의 로컬 도구 세션 장애는 `project_tool_unavailable`을 사용합니다.
 
 전체 원장의 집계와 호출 이력은 [기록된 사용량 API](#기록된-사용량-api)를 참고합니다.
 

@@ -68,15 +68,16 @@ export function describeWorkRun(run = {}) {
     'The estimated input exceeded the selected budget before the next model call. Review the input budget or prepare a smaller request. This is a local check, not a confirmed provider rejection.', ['limits', 'prepare-request']);
   if (['authority_changed', 'conversation_changed', 'context_recovery_unavailable', 'resume_context_changed'].includes(code)) return state('Context changed', 'neutral',
     'The conversation or tool context changed. Further work stopped; this attempt is not resumed automatically. Review the current input and tool settings before preparing a new request.', ['workspace', 'prepare-request']);
-  if (code.startsWith('provider_') || code === 'request_failed' || code === 'connection_not_configured') {
-    const feedback = describeRequestError(run.failure || { code }, 'The model provider did not complete this request. Recorded work and usage are retained.');
+  const localToolFailure = code === 'project_tool_unavailable' || code.startsWith('mcp_');
+  if (code.startsWith('provider_') || localToolFailure || code === 'request_failed' || code === 'connection_not_configured') {
+    const fallback = localToolFailure ? 'Explore project could not complete its local session. Review Workspace availability before preparing a new request.'
+      : 'The model provider did not complete this request. Recorded work and usage are retained.';
+    const feedback = describeRequestError({ ...run.failure, code }, fallback);
     const actions = feedback.actions.filter(action => Object.hasOwn(WORK_ACTION_LABELS, action));
     return state(feedback.title, 'error', feedback.message, [...new Set([...actions, 'prepare-request'])], feedback.details);
   }
   if (compatibilityReasons.has(code)) return state('Model response incompatible', 'error',
     'The model response could not be used for the selected tools. Review deployment compatibility before trying again. Recorded work and usage are retained; no automatic retry was made.', ['connections', 'usage', 'prepare-request']);
-  if (code === 'project_tool_unavailable') return state('Explore project unavailable', 'error',
-    'Explore project could not complete its local session. Review Workspace availability before preparing a new request. Recorded work and usage are retained.', ['workspace', 'usage', 'prepare-request']);
   return run.status === 'stopped'
     ? state('Run stopped', 'neutral', 'This attempt stopped before a final answer was saved. Review its work process before preparing a new request.', ['work-settings', 'prepare-request'])
     : state('Run failed', 'error', 'This attempt could not finish. Recorded work and usage are retained; no automatic retry was made.', ['usage', 'connections', 'prepare-request']);
