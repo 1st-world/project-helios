@@ -76,6 +76,8 @@ Provisional local resource limits are 64 KiB per result, 256 KiB per stdio messa
 
 The SDK timeout defaults to 8 seconds for startup and ordinary calls, and 33 seconds for extended calls. The host sets a fallback deadline one second later, giving the SDK time to report the timeout and attempt cancellation. Cancellation, timeouts, protocol failures, and session closure clean up the process tree and discard cursors. Windows startup fails if a Job Object cannot be obtained. Arbitrary commands and external MCP servers are not accepted. See the [Explore API](api.md#progress-and-accounting) for saved failure reasons.
 
+For searches and file reads, the host requests MCP progress with a token scoped to the tool call. The server samples the reader's count at most once per second and sends `notifications/progress` when the count increases. The reporter stops when the request finishes or is cancelled. The host forwards the count to the active Work process without changing the reader's work budget or final result. [MCP progress specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/progress)
+
 ## Local data and settings
 
 | Location | Contents |

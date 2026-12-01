@@ -139,7 +139,7 @@ class ProjectReader:
                 yield kind, value
                 continue
             _, child, entry_type = value
-            yield "progress", 0
+            yield "progress", (0, int(entry_type == "file"))
             if entry_type == "file":
                 yield "file", child
             elif depth >= self.limits.max_depth:
@@ -169,7 +169,7 @@ class ProjectReader:
                 source.check()
                 before = source.source.tell()
                 part = source.fragment()
-                yield "progress", source.source.tell() - before
+                yield "progress", (source.source.tell() - before, 0)
                 if part is None:
                     state.metadata.update(reached_eof=True, next_position=None)
                     break
@@ -195,7 +195,7 @@ class ProjectReader:
                     source.check()
                     before = source.source.tell()
                     part = source.fragment()
-                    yield "progress", source.source.tell() - before
+                    yield "progress", (source.source.tell() - before, 0)
                     if part is None:
                         break
                     source.check()
@@ -234,13 +234,18 @@ class ProjectReader:
                     state.checks.remove(source.check)
                     source.close()
 
-    def _page(self, state: _Cursor, maximum: int, *, extended_scan: bool) -> dict:
+    def _page(
+        self, state: _Cursor, maximum: int, *, extended_scan: bool,
+        progress: Callable[[int], None] | None,
+    ) -> dict:
         """Collect one bounded response with extra local work for scans and line seeks."""
         for check in state.checks:
             check()
         items = []
         omissions = Counter()
         worked = 0
+        files_visited = 0
+        count_files = state.key[0] == "search_filename"
         size = 2048
         windows = SCAN_WORK_WINDOWS if extended_scan else 1
         work_seconds = self.limits.call_seconds
@@ -268,7 +273,11 @@ class ProjectReader:
                 items.append(value)
                 size += addition
             elif kind == "progress":
-                worked += value
+                byte_count, file_count = value
+                worked += byte_count
+                if progress is not None:
+                    files_visited += file_count
+                    progress(files_visited if count_files else worked)
             else:
                 omissions[value] += 1
         for check in state.checks:
@@ -300,7 +309,9 @@ class ProjectReader:
             "bytes_processed": worked, **state.metadata,
         }
 
-    def call(self, name: str, arguments: dict) -> dict:
+    def call(
+        self, name: str, arguments: dict, *, progress: Callable[[int], None] | None = None,
+    ) -> dict:
         """Validate one fixed tool call and release its resources on every failure."""
         self.access.check_root()
         now = time.monotonic()
@@ -363,7 +374,7 @@ class ProjectReader:
                     state.iterator = self._read(checked, state, start, count)
             result = self._page(
                 state, self.limits.max_fragments if name == "read_file" else maximum,
-                extended_scan=uses_scan_budget(name, start),
+                extended_scan=uses_scan_budget(name, start), progress=progress,
             )
             result["order"] = "filesystem" if name == "list_files" else "traversal"
             result["policy"] = self.access.describe_policy()

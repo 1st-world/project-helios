@@ -17,7 +17,9 @@ from services.context_budget import ContextBudgetExceeded, ContextChangedError
 from services.context_policy import ContextPolicy
 from services.local_work import run_local
 from services.project_access import ProjectAccess, ProjectReadError
-from services.project_tools import TOOL_NAMES, tool_definitions, validate_arguments
+from services.project_tools import (
+    TOOL_NAMES, TOOL_PROGRESS_UNITS, tool_definitions, validate_arguments,
+)
 from services.work_run_store import ACTIVE_STATES, WorkRunStore
 from services.work_resume import selected_files_fingerprint, workspace_fingerprint
 
@@ -266,6 +268,44 @@ class ProjectExplorer:
         self._guard()
         return self.store.pause(self.run_id, checkpoint={"version": 1})
 
+    async def _tool_updates(self, client, name: str, arguments: dict):
+        """Yield live counts while the tool is pending, then yield the original result."""
+        unit = TOOL_PROGRESS_UNITS.get(name)
+        if unit is None:
+            yield await client.call_tool_result(name, arguments)
+            return
+
+        changed = asyncio.Event()
+        latest = 0
+
+        async def on_progress(amount: float, _total: float | None, _message: str | None) -> None:
+            """Coalesce validated counts without forwarding server-supplied text."""
+            nonlocal latest
+            if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+                return
+            if latest < amount <= 2**53 - 1 and amount == int(amount):
+                latest = int(amount)
+                changed.set()
+
+        def on_done(_task: asyncio.Task) -> None:
+            """Wake the stream if a result arrives without another progress notification."""
+            changed.set()
+
+        task = asyncio.create_task(client.call_tool_result(name, arguments, on_progress=on_progress))
+        task.add_done_callback(on_done)
+        try:
+            while not task.done():
+                await changed.wait()
+                changed.clear()
+                if not task.done():
+                    self._guard()
+                    yield {"progress": {"unit": unit, "processed": latest}}
+            yield await task
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def stream(self, profile_id: str | None = None):
         """Run until a final response, explicit goal, cancellation, or unrecoverable failure."""
         ready = False
@@ -295,9 +335,12 @@ class ProjectExplorer:
                                 raise ExplorationError("exploration_unknown_tool", "The model requested a tool that is not authorized for this run.")
                             if not self.store.begin_tool(self.run_id, call["response_id"], call["call_id"]):
                                 raise ExplorationError("exploration_tool_claim", "This tool request is no longer executable.")
-                            yield {"type": "work_progress", "run_id": self.run_id,
-                                   "phase": "tool", "response_id": call["response_id"],
-                                   "call_id": call["call_id"], "name": call["name"]}
+                            tool_event = {
+                                "type": "work_progress", "run_id": self.run_id,
+                                "response_id": call["response_id"],
+                                "call_id": call["call_id"], "name": call["name"],
+                            }
+                            yield {**tool_event, "phase": "tool"}
                             self._guard()
                             arguments = call["parsed_arguments"]
                             try:
@@ -314,8 +357,12 @@ class ProjectExplorer:
                                     client = await stack.enter_async_context(self._client())
                                 self._guard()
                                 self._check_limits()
-                                original = await client.call_tool_result(name, arguments)
-                                payload, text = original["payload"], original["text"]
+                                async with aclosing(self._tool_updates(client, name, arguments)) as updates:
+                                    async for update in updates:
+                                        if "progress" in update:
+                                            yield {**tool_event, "phase": "tool_progress", **update}
+                                        else:
+                                            payload, text = update["payload"], update["text"]
                                 if isinstance(payload.get("next_cursor"), str):
                                     self.current_cursors.add(payload["next_cursor"])
                             self._guard()
@@ -324,9 +371,7 @@ class ProjectExplorer:
                                 failed="error" in payload,
                                 references=project_references(name, arguments, payload),
                             )
-                            yield {"type": "work_progress", "run_id": self.run_id,
-                                   "phase": "tool_completed", "response_id": call["response_id"],
-                                   "call_id": call["call_id"], "name": call["name"], "failed": "error" in payload}
+                            yield {**tool_event, "phase": "tool_completed", "failed": "error" in payload}
                         if paused:
                             break
                         continue

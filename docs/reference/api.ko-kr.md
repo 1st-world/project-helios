@@ -249,6 +249,8 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 SSE의 `start`/최종 `done`에는 `run_id`가, `work_progress`에는 단계·도구 호출 ID가 포함됩니다. `work_usage`는 호출별 사용량, `run_usage`는 별도 집계입니다. 최종 `done`과 `GET /api/conversations/{id}`의 도구 답변에는 기존 실행·사용량 저장소에서 계산한 표시용 `response_metadata`가 포함됩니다. 이 응답 전체 집계를 Message의 단일 호출 필드에 저장하거나 사용량 원장에 다시 기록하지 않습니다. 실패 응답도 실행 참조와 알려진 집계를 제공하며 저장소를 확인할 수 없으면 unknown으로 남깁니다. 연결·가격·정책·읽기 범위는 시작 시 고정하며, 대화 변경·삭제·Workspace 변경과 사용한 메모리 동의 철회는 후속 실행과 답변 채택을 중지합니다. 첫 제출 전 메모리가 철회되면 원본 이력으로 준비할 수 있지만, 이미 그 요약을 사용한 실행은 원본으로 갈아 끼워 계속하지 않습니다.
 
+긴 검색·읽기에서는 활성 `run_id`·`segment_id`·`response_id`·`call_id`에 대해 `phase: "tool_progress"`인 `work_progress` 이벤트를 보낼 수 있습니다. `progress` 객체의 `processed`는 해당 호출 안에서 증가하는 양수이며, `unit`은 파일명 검색의 경우 `files`, 본문 검색과 파일 읽기의 경우 `bytes`입니다. 커서로 이어갈 때는 새 호출로 집계합니다. 실시간 처리량은 총량 없이 스트림에서만 전달합니다. 모델에는 원래 도구 결과를 전달합니다.
+
 실행 이력과 활동 API의 추가 `failure` 필드는 허용된 오류 코드·분류·단계·응답 상태, HTTP 상태, request ID와 retry-after만 저장·반환합니다. 오류 원문·응답 본문·자격 증명은 포함하지 않습니다. 상세 진단 저장에 실패해도 기존 종료 처리와 점유 해제는 유지하며, 해당 필드가 없는 이전 실행은 보존된 상태와 reason에 따라 표시합니다.
 
 로컬 도구 세션 장애로 실행이 끝나면 SSE 오류의 `code`를 실행의 `reason`에 저장합니다. 도구 확인 전 연결 종료나 Windows Job Object 확보 실패 등 시작 단계의 실패는 `mcp_startup_failed`로 기록합니다. 시작과 호출의 시간 초과는 각각 `mcp_startup_timeout`과 `mcp_tool_timeout`으로 구분합니다. 도구 계약 불일치는 `mcp_tool_contract_changed`, 세션 준비 후 예기치 않은 연결 종료는 `mcp_server_exited`로 기록합니다. 그 밖의 로컬 도구 세션 장애는 `project_tool_unavailable`을 사용합니다.

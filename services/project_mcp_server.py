@@ -18,7 +18,12 @@ from models.workspace import WorkspaceReadOptions
 from services.local_work import run_local
 from services.project_access import ProjectReadError
 from services.project_reader import ProjectReader
-from services.project_tools import SERVER_VERSION, tool_definitions, validate_arguments
+from services.project_tools import (
+    SERVER_VERSION, TOOL_PROGRESS_UNITS, tool_definitions, validate_arguments,
+)
+
+
+PROGRESS_INTERVAL_SECONDS = 1
 
 
 async def serve() -> None:
@@ -40,10 +45,37 @@ async def serve() -> None:
 
     async def call_tool(context, params):
         """Validate and run one bounded reader operation without exposing exception data."""
-        async with lock:
+        latest = 0
+
+        def record_progress(amount: int) -> None:
+            """Publish the latest count from the reader thread without waiting for IPC."""
+            nonlocal latest
+            latest = amount
+
+        async def report_progress() -> None:
+            """Send increasing snapshots at most once per interval for this request."""
+            reported = 0
+            while True:
+                await anyio.sleep(PROGRESS_INTERVAL_SECONDS)
+                amount = latest
+                if amount > reported:
+                    try:
+                        await context.session.report_progress(amount)
+                    except Exception:
+                        # Keep the reader running if optional progress delivery fails.
+                        return
+                    reported = amount
+
+        async with lock, anyio.create_task_group() as tasks:
             try:
-                validate_arguments(params.name, params.arguments or {})
-                result = await run_local(reader.call, params.name, params.arguments or {})
+                arguments = params.arguments or {}
+                validate_arguments(params.name, arguments)
+                progress = None
+                progress_token = (context.meta or {}).get("progress_token")
+                if params.name in TOOL_PROGRESS_UNITS and progress_token is not None:
+                    progress = record_progress
+                    tasks.start_soon(report_progress)
+                result = await run_local(reader.call, params.name, arguments, progress=progress)
                 failed = False
             except ProjectReadError as exc:
                 result = {"contract_version": "0.1", "error": {"code": exc.code}}
@@ -54,6 +86,8 @@ async def serve() -> None:
             except Exception:
                 result = {"contract_version": "0.1", "error": {"code": "local_tool_failed"}}
                 failed = True
+            finally:
+                tasks.cancel_scope.cancel()
             text = json.dumps(result, ensure_ascii=False, allow_nan=False)
             return CallToolResult(
                 content=[TextContent(type="text", text=text)],

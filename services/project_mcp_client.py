@@ -8,6 +8,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from mcp import Client, MCPError
+from mcp.shared.dispatcher import ProgressFnT
 from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, CallToolResult, Tool
 
 from config import settings
@@ -136,11 +137,12 @@ class ProjectMCPClient:
                 self.tools = deepcopy(definitions)
                 self._ready.set_result(None)
                 while True:
-                    name, arguments, waiting = await self._queue.get()
+                    name, arguments, waiting, on_progress = await self._queue.get()
                     result = await client.session.call_tool(
                         name, arguments,
                         read_timeout_seconds=self._read_timeout(name, arguments.get("start_line", 1)),
                         allow_input_required=True, allow_claimed=True,
+                        progress_callback=on_progress,
                     )
                     if not isinstance(result, CallToolResult) or result.result_type != "complete":
                         raise ProjectReadError("mcp_unsupported_result")
@@ -165,7 +167,7 @@ class ProjectMCPClient:
         finally:
             self._closed = True
             while not self._queue.empty():
-                _, _, pending = self._queue.get_nowait()
+                _, _, pending, _ = self._queue.get_nowait()
                 if not pending.done():
                     pending.set_exception(ProjectReadError(self._failure_code or "mcp_session_stopped"))
 
@@ -194,7 +196,9 @@ class ProjectMCPClient:
         """Return the validated structured payload for one project request."""
         return (await self.call_tool_result(name, arguments))["payload"]
 
-    async def call_tool_result(self, name: str, arguments: dict) -> dict:
+    async def call_tool_result(
+        self, name: str, arguments: dict, *, on_progress: ProgressFnT | None = None,
+    ) -> dict:
         """Submit one bounded local request and stop the session if its caller leaves."""
         validate_arguments(name, arguments)
         async with self._lock:
@@ -203,7 +207,7 @@ class ProjectMCPClient:
             try:
                 self._check_workspace()
                 result = asyncio.get_running_loop().create_future()
-                self._queue.put_nowait((name, deepcopy(arguments), result))
+                self._queue.put_nowait((name, deepcopy(arguments), result, on_progress))
                 sdk_timeout = self._read_timeout(name, arguments.get("start_line", 1))
                 # Let the SDK report its own timeout before the host cuts off a stuck owner.
                 async with asyncio.timeout(sdk_timeout + SDK_TIMEOUT_GRACE_SECONDS):

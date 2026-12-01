@@ -34,7 +34,15 @@ export function workProgressLabel(event = {}) {
   if (event.type === 'delta') return phaseLabels.finalizing;
   if (event.phase === 'model') return phaseLabels.waiting;
   if (event.phase === 'tool_completed') return event.failed ? 'Tool reported a problem' : 'Preparing next step';
-  if (event.phase === 'tool') return Object.hasOwn(toolProgress, event.name) ? toolProgress[event.name] : 'Running tool';
+  if (event.phase === 'tool' || event.phase === 'tool_progress') {
+    const label = Object.hasOwn(toolProgress, event.name) ? toolProgress[event.name] : 'Running tool';
+    const { processed, unit } = event.progress || {};
+    if (!Number.isSafeInteger(processed) || processed < 1) return label;
+    const count = processed.toLocaleString();
+    if (unit === 'files') return `${label} · ${count} ${processed === 1 ? 'file' : 'files'} checked`;
+    if (unit === 'bytes') return `${label} · ${count} ${processed === 1 ? 'byte' : 'bytes'} processed`;
+    return label;
+  }
   return phaseLabels.preparing;
 }
 

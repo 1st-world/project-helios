@@ -849,13 +849,26 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
       card.memorySource = event.memory_source || event.source;
       card.phase = card.memorySource ? memoryWaitingLabel(card.memorySource) : null;
     }
+    if (event.type === 'start') card.activeTool = null;
     const segmentId = event.segment_id || card.run.execution_segment_id;
+    if (event.type === 'work_progress' && event.phase === 'tool_progress') {
+      const tool = card.activeTool;
+      const key = stepKey({ ...event, kind: 'tool', segment_id: segmentId });
+      const { processed, unit } = event.progress || {};
+      if (!card.live || card.run.cancellationRequested || tool?.key !== key || tool.name !== event.name
+        || !Number.isSafeInteger(processed) || processed <= tool.processed || !['bytes', 'files'].includes(unit)) return;
+      tool.processed = processed;
+      card.phase = workProgressLabel(event);
+      if (!card.run.pauseRequested && !card.run.pause_requested) card.progressView?.update(card.phase);
+      return;
+    }
     if (targets) card.targets = targets;
     if (['work_progress', 'work_usage', 'error', 'done', 'paused'].includes(event.type)) {
       card.activityRevision = (card.activityRevision || 0) + 1;
       card.loaded = false;
     }
     if (event.type === 'work_progress') {
+      card.activeTool = null;
       if (event.phase !== 'model') card.memorySource = null;
       card.phase = card.memorySource ? memoryWaitingLabel(card.memorySource) : workProgressLabel(event);
       card.loaded = false;
@@ -864,9 +877,11 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
         updateStep(card, { kind: 'model', segment_id: segmentId, call_id: event.call_id, status: 'in_progress' });
       } else if (event.call_id && ['tool', 'tool_completed'].includes(event.phase)) {
         card.hasTools = true;
-        updateStep(card, { kind: 'tool', segment_id: segmentId, call_id: event.call_id, response_id: event.response_id,
+        const step = { kind: 'tool', segment_id: segmentId, call_id: event.call_id, response_id: event.response_id,
           name: event.name, status: event.phase === 'tool' ? 'in_progress' : event.failed ? 'failed' : 'completed',
-          result_available: event.phase === 'tool_completed' });
+          result_available: event.phase === 'tool_completed' };
+        if (event.phase === 'tool') card.activeTool = { key: stepKey(step), name: event.name, processed: 0 };
+        updateStep(card, step);
       }
     }
     if (['work_output', 'work_usage', 'reasoning_summary', 'delta'].includes(event.type)) card.memorySource = null;
