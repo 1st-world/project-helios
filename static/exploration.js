@@ -13,7 +13,6 @@ import { describeWorkRun, workStepStatus, WORK_ACTION_LABELS } from './work-run-
 const toolLabels = { helios_project_list_files: 'List files', helios_project_search_filename: 'Search filenames', helios_project_search_text: 'Search text', helios_project_read_file: 'Read file' };
 const toolIcons = { helios_project_list_files: 'folder', helios_project_search_filename: 'file-search', helios_project_search_text: 'search', helios_project_read_file: 'file-text' };
 const activeStates = new Set(['preparing', 'model', 'tools', 'ready']);
-const neutralOutcomeTones = { paused: 'paused', cancelled: 'stopped', stopped: 'stopped', completed: 'success' };
 
 function node(tag, text, className) {
   const element = document.createElement(tag);
@@ -330,7 +329,7 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
     const section = card.outcome || node('section', null, 'exploration-run-outcome status-callout');
     section.dataset.tone = outcome.tone;
     const heading = node('h4', card.phase || outcome.label, 'status-callout-title');
-    setStatusIcon(heading, outcome.tone === 'neutral' ? neutralOutcomeTones[card.run.status] || 'info' : outcome.tone);
+    setStatusIcon(heading, outcome.iconTone ?? outcome.tone, outcome.icon);
     section.replaceChildren(node('p', 'App work result', 'exploration-outcome-source status-callout-source'), heading,
       node('p', outcome.message || 'Work is in progress. A final answer has not been saved yet.', 'status-callout-message'));
     if (outcome.details.length) section.append(node('p', outcome.details.join('\n'), 'exploration-outcome-details status-callout-details'));
@@ -365,7 +364,6 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
     const process = card.hasTools || card.run.execution_segments?.length > 1;
     card.summaryView.setWork(process);
     card.steps.hidden = !process;
-    orderSteps(card);
     if (!process) {
       const saved = messageTargets.find(message => message.role === 'assistant' && message.run_id === card.run.id);
       const parts = !card.live && saved ? saved.reasoning_summary || []
@@ -374,6 +372,7 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
     } else if (!hadTools) card.summaryView.update([]);
     card.presentingWork = process;
     renderOutcome(card);
+    orderSteps(card);
   }
 
   function loadVisibleActivity(card) {
@@ -382,11 +381,68 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
   }
 
   function orderSteps(card) {
-    const rows = [...card.stepViews.values()].sort((left, right) =>
-      (left.position ?? Infinity) - (right.position ?? Infinity)).map(view => view.row);
+    if (!card.stepsDirty) return;
+    card.stepsDirty = false;
+    const ordered = [...card.stepViews.values()].sort((left, right) =>
+      (left.position ?? Infinity) - (right.position ?? Infinity));
+    const groups = [];
+    const byStatus = new Map();
+    let previous;
+    for (const view of ordered) {
+      const { step, position } = view;
+      const sameTool = step.kind === 'tool' && step.name && step.response_id && previous?.step.kind === 'tool'
+        && step.name === previous.step.name && step.response_id === previous.step.response_id
+        && step.segment_id === previous.step.segment_id
+        && (position == null || previous.position == null || position === previous.position + 1);
+      // Anchor each status at its first call within the consecutive tool steps.
+      if (!sameTool) byStatus.clear();
+      if (!byStatus.has(step.status)) {
+        const group = [];
+        byStatus.set(step.status, group);
+        groups.push(group);
+      }
+      byStatus.get(step.status).push(view);
+      previous = view;
+    }
+
+    const focused = document.activeElement;
+    let focusTarget = card.steps.contains(focused) ? focused : null;
+    const rows = groups.map(group => {
+      const [leader] = group;
+      if (leader.step.kind === 'tool') {
+        const grouped = group.length > 1;
+        const status = workStepStatus(leader.step.status);
+        const headingStatus = grouped ? `${group.length} ${status}` : status;
+        if (leader.status.textContent !== headingStatus) leader.status.textContent = headingStatus;
+        const results = [];
+        group.forEach((view, index) => {
+          if (view.heading === focused) focusTarget = leader.heading;
+          if (!view.resultButton) return;
+          const label = grouped ? `Open saved result ${index + 1}` : 'Open saved result';
+          if (view.resultButton.textContent !== label) view.resultButton.textContent = label;
+          results.push(view.resultButton);
+        });
+        const focusOnResult = results.includes(focused);
+        if (grouped && !leader.grouped) leader.stepController.finish(focusOnResult);
+        else if (focusOnResult && !leader.stepDetails.open) leader.stepController.finish(true);
+        leader.grouped = grouped;
+        results.forEach((result, index) => {
+          if (leader.body.children[index] !== result) leader.body.insertBefore(result, leader.body.children[index] || null);
+        });
+        while (leader.body.children.length > results.length) leader.body.children[results.length].remove();
+        leader.body.hidden = !results.length;
+      }
+      return leader.row;
+    });
+    const retained = new Set(rows);
+    for (const view of ordered) {
+      if (!retained.has(view.row)) view.row.remove();
+    }
     rows.forEach((row, index) => {
       if (card.steps.children[index] !== row) card.steps.insertBefore(row, card.steps.children[index] || null);
     });
+    if (focusTarget?.isConnected && document.activeElement !== focusTarget) focusTarget.focus({ preventScroll: true });
+    if (card.followStepsBottom) card.body.scrollTop = card.body.scrollHeight;
   }
 
   function appendStep(card, step, position) {
@@ -396,9 +452,15 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
     const signature = JSON.stringify([step.name, step.status, step.record, step.result_available, step.reasoning_summary, step.intermediate_text]);
     card.stepData.set(key, step);
     let view = card.stepViews.get(key);
-    if (view && position != null) view.position = position;
-    if (view?.signature === signature) { orderSteps(card); return; }
-    const followBottom = card.live && card.details.open && card.body.scrollHeight - card.body.scrollTop - card.body.clientHeight <= 32;
+    if (!card.stepsDirty) {
+      card.stepsDirty = true;
+      card.followStepsBottom = card.live && card.details.open && card.body.scrollHeight - card.body.scrollTop - card.body.clientHeight <= 32;
+    }
+    if (view) {
+      if (position != null) view.position = position;
+      view.step = step;
+      if (view.signature === signature) return;
+    }
     if (!view) {
       const row = node('div', null, 'exploration-step');
       const stepDetails = node('details', null, 'exploration-step-disclosure');
@@ -418,7 +480,7 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
       stepDetails.append(heading, body);
       row.append(stepDetails);
       card.steps.append(row);
-      view = { row, stepDetails, body, status, position };
+      view = { row, stepDetails, body, heading, status, position, step };
       view.stepController = createDisclosure(stepDetails, body);
       if (step.kind === 'model') {
         view.content = node('div', null, 'exploration-model-content');
@@ -427,10 +489,11 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
       }
       card.stepViews.set(key, view);
     }
-    view.status.textContent = workStepStatus(step.status);
     if (step.kind === 'model') {
+      view.status.textContent = workStepStatus(step.status);
       renderModelContent(view, step);
       renderCallFooter(view, step, card.run);
+      updateStepBody(view);
     } else if (step.result_available && !view.resultButton) {
       const open = button('Open saved result', () => openEvidence(card.run.id, card.stepData.get(key), open));
       view.resultButton = open;
@@ -439,10 +502,7 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
       view.resultButton?.remove();
       view.resultButton = null;
     }
-    updateStepBody(view);
     view.signature = signature;
-    orderSteps(card);
-    if (followBottom) card.body.scrollTop = card.body.scrollHeight;
     refreshIcons(view.row);
   }
 
@@ -463,7 +523,7 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
   }
 
   function updateStepBody(view) {
-    view.body.hidden = !view.summary && !view.output && !view.resultButton && (!view.footer || view.footer.hidden);
+    view.body.hidden = !view.summary && !view.output && (!view.footer || view.footer.hidden);
   }
 
   function beginAnswer(card) {
@@ -1024,9 +1084,10 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
       cards.forEach(card => {
         updateCard(card);
         card.stepViews.forEach(view => {
-          view.metadata?.finish();
-          view.metadata?.setUsageVisibility(value && !view.pendingUsage);
-          if (view.footer) view.footer.hidden = !view.hasMetadata && (!value || view.pendingUsage);
+          if (!view.metadata) return;
+          view.metadata.finish();
+          view.metadata.setUsageVisibility(value && !view.pendingUsage);
+          view.footer.hidden = !view.hasMetadata && (!value || view.pendingUsage);
           updateStepBody(view);
         });
       });

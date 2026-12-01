@@ -2117,8 +2117,8 @@ textarea::placeholder {
 
 .context-usage-popover {
   overflow-y: auto;
-  overflow-wrap: anywhere;
   overscroll-behavior: contain;
+  overflow-wrap: anywhere;
 }
 .context-usage-popover .context-usage-readout {
   display: grid;
@@ -3039,14 +3039,17 @@ textarea::placeholder {
 .exploration-evidence .evidence-entries li {
   display: flex;
   align-items: flex-start;
-  padding: 8px 0;
   gap: 8px;
   color: var(--text-sub);
   font-size: var(--font-size-label);
   line-height: var(--line-height-description);
 }
 .exploration-evidence .evidence-entries li + li {
+  padding-top: 8px;
   border-top: 1px solid var(--border);
+}
+.exploration-evidence .evidence-entries li:not(:last-child) {
+  padding-bottom: 8px;
 }
 .exploration-evidence .evidence-entries svg {
   flex: none;
@@ -4094,8 +4097,8 @@ textarea::placeholder {
 }
 .preferences-dialog .settings-disclosure-with-help .settings-disclosure-toggle::after {
   /* Preserve the full header hit area around the independent help button. */
-  position: absolute;
   z-index: 1;
+  position: absolute;
   inset: 0;
   content: "";
 }
@@ -4107,8 +4110,8 @@ textarea::placeholder {
   outline-offset: -2px;
 }
 .preferences-dialog .settings-disclosure-with-help .help-popover-trigger {
-  position: relative;
   z-index: 2;
+  position: relative;
 }
 
 .preferences-dialog .settings-editor-panel {
@@ -5797,12 +5800,6 @@ button svg,
    Responsive Media Queries
    ======================================== */
 @media (max-width: 720px) {
-  .message {
-    --message-header-height: 44px;
-  }
-  .exploration-records .exploration-step-heading {
-    min-height: 44px;
-  }
   .mobile-sidebar-toggle {
     display: grid;
     z-index: 30;

@@ -49,8 +49,7 @@ const statusIcons = {
   success: 'check', warning: 'triangle-alert', error: 'circle-alert'
 };
 
-export function setStatusIcon(element, tone) {
-  const icon = statusIcons[tone];
+export function setStatusIcon(element, tone, icon = statusIcons[tone]) {
   const marker = element.querySelector(':scope > .inline-status-icon');
   const content = element.querySelector(':scope > .inline-status-message');
   if (!icon) {
@@ -59,7 +58,7 @@ export function setStatusIcon(element, tone) {
     delete element.dataset.tone;
     return;
   }
-  if (marker && element.dataset.tone === tone) return;
+  if (element.dataset.tone === tone && marker?.firstElementChild?.getAttribute('data-lucide') === icon) return;
   const nextMarker = document.createElement('span');
   nextMarker.className = 'inline-status-icon';
   nextMarker.setAttribute('aria-hidden', 'true');
