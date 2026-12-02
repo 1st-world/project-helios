@@ -147,7 +147,7 @@ A same-model preview includes saved model outputs and completed tool results fro
 
 Output headroom is the smallest available value among `context_output_reserve`, `output_token_limit`, and `declared_model_max_output_tokens`. For same-model resumption, the saved effective output cap supplies the value to compare with `declared_model_max_output_tokens`.
 
-The server returns the one available limit or `null` when neither is available. A context window alone yields `null`. A limit of zero means there is no room for input. Preflight and memory planning use their own policies.
+The server returns the one available limit or `null` when neither is available. A context window alone yields `null`. A limit of zero means there is no room for input. Settings and preflight use the same declared ceiling. Admission follows the selected input budget, including any preserved legacy limit. Memory planning uses its own headroom policy.
 
 ### Read live input estimates
 
@@ -198,6 +198,10 @@ Prepared work retains its input across generation/background changes; memory-usi
 ### Read call history
 
 `GET /api/usage/calls` returns newest-first `calls` and the filtered `total` from one read snapshot. `limit` defaults to `100` and accepts values from `1` to `200`. `offset` defaults to `0`. An offset past the end returns an empty list with the filtered total.
+
+New memory summary attempts record the submitted input estimate as `input_context.estimated_input_tokens`. The same call record holds the Provider count in `usage.input_tokens` when it is reported. Foreground, background and one-time recovery summaries use this format, with a distinct ID for each chunk and retry. If local counting fails, the summary call proceeds and the estimate is recorded as `null`.
+
+The call record's `input_context.declared_model_input_limit` uses the [same model declaration formula as Context usage](#calculate-the-display-limit). `memory_output_headroom` applies only to summary planning. A context window and summary planning headroom can therefore support a summary call with a `null` declared input limit in its call record.
 
 ### Subscribe to usage changes
 

@@ -147,7 +147,7 @@ Storage의 네이티브 폴더 선택은 `/api/storage/recovery/picker/{token}`�
 
 출력 여유는 `context_output_reserve`, `output_token_limit`, `declared_model_max_output_tokens` 중 설정된 최솟값입니다. 같은 모델로 재개할 때는 실행에 저장된 적용 출력 상한과 `declared_model_max_output_tokens`를 비교합니다.
 
-계산할 수 있는 값이 하나면 해당 값을 반환하고, 둘 다 구할 수 없으면 `null`을 반환합니다. 컨텍스트 창 크기만 있으면 `null`입니다. 한도가 0이면 입력에 사용할 공간이 없다는 뜻입니다. 전송 전 검사와 메모리 계획에는 각각의 정책이 적용됩니다.
+계산할 수 있는 값이 하나면 해당 값을 반환하고, 둘 다 구할 수 없으면 `null`을 반환합니다. 컨텍스트 창 크기만 있으면 `null`입니다. 한도가 0이면 입력에 사용할 공간이 없다는 뜻입니다. Settings와 전송 전 검사도 같은 선언 한도를 사용합니다. 전송 허용 여부는 보존된 레거시 한도를 포함한 선택된 입력 예산에 따릅니다. 메모리 계획에는 요약의 출력 여유 정책을 적용합니다.
 
 ### 실행 중 입력 추정치 받기
 
@@ -198,6 +198,10 @@ Storage의 네이티브 폴더 선택은 `/api/storage/recovery/picker/{token}`�
 ### 호출 기록 조회
 
 `GET /api/usage/calls`는 같은 조회 시점을 기준으로 최신순 목록 `calls`와 필터를 적용한 전체 건수 `total`을 반환합니다. `limit`의 기본값은 `100`이며 `1`부터 `200`까지 지정할 수 있습니다. `offset`의 기본값은 `0`이며, 마지막 기록을 넘으면 빈 목록과 함께 전체 건수를 반환합니다.
+
+새 메모리 요약 호출에는 제출한 입력의 추정치를 `input_context.estimated_input_tokens`에 기록합니다. Provider가 입력 토큰 수를 보고하면 같은 호출 기록의 `usage.input_tokens`에 저장합니다. 응답 전, 백그라운드, 일회성 복구 요약에 같은 형식을 쓰며, 분할한 구간과 재시도에는 호출 ID를 각각 부여합니다. 로컬 계산에 실패해도 요약 호출은 진행하고 추정치는 `null`로 기록합니다.
+
+호출 기록의 `input_context.declared_model_input_limit`은 [Context usage와 같은 선언 입력 한도 계산식](#표시용-입력-한도-계산)을 따릅니다. `memory_output_headroom`은 요약 계획에만 적용합니다. 따라서 컨텍스트 창 크기와 요약 전용 출력 여유로 요약을 실행한 경우에도 호출 기록의 선언 입력 한도는 `null`일 수 있습니다.
 
 ### 사용량 변경 알림 구독
 

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from models.profile import ConnectionProfile
 from services.context_budget import ContextBudget
+from services.model_context import legacy_reply_input_capacity, reply_input_capacity
 from services.token_estimator import estimation_metadata
 
 
@@ -48,18 +49,13 @@ class ContextPolicy:
         default_input_budget: int | None = None,
     ) -> "ContextPolicy":
         """Apply request, profile, and application settings in that order."""
-        limits = []
         output_limits = (
             value
             for value in (budget.output_reserve, profile.output_token_limit)
             if value is not None
         )
         output = min(output_limits, default=None)
-        if profile.model_max_input_tokens:
-            limits.append(profile.model_max_input_tokens)
-        if profile.model_context_window:
-            limits.append(max(0, profile.model_context_window - (output or 0)))
-        declared = min(limits) if limits else None
+        declared = reply_input_capacity(profile, output)
         legacy = default_input_budget_mode == "legacy"
         if legacy:
             selected = budget.token_budget - (budget.output_reserve or 0)
@@ -86,14 +82,13 @@ class ContextPolicy:
             source = "request"
             if request_mode == "custom" and selected is None:
                 raise ValueError("A custom input budget requires a positive token limit.")
-        if legacy and declared is not None:
-            selected = min(selected, declared) if selected is not None else declared
-        if (
-            legacy and profile_mode == "legacy"
-            and profile.legacy_input_boundary is not None
-        ):
-            selected = profile.legacy_input_boundary.input_limit
         if legacy:
+            if profile_mode == "legacy" and profile.legacy_input_boundary is not None:
+                selected = profile.legacy_input_boundary.input_limit
+            else:
+                historical = legacy_reply_input_capacity(profile, output)
+                if historical is not None:
+                    selected = min(selected, historical) if selected is not None else historical
             source = "legacy"
         return cls(
             mode or profile.context_preflight_mode or default_mode,

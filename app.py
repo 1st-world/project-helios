@@ -2960,7 +2960,7 @@ async def estimate_saved_context(payload: ContextEstimateRequest, request: Reque
     return {
         "scope": "draft",
         "estimated_input_tokens": tokens,
-        "declared_model_input_limit": reply_input_capacity(profile, policy.max_output_tokens),
+        "declared_model_input_limit": policy.declared_model_input_limit,
     }
 
 

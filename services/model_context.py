@@ -1,4 +1,4 @@
-"""Resolve display and summary capacity from declared model limits."""
+"""Resolve reply and summary capacity from declared model limits."""
 
 from dataclasses import dataclass
 
@@ -6,10 +6,20 @@ from models.profile import ConnectionProfile
 
 
 def reply_input_capacity(profile: ConnectionProfile, output_limit: int | None) -> int | None:
-    """Calculate display capacity with known space for output and reasoning."""
+    """Calculate reply capacity with known space for output and reasoning."""
     headroom = min((limit for limit in (
         output_limit, profile.declared_model_max_output_tokens,
     ) if limit is not None), default=None)
+    return _input_capacity(profile, headroom)
+
+
+def legacy_reply_input_capacity(profile: ConnectionProfile, output_limit: int | None) -> int | None:
+    """Reproduce the historical input ceiling for legacy budget evidence."""
+    return _input_capacity(profile, output_limit or 0)
+
+
+def _input_capacity(profile: ConnectionProfile, headroom: int | None) -> int | None:
+    """Use the most restrictive available declaration with the supplied headroom."""
     limits = []
     if profile.model_max_input_tokens is not None:
         limits.append(profile.model_max_input_tokens)

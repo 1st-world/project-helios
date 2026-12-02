@@ -17,6 +17,7 @@ from models.profile import (
 from services.context_budget import ContextBudget
 from services.context_policy import ContextPolicy
 from services.json_storage import JsonDocumentStore, JsonStorageError
+from services.model_context import legacy_reply_input_capacity
 
 
 class _UnsetOutputLimit:
@@ -180,7 +181,7 @@ class ProfileService:
                 default_input_budget=settings.context_input_budget,
             )
             boundary = LegacyInputBoundary(
-                policy.input_budget, policy.declared_model_input_limit,
+                policy.input_budget, legacy_reply_input_capacity(profile, policy.max_output_tokens),
                 settings.context_output_reserve, profile.output_token_limit,
                 policy.max_output_tokens,
                 app_policy.input_budget, profile.context_input_budget,

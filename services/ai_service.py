@@ -190,7 +190,7 @@ class AIService:
 
     def _begin_call(
         self, profile: ConnectionProfile, kind: str,
-        conversation_id: str | None,
+        conversation_id: str | None, *, input_context: dict | None = None,
     ) -> dict:
         """Persist request metadata and prices without credentials or prompt content."""
         record = {
@@ -213,6 +213,8 @@ class AIService:
                 )},
             },
         }
+        if input_context is not None:
+            record["input_context"] = input_context
         if self._run_id is not None and kind != "summary":
             self.work_run_store.begin_call(
                 self._run_id, record["id"], conversation_id,
@@ -677,8 +679,20 @@ class AIService:
             ),
             target_tokens=self._summary_target_tokens,
         )
+        try:
+            estimate = await run_local(
+                ContextBudget.estimate, instructions, [{"role": "user", "content": request}],
+            )
+        except Exception as exc:
+            logger.warning("Could not estimate summary input (error_type=%s)", type(exc).__name__)
+            estimate = None
+        if self._before_summary is not None:
+            self._before_summary()
         started = time.perf_counter()
-        call = self._begin_call(profile, "summary", conversation_id)
+        call = self._begin_call(profile, "summary", conversation_id, input_context={
+            "estimated_input_tokens": estimate,
+            "declared_model_input_limit": reply_input_capacity(profile, self.output_limit(profile)),
+        })
         try:
             notify = on_submit or self._on_summary_submit
             if notify is not None:

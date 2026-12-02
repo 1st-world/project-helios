@@ -321,11 +321,18 @@ class ConversationMemoryService:
     def _pin_policy(
         self, snapshot: MemoryPolicySnapshot, *,
         on_summary_submit: Callable[[], None] | None = None,
+        validate_input: Callable[[], None] | None = None,
     ) -> MemoryPolicySnapshot:
         """Bind summary authorization to the exact foreground or background snapshot."""
         if snapshot.profile is not None and isinstance(snapshot.ai_service, AIService):
+            def before_summary() -> None:
+                """Validate policy and the source conversation before submission."""
+                if validate_input is not None:
+                    validate_input()
+                self._check_policy(snapshot)
+
             snapshot = replace(snapshot, ai_service=snapshot.ai_service.with_profile(
-                snapshot.profile, before_summary=lambda: self._check_policy(snapshot),
+                snapshot.profile, before_summary=before_summary,
                 on_summary_submit=on_summary_submit,
                 summary_target_tokens=snapshot.policy["summary_target_tokens"],
             ))
@@ -580,8 +587,14 @@ class ConversationMemoryService:
         limit: int,
         snapshot: MemoryPolicySnapshot,
         progress: MemoryPreparation | None = None,
+        *,
+        on_summary_submit: Callable[[], None] | None = None,
     ) -> str:
         """Summarize a history range within call limits, shrinking chunks on context rejection."""
+        snapshot = self._pin_policy(
+            snapshot, on_summary_submit=on_summary_submit,
+            validate_input=lambda: self._check_version(conversation, version),
+        )
         history = [
             *history[:start],
             *self._prompt_builder(conversation.id).summary_messages(history[start:end]),
@@ -984,7 +997,6 @@ class ConversationMemoryService:
                 self.background_updates.publish(conversation.id, "updating")
                 submitted = True
 
-        snapshot = self._pin_policy(snapshot, on_summary_submit=summary_submitted)
         try:
             summary = await self._summarize_prefix(
                 conversation,
@@ -997,6 +1009,7 @@ class ConversationMemoryService:
                 [0],
                 policy["summary_input_limit"],
                 snapshot,
+                on_summary_submit=summary_submitted,
             )
             if summary:
                 candidate_instructions, candidate_inputs = builder.build(
