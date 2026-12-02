@@ -60,7 +60,9 @@ Only provider-supplied `summary_text` is handled. It is not raw internal reasoni
 
 ## Local MCP project-reading foundation
 
-The [Work tools registry](../../services/work_tool_registry.py) resolves explicit choices and scoped dependencies into the functions and instructions for a request. Composer estimates, input checks, and Explore use that contract. A run stores its resolved scope and function definitions for Resume and handoff. [Resume evidence checks](../../services/project_evidence.py) verify Workspace authority separately from changes to visible entries. When the manifest changes, the server reruns the saved read scopes locally before allowing replay.
+The [Work tools registry](../../services/work_tool_registry.py) resolves explicit choices and scoped dependencies into the functions and instructions for a request. Composer estimates, input checks, and Explore use that contract. A run stores its resolved scope and function definitions for Resume and handoff. [Resume evidence checks](../../services/project_evidence.py) verify Workspace authority separately from changes to visible entries. A refreshed continuation keeps its own prepared input and evidence boundary. The original results remain in work history and the next model receives the current evidence scope.
+
+When a refreshed run completes, the store copies the latest refresh observations into `work_refresh_observations` before clearing private resume input. Follow-up turns and memory summaries receive these observations before subsequent tool results. The table is an additive extension to work storage `0.3` and follows run deletion.
 
 `ProjectMCPClient` calls the bundled stdio server's `list_files`, `search_filename`, `search_text`, and `read_file` for a selected Workspace. It pins the official Python MCP SDK to `2.3.0` and protocol `2026-07-28`. Explore project UI and the [explicit exploration API](api.md) support repeated calls. Ordinary chat with tools Off, Settings, Attach, and saved exploration queries do not start an MCP server.
 

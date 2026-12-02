@@ -2,8 +2,10 @@
 
 import json
 from dataclasses import replace
+from hashlib import sha256
 
 from models.message import Message
+from services.project_context import OVERVIEW_DESCRIPTION
 from services.work_run_store import WorkContextUnavailableError, WorkRunStore
 
 
@@ -104,6 +106,26 @@ class PromptBuilder:
             if not isinstance(memory, str) or memory.strip():
                 return True
         return False
+
+    @classmethod
+    def replace_workspace_overview(cls, inputs: list[dict], previous_hash: str, overview: str) -> list[dict]:
+        """Replace only the pinned automatic overview within the first prepared context item."""
+        try:
+            message = inputs[0]
+            content = message["content"]
+            if message["role"] != "user" or not content.startswith(cls.CONTEXT_LABEL):
+                raise ValueError
+            context = json.loads(content[len(cls.CONTEXT_LABEL):])
+            old = context["workspace_context"]
+            prefix, separator, suffix = old.partition("\n" + OVERVIEW_DESCRIPTION.rstrip())
+            if not separator or sha256((prefix + separator).encode("utf-8")).hexdigest() != previous_hash:
+                raise ValueError
+            context["workspace_context"] = overview + suffix
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            raise WorkContextUnavailableError("The saved Workspace overview could not be replaced safely.") from None
+        return [{**message, "content": cls.CONTEXT_LABEL + json.dumps(
+            context, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+        )}, *inputs[1:]]
 
     def history_items(self, messages: list[Message]) -> list[dict]:
         """Render the transcript and saved observations for a new request."""

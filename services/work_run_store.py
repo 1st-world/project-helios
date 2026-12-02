@@ -52,6 +52,31 @@ def _workspace_name(run: dict) -> str | None:
     return root.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] if root else None
 
 
+def _historical_observation(entry: dict) -> dict:
+    """Keep evidence and its original coverage without exposing continuation tokens."""
+    output = entry["output"]
+    try:
+        result = decode_storage_json(output)
+    except (ValueError, RecursionError):
+        result = output
+    failed = isinstance(result, dict) and "error" in result
+    if isinstance(result, dict):
+        result.pop("next_cursor", None)
+    observation = {
+        "operation": entry["tool"].removeprefix("helios_project_"),
+        "scope": {key: value for key, value in entry["arguments"].items() if key != "cursor"},
+        "status": entry.get("status") or ("failed" if failed else "completed"),
+        "result": result,
+    }
+    # Project result pages already include their paths, positions, and file version.
+    if entry.get("references") and not (
+        isinstance(result, dict) and isinstance(result.get("scope"), str)
+        and isinstance(result.get("items"), list)
+    ):
+        observation["references"] = entry["references"]
+    return observation
+
+
 class WorkRunStore:
     """Persist run transitions and resumable boundaries without executing external work."""
 
@@ -103,6 +128,9 @@ class WorkRunStore:
                 "run_id TEXT NOT NULL, segment_id TEXT NOT NULL, data TEXT NOT NULL, "
                 "PRIMARY KEY(run_id, segment_id), FOREIGN KEY(run_id, segment_id) "
                 "REFERENCES work_execution_segments(run_id, id) ON DELETE CASCADE);"
+                "CREATE TABLE IF NOT EXISTS work_refresh_observations ("
+                "run_id TEXT PRIMARY KEY REFERENCES work_runs(id) ON DELETE CASCADE, "
+                "data TEXT NOT NULL);"
             )
             with self.connection:
                 self.connection.execute(
@@ -484,6 +512,30 @@ class WorkRunStore:
             "DELETE FROM work_segment_contexts WHERE run_id=?", (run["id"],),
         )
 
+    def _archive_refresh_observations(self, run_id: str) -> None:
+        """Retain only the final evidence scope before private resume input is cleared."""
+        row = self.connection.execute(
+            "SELECT json_extract(c.data, '$.workspace_refresh_observations') "
+            "FROM work_execution_segments s LEFT JOIN work_segment_contexts c "
+            "ON c.run_id=s.run_id AND c.segment_id=s.id WHERE s.run_id=? "
+            "AND json_extract(s.data, '$.kind')='refresh' "
+            "AND json_extract(s.data, '$.state')='committed' ORDER BY s.position DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            return
+        try:
+            source = decode_storage_json(row[0])
+            if not isinstance(source, list):
+                raise ValueError
+            observations = [_historical_observation(entry) for entry in source]
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            raise WorkContextUnavailableError("The refreshed Workspace evidence is incomplete.") from None
+        if observations:
+            self.connection.execute(
+                "INSERT INTO work_refresh_observations VALUES (?, ?)", (run_id, _json(observations)),
+            )
+
     def _notify_attachments(self, identities: set[str]) -> None:
         """Schedule cleanup after ownership changes without undoing durable state."""
         if identities and self.on_attachments_released is not None:
@@ -564,6 +616,8 @@ class WorkRunStore:
             data["pause_requested"] = False
         data.update(status=status, **details)
         if status in TERMINAL_STATES:
+            if status == "completed":
+                self._archive_refresh_observations(run_id)
             self._clear_checkpoint(data)
             if details.get("reason") == "process_exit":
                 data.update(finished_at=None, recovered_at=_now())
@@ -740,13 +794,14 @@ class WorkRunStore:
 
     def claim_handoff(
         self, run_id: str, *, material: dict, snapshot: dict, resume_context: dict,
+        kind: str = "handoff",
     ) -> dict:
-        """Claim a target segment while retaining the source boundary until usable output."""
+        """Claim a model switch or evidence refresh while retaining the source boundary."""
         original = self.get(run_id)
         if (original["status"] != "paused" or not self._checkpoint_matches(original)
                 or material != self.handoff_material(run_id, original["conversation_id"])):
             raise ValueError("The saved handoff boundary changed. Reload before resuming.")
-        if (not isinstance(snapshot, dict) or not isinstance(resume_context, dict)
+        if (kind not in {"handoff", "refresh"} or not isinstance(snapshot, dict) or not isinstance(resume_context, dict)
                 or resume_context.get("version") != 1
                 or not isinstance(resume_context.get("instructions"), str)
                 or not isinstance(resume_context.get("input_messages"), list)
@@ -759,13 +814,15 @@ class WorkRunStore:
             (run_id,),
         ).fetchone()[0]
         segment = {
-            "id": segment_id, "position": position, "kind": "handoff", "version": 1,
+            "id": segment_id, "position": position, "kind": kind, "version": 1,
             "state": "pending", "started_at": _now(), "source_segment_id": source_id,
             **{key: snapshot.get(key, {}) for key in (
                 "profile", "context_policy", "memory_policy",
             )},
         }
         context = json.loads(_json(resume_context))
+        if kind == "refresh":
+            context["workspace_refresh_position"] = position
         run = {
             **original, "status": "preparing", "execution_segment_id": segment_id,
             "execution_revision": original["execution_revision"] + 1,
@@ -1105,7 +1162,7 @@ class WorkRunStore:
             (run_id, segment_id, segment_id),
         )]
 
-    def _portable_records(self, run_id: str) -> tuple[list[dict], list[dict], list[int]]:
+    def _portable_records(self, run_id: str, *, from_position: int = 0) -> tuple[list[dict], list[dict], list[int]]:
         """Exclude aborted attempts only after verifying the complete stored call sequence."""
         segments = {item["id"]: item for item in self.execution_segments(run_id)}
         all_steps = self.steps(run_id)
@@ -1115,7 +1172,7 @@ class WorkRunStore:
             if (step["position"] != position or segment is None
                     or segment.get("state", "committed") not in {"committed", "aborted"}):
                 raise WorkContextUnavailableError("Saved model execution history is incomplete.")
-            if segment.get("state", "committed") == "aborted":
+            if segment.get("state", "committed") == "aborted" or segment["position"] < from_position:
                 continue
             selected.append({**step, "position": len(selected)})
             positions.append(position)
@@ -1127,7 +1184,7 @@ class WorkRunStore:
             segment = segments.get(identity)
             if segment is None:
                 raise WorkContextUnavailableError("Saved tool execution history is incomplete.")
-            if segment.get("state", "committed") == "aborted":
+            if segment.get("state", "committed") == "aborted" or segment["position"] < from_position:
                 continue
             tools.append({
                 **json.loads(raw), "segment_id": identity,
@@ -1138,21 +1195,23 @@ class WorkRunStore:
 
     def _committed_history(self, run_id: str) -> list[dict]:
         """Validate the committed model and tool results before projecting them."""
-        steps, tools, _ = self._portable_records(run_id)
+        from_position = max((segment["position"] for segment in self.execution_segments(run_id)
+                             if segment["kind"] == "refresh" and segment["state"] == "committed"), default=0)
+        steps, tools, _ = self._portable_records(run_id, from_position=from_position)
         try:
             return build_work_history(steps=steps, tools=tools)["history"]
         except WorkHandoffError:
             raise WorkContextUnavailableError("Saved work history cannot be replayed completely.") from None
 
-    def verification_observations(self, run_id: str, *, limit: int) -> list[dict]:
-        """Read bounded completed tool evidence from committed execution segments."""
+    def verification_observations(self, run_id: str, *, limit: int, from_position: int = 0) -> list[dict]:
+        """Read bounded completed evidence from the current Workspace revision onward."""
         observations = []
         rows = self.connection.execute(
             "SELECT t.data FROM tool_steps t JOIN work_execution_segments s "
-            "ON s.run_id=t.run_id AND s.id=t.segment_id WHERE t.run_id=? "
+            "ON s.run_id=t.run_id AND s.id=t.segment_id WHERE t.run_id=? AND s.position>=? "
             "AND t.status IN ('completed', 'failed') "
             "AND COALESCE(json_extract(s.data, '$.state'), 'committed')='committed' "
-            "ORDER BY t.rowid LIMIT ?", (run_id, limit),
+            "ORDER BY t.rowid LIMIT ?", (run_id, from_position, limit),
         )
         for (raw,) in rows:
             tool = json.loads(raw)
@@ -1173,30 +1232,17 @@ class WorkRunStore:
         run = self.get(run_id, conversation_id)
         if run["status"] != "completed":
             raise WorkContextUnavailableError("Saved work context is incomplete.")
-        observations = []
-        for entry in self._committed_history(run_id):
-            if entry["kind"] != "tool_result":
-                continue
-            observation = {
-                "operation": entry["tool"].removeprefix("helios_project_"),
-                "scope": {key: value for key, value in entry["arguments"].items() if key != "cursor"},
-                "status": entry["status"],
-            }
-            output = entry["output"]
-            try:
-                parsed = decode_storage_json(output)
-            except (ValueError, RecursionError):
-                parsed = output
-            if isinstance(parsed, dict):
-                parsed.pop("next_cursor", None)
-            observation["result"] = parsed
-            # Project result pages already include their paths, positions, and file version.
-            if entry["references"] and not (
-                isinstance(parsed, dict) and isinstance(parsed.get("scope"), str)
-                and isinstance(parsed.get("items"), list)
-            ):
-                observation["references"] = entry["references"]
-            observations.append(observation)
+        row = self.connection.execute(
+            "SELECT data FROM work_refresh_observations WHERE run_id=?", (run_id,),
+        ).fetchone()
+        try:
+            observations = decode_storage_json(row[0]) if row else []
+            if not isinstance(observations, list) or any(not isinstance(item, dict) for item in observations):
+                raise ValueError
+        except (TypeError, ValueError, RecursionError):
+            raise WorkContextUnavailableError("Saved Workspace observations are incomplete.") from None
+        observations.extend(_historical_observation(entry) for entry in self._committed_history(run_id)
+                            if entry["kind"] == "tool_result")
         if not observations:
             return None
         return {
@@ -1215,13 +1261,27 @@ class WorkRunStore:
         if (run["status"] != "paused" or not self._checkpoint_matches(run)
                 or not self._checkpoint_valid(run_id, run["checkpoint"]["phase"])):
             raise WorkContextUnavailableError("A complete paused boundary is required for model handoff.")
-        saved = self.resume_context(run_id)
+        saved = self.segment_context(run_id, self._segment_id(run))
+        from_position = saved.get("workspace_refresh_position", 0) if saved else 0
+        refresh_base_count = None
+        if from_position:
+            segment = next((item for item in self.execution_segments(run_id)
+                            if item["position"] == from_position and item["kind"] == "refresh"
+                            and item["state"] == "committed"), None)
+            saved = self.segment_context(run_id, segment["id"]) if segment else None
+            refresh_base_count = saved.get("workspace_refresh_base_count") if saved else None
+            if (type(refresh_base_count) is not int or refresh_base_count < 1
+                    or not isinstance(saved.get("input_messages"), list)
+                    or len(saved["input_messages"]) != refresh_base_count + 1):
+                raise WorkContextUnavailableError("The refreshed Workspace input is incomplete.")
+        else:
+            saved = self.resume_context(run_id)
         if (not saved or saved.get("version") != 1
                 or not isinstance(saved.get("instructions"), str)
                 or not isinstance(saved.get("input_messages"), list)
                 or not saved["input_messages"]):
             raise WorkContextUnavailableError("Saved model handoff input is unavailable.")
-        steps, tools, positions = self._portable_records(run_id)
+        steps, tools, positions = self._portable_records(run_id, from_position=from_position)
         try:
             material = build_handoff_material(
                 instructions=saved["instructions"], input_messages=saved["input_messages"],
@@ -1242,6 +1302,8 @@ class WorkRunStore:
             "checkpoint_revision": run.get("checkpoint_revision", 0),
             "checkpoint_sha256": sha256(_json(run["checkpoint"]).encode("utf-8")).hexdigest(),
         }
+        if refresh_base_count is not None:
+            material["workspace_refresh_base_count"] = refresh_base_count
         return material
 
     def history(self, conversation_id: str, *, before: int | None = None,

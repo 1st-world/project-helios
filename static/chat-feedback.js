@@ -90,7 +90,7 @@ export function describeRequestError(payload, fallback = 'Request failed.', stat
   }
 
   const code = cleanText(detail?.code);
-  const blocked = ['context_preflight_blocked', 'handoff_input_blocked'].includes(code);
+  const blocked = ['context_preflight_blocked', 'handoff_input_blocked', 'resume_refresh_input_blocked'].includes(code);
   const localToolFailure = code === 'project_tool_unavailable' || code.startsWith('mcp_');
   const localTool = Object.hasOwn(PROJECT_TOOL_OUTCOMES, code) ? PROJECT_TOOL_OUTCOMES[code] : null;
   let title = localTool?.[0] || (Object.hasOwn(PROVIDER_TITLES, code) ? PROVIDER_TITLES[code] : '') || (blocked ? 'Input check blocked'
@@ -120,8 +120,8 @@ export function describeRequestError(payload, fallback = 'Request failed.', stat
   }
   if (blocked) {
     details.push('The input check uses local estimates. This is not a confirmed rejection by the model.');
-    details.push(tokenLimit(detail.input_budget, 'Selected input budget'));
-    details.push(tokenLimit(detail.declared_model_input_limit, 'Declared model input limit'));
+    details.push(tokenLimit(detail.input_budget ?? detail.assessment?.input_budget, 'Selected input budget'));
+    details.push(tokenLimit(detail.declared_model_input_limit ?? detail.assessment?.declared_model_input_limit, 'Declared model input limit'));
   }
   if (code === 'provider_context_length_exceeded') {
     if (detail.recovery?.available === false && cleanText(detail.recovery.reason)) details.push(cleanText(detail.recovery.reason));

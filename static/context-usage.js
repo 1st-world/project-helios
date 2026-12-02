@@ -67,8 +67,11 @@ export function createContextUsage({ getWorkspace, getModelSelection, getAttachm
     if (call?.finished) setText(scope, reported != null
       ? 'Input reported by the Provider for the latest model call.' : 'Estimated input for the latest model call.');
     else if (active) setText(scope, 'Estimated input for the current model call.');
-    else if (pausedPreview || estimate?.scope === 'resume') setText(scope, estimate?.pending_tool_results
-      ? 'Estimated input to resume this work. Pending tool results can add tokens.' : 'Estimated input to resume this work.');
+    else if (pausedPreview || estimate?.scope === 'resume') {
+      const detail = estimate?.workspace_refreshed ? 'Includes refreshed Workspace evidence.'
+        : estimate?.pending_tool_results ? 'Pending tool results can add tokens.' : '';
+      setText(scope, `Estimated input to resume this work.${detail ? ` ${detail}` : ''}`);
+    }
     else setText(scope, savedScope);
     readout.setAttribute('aria-busy', String(busy));
   }

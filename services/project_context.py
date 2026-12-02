@@ -40,11 +40,13 @@ def validate_project_policy(workspace: WorkspaceService, protected: list[Path]) 
 
 
 def build_project_overview(
-    workspace: WorkspaceService, protected: list[Path],
+    workspace: WorkspaceService, protected: list[Path], *, require_available: bool = False,
 ) -> str:
     """Return folder identity and one filtered root page within fixed local resource limits."""
     root = workspace.root
     if root is None:
+        if require_available:
+            raise ProjectReadError("workspace_required")
         return ""
     name = root.name or "Workspace"
     overview = {
@@ -67,8 +69,12 @@ def build_project_overview(
                 policy=page["policy"],
             )
         except (OSError, ProjectReadError):
+            if require_available:
+                raise
             overview["listing_status"] = "unavailable"
     else:
+        if require_available:
+            raise ProjectReadError("workspace_required")
         overview["listing_status"] = "unavailable"
     overview["coverage"] = (
         overview.get("policy", "Workspace exclusion rules apply. ") + " "

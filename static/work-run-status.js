@@ -34,7 +34,9 @@ export function describeWorkRun(run = {}) {
     const details = ['Resume starts the next step and may make further paid model calls. Recorded calls, cost and active time remain cumulative; paused time is excluded.'];
     if (run.last_handoff_failure) {
       const failure = describeRequestError({ ...run.failure, code: run.last_handoff_failure });
-      details.unshift(`The model change was not completed${failure.title === 'Request failed' ? '' : ` (${failure.title})`}. The previous checkpoint is preserved. Review usage before retrying or choosing another model.`);
+      const refreshing = run.execution_segments?.at(-1)?.kind === 'refresh';
+      const action = refreshing ? 'Workspace continuation' : 'model change';
+      details.unshift(`The ${action} was not completed${failure.title === 'Request failed' ? '' : ` (${failure.title})`}. The previous checkpoint is preserved. Review usage before retrying or choosing another model.`);
     }
     if (Number.isFinite(Date.parse(run.pause_expires_at))) details.push(`Resume is available until ${formatTimestamp(run.pause_expires_at)}. Work never resumes automatically.`);
     return neutral('Paused', 'pause', `Work paused between complete steps${run.profile?.name ? ` on ${nameInText(run.profile.name)}` : ''}. No model call or tool is running. Choose a model in the composer to continue, or discard this run before sending another message. Resume checks the saved question, connection, Workspace and files.`,

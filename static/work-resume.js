@@ -24,7 +24,7 @@ export function describeResume(run, selection) {
     description: (switching
       ? `Change from ${current} to ${name}${target?.deployment ? ` (${target.deployment})` : ''}${host ? ` at ${nameInText(host)}` : ''}. The new model receives the original request, completed model messages and saved tool results. Previous reasoning is excluded. Unexecuted tool requests are reconsidered. The selected connection’s memory permissions, input budget, output limit and pricing apply. If the initial switch fails, the previous paused checkpoint stays available; attempted calls may still incur costs.`
       : `Continue with ${current} using its saved connection, tools, attachments and limits. The app checks the question, Workspace and saved file results before continuing. Further model calls may incur costs.`)
-      + ' Calls, cost and active time remain cumulative across models and resumes; paused time is excluded. Your message draft stays unchanged.'
+      + ' If Workspace evidence has changed, Helios can check it again and continue from the current results. Calls, cost and active time remain cumulative across models and resumes. Paused time is excluded. Your message draft stays unchanged.'
       + (run.kind === 'regeneration' ? ' Once completed, the regenerated answer replaces the previous answer and all following messages in this branch.' : '')
   };
 }

@@ -2,7 +2,7 @@
 
 import json
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from time import monotonic
 
@@ -25,6 +25,33 @@ class WorkspaceEvidenceChanged(ContextChangedError):
     code = "resume_evidence_changed"
 
 
+@dataclass(frozen=True)
+class WorkspaceRefresh:
+    """Carry a current overview and freshly queried pages without old provider state."""
+
+    checkpoint: WorkspaceCheckpoint
+    overview: str
+    observations: list[dict]
+
+    def message(self) -> dict:
+        """Present current evidence and explicit coverage as provider-neutral data."""
+        results = []
+        for observation in self.observations:
+            result = json.loads(observation["output"])
+            result.pop("next_cursor", None)
+            results.append({
+                "tool": observation["tool"], "arguments": observation["arguments"], "result": result,
+            })
+        return {
+            "role": "user",
+            "content": (
+                "Refreshed Workspace observations (JSON data). Earlier attempts and cursors were retired. "
+                "Continue the original request. Use current project tools for missing or partial results.\n"
+                + json.dumps(results, ensure_ascii=False, separators=(",", ":"))
+            ),
+        }
+
+
 def _evidence_changed() -> WorkspaceEvidenceChanged:
     """Describe a changed or unverified observation without exposing file data."""
     return WorkspaceEvidenceChanged("Workspace evidence could not be confirmed.")
@@ -41,7 +68,7 @@ def _comparable_page(page: dict, name: str, arguments: dict) -> dict:
     return result
 
 
-def _replay_pages(observations: list[dict]) -> list[tuple[str, dict, dict]]:
+def _replay_pages(observations: list[dict]) -> list[tuple[str, dict, dict, bool]]:
     """Keep only saved observations that can participate in local verification."""
     pages = []
     for observation in observations:
@@ -53,7 +80,10 @@ def _replay_pages(observations: list[dict]) -> list[tuple[str, dict, dict]]:
             continue
         arguments = observation["arguments"]
         validate_arguments(name, arguments)
-        pages.append((name, arguments, previous))
+        seed = observation.get("refresh_seed") is True
+        if seed and arguments.get("cursor"):
+            raise _evidence_changed()
+        pages.append((name, arguments, previous, seed))
     return pages
 
 
@@ -66,8 +96,8 @@ def recheck_project_evidence(reader: ProjectReader, observations: list[dict]) ->
     cursors: dict[str, str] = {}
     try:
         pages = _replay_pages(observations)
-        referenced_cursors = {arguments["cursor"] for _, arguments, _ in pages if arguments.get("cursor")}
-        for name, arguments, previous in pages:
+        referenced_cursors = {arguments["cursor"] for _, arguments, _, _ in pages if arguments.get("cursor")}
+        for name, arguments, previous, seed in pages:
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise _evidence_changed()
@@ -90,9 +120,12 @@ def recheck_project_evidence(reader: ProjectReader, observations: list[dict]) ->
             previous_cursor = previous.get("next_cursor")
             current_cursor = current.get("next_cursor")
             try:
-                if (monotonic() >= deadline or bool(previous_cursor) != bool(current_cursor)
+                partial = previous.get("complete") is False if seed else bool(previous_cursor)
+                if (monotonic() >= deadline or partial != bool(current_cursor)
                         or _comparable_page(previous, name, arguments) != _comparable_page(current, name, arguments)):
                     raise _evidence_changed()
+                if seed:
+                    continue
                 if current_cursor and previous_cursor in referenced_cursors:
                     cursors[previous_cursor] = current_cursor
                     current_cursor = None
@@ -138,3 +171,51 @@ def require_workspace_evidence(
     except (OSError, ProjectReadError):
         raise _evidence_changed() from None
     return current
+
+
+def prepare_workspace_refresh(workspace, protected, saved: dict, observations: list[dict]) -> WorkspaceRefresh:
+    """Refresh previously used scopes under the same authority and fixed local limits."""
+    if not saved.get("workspace_overview_sha256") or len(observations) > MAX_RECHECK_PAGES:
+        raise _evidence_changed()
+    checkpoint = require_workspace_authority(workspace, protected, saved)
+    fresh = []
+    seen = set()
+    deadline = monotonic() + RECHECK_SECONDS
+    try:
+        overview = build_project_overview(workspace, protected, require_available=True)
+        with closing(ProjectReader(workspace.root, protected, options=workspace.read_options)) as reader:
+            limits = reader.limits
+            for name, arguments, _, _ in _replay_pages(observations):
+                if arguments.get("cursor"):
+                    continue
+                key = (name, json.dumps(arguments, ensure_ascii=False, sort_keys=True))
+                if key in seen:
+                    continue
+                seen.add(key)
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise _evidence_changed()
+                windows = SCAN_WORK_WINDOWS if uses_scan_budget(name, arguments.get("start_line", 1)) else 1
+                reader.limits = replace(limits, call_seconds=min(limits.call_seconds, remaining / windows))
+                try:
+                    result = reader.call(name, arguments)
+                except ProjectReadError as exc:
+                    if exc.code in {"workspace_changed", "file_changed", "directory_changed", "ignore_policy_unavailable"}:
+                        raise _evidence_changed() from exc
+                    result = {"contract_version": "0.1", "error": {"code": exc.code}}
+                except OSError as exc:
+                    if not isinstance(exc, FileNotFoundError):
+                        raise _evidence_changed() from exc
+                    result = {"contract_version": "0.1", "error": {"code": "file_access_error"}}
+                cursor = result.pop("next_cursor", None)
+                if cursor:
+                    reader.discard_cursor(cursor)
+                fresh.append({
+                    "tool": FUNCTION_PREFIX + name, "arguments": arguments,
+                    "output": json.dumps(result, ensure_ascii=False, separators=(",", ":")),
+                })
+        if monotonic() >= deadline or require_workspace_authority(workspace, protected, saved) != checkpoint:
+            raise _evidence_changed()
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        raise _evidence_changed() from None
+    return WorkspaceRefresh(checkpoint, overview, fresh)
