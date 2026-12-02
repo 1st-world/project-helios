@@ -143,6 +143,7 @@ class ProjectExplorer:
         self, ai: AIService, store: WorkRunStore, run_id: str, workspace, *,
         prepare_input: Callable[[], tuple[str, list[dict]]],
         check_authority: Callable[[], None], policy: ContextPolicy,
+        tools: list[dict], instructions: str,
         visual_tokens: int = 0, limits: ExplorationLimits | None = None,
         protected: list | None = None,
         on_assessment: Callable[[dict], None] | None = None,
@@ -167,7 +168,11 @@ class ProjectExplorer:
         self.policy, self.visual_tokens = policy, visual_tokens
         self.limits = limits or ExplorationLimits()
         self.on_assessment = on_assessment
-        self.tools = project_function_tools()
+        self.tools, self.tool_instructions = tools, instructions
+        local_functions = {FUNCTION_PREFIX + name: name for name in TOOL_NAMES}
+        self.local_tools = {
+            schema["name"]: local_functions[schema["name"]] for schema in tools
+        }
         self.resumed = resumed
         self.current_cursors: set[str] = set()
 
@@ -225,7 +230,7 @@ class ProjectExplorer:
                 self.run_id, self.conversation_id, completed=False,
                 segment_id=segment_id,
             ))
-        instructions += EXPLORATION_INSTRUCTIONS
+        instructions += self.tool_instructions
         if self.resumed:
             instructions += RESUMED_INSTRUCTIONS
         assessment = self.policy.assess(
@@ -330,8 +335,8 @@ class ProjectExplorer:
                                 paused = True
                                 break
                             self._check_limits()
-                            name = call["name"].removeprefix(FUNCTION_PREFIX)
-                            if call["name"] != FUNCTION_PREFIX + name or name not in TOOL_NAMES:
+                            name = self.local_tools.get(call["name"])
+                            if name is None:
                                 raise ExplorationError("exploration_unknown_tool", "The model requested a tool that is not authorized for this run.")
                             if not self.store.begin_tool(self.run_id, call["response_id"], call["call_id"]):
                                 raise ExplorationError("exploration_tool_claim", "This tool request is no longer executable.")
@@ -427,8 +432,7 @@ class ProjectExplorer:
                         ready = True
                         return
                     if any(
-                        call.name not in {FUNCTION_PREFIX + name for name in TOOL_NAMES}
-                        for call in outcome.function_calls
+                        call.name not in self.local_tools for call in outcome.function_calls
                     ):
                         raise ExplorationError("exploration_unknown_tool", "The model requested a tool that is not authorized for this run.")
             if paused:

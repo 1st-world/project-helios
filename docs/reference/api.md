@@ -215,7 +215,7 @@ The same-origin WebSocket at `/api/usage/changes` accepts the `revision` from `G
 
 ### Workspace scope and previews
 
-Explicitly select read-only exploration with `explore_project: true` in the development `POST /api/chat` API. For a new chat, create an independent draft with `POST /api/workspace`, then select a folder with `PUT /api/workspace/root`, passing the returned `session_id` as `workspace_session_id`. The first chat request with this identity saves the connection to its conversation. For a saved conversation, query `GET /api/workspace?conversation_id=<id>&include_entries=false` and pass `conversation_id` with its current `workspace_revision` and `workspace_session_id` to chat, folder changes, context and structure previews, file reads, and attachment inspections. A Workspace is required, and its basic project overview is automatic. Additional tool exploration remains an explicit choice. Full trees, file contents, and absolute roots are not automatically inserted into model input. The temporary Workspace used by legacy API requests without identifiers is separate from browser conversations' selections.
+Explicitly select read-only exploration with `work_tools: ["explore_project"]` in the development `POST /api/chat` API. For a new chat, create an independent draft with `POST /api/workspace`, then select a folder with `PUT /api/workspace/root`, passing the returned `session_id` as `workspace_session_id`. The first chat request with this identity saves the connection to its conversation. For a saved conversation, query `GET /api/workspace?conversation_id=<id>&include_entries=false` and pass `conversation_id` with its current `workspace_revision` and `workspace_session_id` to chat, folder changes, context and structure previews, file reads, and attachment inspections. A Workspace is required, and its basic project overview is automatic. Additional tool exploration remains an explicit choice. Full trees, file contents, and absolute roots are not automatically inserted into model input. The temporary Workspace used by legacy API requests without identifiers is separate from browser conversations' selections.
 
 Send `{"path":"<folder path>"}` to `POST /api/workspace/path-check` to check an existing host folder before applying it. The check returns `204` for a valid folder or `400` with a folder error. It leaves the Workspace selection unchanged.
 
@@ -225,12 +225,18 @@ Send the same scope fields to `POST /api/workspace/context` to preview the autom
 
 Workspace responses and conversation detail include `work_tools` with an `enabled` array and an independent `revision`. New drafts and older conversations with no saved choice start with an empty array. Save the choice using `PUT /api/work-tools/selection` with `workspace_revision`, `workspace_session_id`, `enabled` and `expected_revision`. Include `conversation_id` for a saved conversation. The only supported tool ID is `explore_project`, which requires an available Workspace. The response is the updated `work_tools` object. Saving it leaves the transcript version and conversation recency intact. A draft choice is saved with its first conversation. Changing the folder or its **Automatic reading** options clears the saved choice.
 
-For browser sends, pass the current `expected_work_tools_revision` to `POST /api/chat` and set `explore_project` to match the saved selection. A stale selection on save or send returns `409 work_tools_changed` with the current choice in `detail.work_tools`. The server validates the Workspace and selection before starting a run. Omitting `expected_work_tools_revision` keeps the one-request API behavior, where `explore_project` directly controls that request and leaves any saved choice intact.
+Workspace responses and conversation detail include a separate `effective_work_tools` array. Each entry contains the tool `id`, its granted `scope`, and `required_by` with any selecting parent tool IDs. Set `include_effective: true` in the selection update to receive this array as `effective` alongside `enabled` and `revision`.
+
+For browser sends, pass the explicit `work_tools` array and the current `expected_work_tools_revision` to `POST /api/chat`. A stale selection on save or send returns `409 work_tools_changed` with the current explicit choice and effective tools in `detail.work_tools` and `detail.effective_work_tools`. Without the expected revision, `work_tools` applies only to that request. The legacy `explore_project` boolean still works. If both forms are supplied, they must agree. A request with neither choice uses ordinary chat.
+
+Tool selections are unordered and reject duplicate IDs. A selection the registry cannot resolve returns `422 invalid_work_tools` when saving, estimating a draft, or sending. An unavailable saved selection remains visible with an empty `effective_work_tools` array so it can be replaced.
+
+The server validates the Workspace and resolves the selection before starting a run. The `start` event for an accepted tool run includes its `work_tool_scope`, which carries the contract version, requested IDs, and effective tools. Resume and model handoff use the saved run authority.
 
 The following example uses that one-request API. Use the folder-selection response's actual `revision` and `session_id`.
 
 ```json
-{"prompt":"Explain how this project loads settings.","explore_project":true,"workspace_revision":1,"workspace_session_id":"<current session>","exploration_limits":null}
+{"prompt":"Explain how this project loads settings.","work_tools":["explore_project"],"workspace_revision":1,"workspace_session_id":"<current session>","exploration_limits":null}
 ```
 
 ### Tool protocol and input policy

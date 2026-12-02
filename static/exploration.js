@@ -13,6 +13,7 @@ import { describeWorkRun, workStepStatus, WORK_ACTION_LABELS } from './work-run-
 const toolLabels = { helios_project_list_files: 'List files', helios_project_search_filename: 'Search filenames', helios_project_search_text: 'Search text', helios_project_read_file: 'Read file' };
 const toolIcons = { helios_project_list_files: 'folder', helios_project_search_filename: 'file-search', helios_project_search_text: 'search', helios_project_read_file: 'file-text' };
 const activeStates = new Set(['preparing', 'model', 'tools', 'ready']);
+const workScopeLabels = new Map([['workspace', 'Current workspace'], ['working_copy', 'Working copy only']]);
 
 function node(tag, text, className) {
   const element = document.createElement(tag);
@@ -24,6 +25,11 @@ function node(tag, text, className) {
 export function createExploration({ getWorkspace, chooseWorkspace, getLimits = () => ({}), onAction = () => {}, renderContent = render => render(), onPausedChange = () => {}, onSelectionChange = () => {} }) {
   const choice = $('#explore-project');
   const tools = $('#work-tools');
+  const switches = new Map([...tools.querySelectorAll('input[data-work-tool]')].map(input => {
+    const description = document.getElementById(input.getAttribute('aria-describedby'));
+    return [input.dataset.workTool, { input, description, hint: description?.textContent,
+      label: document.getElementById(input.getAttribute('aria-labelledby'))?.textContent }];
+  }));
   const toolSettings = $('#work-tools-settings');
   const evidence = $('#exploration-evidence-dialog');
   const region = node('section', null, 'exploration-history exploration-records');
@@ -56,11 +62,27 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
   let pendingChoice = null;
 
   function updateChoice() {
-    choice.disabled = composerLocked || busy || !getWorkspace().sessionId;
-    choice.setAttribute('aria-disabled', String(choice.disabled || pendingChoice !== null));
-
-    choice.checked = pendingChoice?.enabled ?? savedChoice.enabled.includes('explore_project');
-    const count = tools.querySelectorAll('input[data-work-tool]:checked').length;
+    const enabled = savedChoice.enabled;
+    const inherited = new Map((savedChoice.effective || []).filter(tool => tool.required_by?.length)
+      .map(tool => [tool.id, tool]));
+    let count = 0;
+    for (const [id, control] of switches) {
+      const { input, description, hint } = control;
+      const included = inherited.get(id);
+      input.checked = enabled.includes(id) || Boolean(included);
+      input.disabled = composerLocked || busy || !getWorkspace().sessionId || Boolean(included);
+      input.setAttribute('aria-disabled', String(input.disabled || pendingChoice !== null));
+      if (description) {
+        if (included) {
+          const parents = included.required_by.map(parent => switches.get(parent)?.label || parent);
+          const scope = workScopeLabels.get(included.scope);
+          description.textContent = `Included by ${parents.join(', ')}${scope ? ` · ${scope}` : ''}`;
+        } else {
+          description.textContent = hint;
+        }
+      }
+      if (input.checked) count++;
+    }
     const badge = $('#work-tools-count');
     badge.textContent = String(count);
     badge.hidden = count === 0;
@@ -76,7 +98,8 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
   }
 
   function restoreSelection(data) {
-    const previousRevision = savedChoice.revision;
+    const previousScope = choiceScope;
+    const previous = savedChoice;
     const scope = workScope();
     if (scope !== choiceScope) {
       choiceScope = scope;
@@ -84,31 +107,35 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
       savedChoice = { enabled: [], revision: 0 };
     }
     if (Number.isSafeInteger(data?.revision) && data.revision >= savedChoice.revision && Array.isArray(data.enabled)) {
-      savedChoice = data;
+      const effective = data.effective === undefined && data.revision === savedChoice.revision
+        ? savedChoice.effective : data.effective;
+      savedChoice = { ...data, effective };
     }
     updateChoice();
-    if (savedChoice.revision !== previousRevision) onSelectionChange();
+    if (choiceScope !== previousScope || savedChoice.revision !== previous.revision) onSelectionChange();
   }
 
   async function selection() {
     if (pendingChoice && !await pendingChoice.task) throw new Error('Could not confirm the Work tools selection. Review it before sending.');
+    const selected = { work_tools: [...savedChoice.enabled], expected_work_tools_revision: savedChoice.revision };
     if (!savedChoice.enabled.includes('explore_project')) {
-      return { explore_project: false, expected_work_tools_revision: savedChoice.revision };
+      return selected;
     }
     const workspace = getWorkspace();
     if (!workspace.root || workspace.revision == null || !workspace.sessionId) throw new Error('Choose a Workspace to use Explore project.');
     const goals = getLimits();
-    return { explore_project: true, expected_work_tools_revision: savedChoice.revision,
-      ...(Object.keys(goals).length ? { exploration_limits: goals } : {}) };
+    if (Object.keys(goals).length) selected.exploration_limits = goals;
+    return selected;
   }
 
-  function saveSelection(enabled) {
+  function saveSelection(id, checked) {
     if (pendingChoice) return pendingChoice.task;
-    if (enabled === savedChoice.enabled.includes('explore_project')) return Promise.resolve(true);
+    if (checked === savedChoice.enabled.includes(id)) return Promise.resolve(true);
+    const enabled = checked ? [...savedChoice.enabled, id] : savedChoice.enabled.filter(tool => tool !== id);
     const workspace = getWorkspace();
     const scope = workScope();
     const expectedRevision = savedChoice.revision;
-    const pending = { enabled, task: null };
+    const pending = { task: null };
     pendingChoice = pending;
     pending.task = Promise.resolve().then(async () => {
       try {
@@ -119,14 +146,15 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
             conversation_id: workspace.conversationId,
             workspace_revision: workspace.revision,
             workspace_session_id: workspace.sessionId,
-            enabled: enabled ? ['explore_project'] : [],
-            expected_revision: expectedRevision
+            enabled, expected_revision: expectedRevision, include_effective: true
           })
         });
         const data = await response.json().catch(() => null);
         if (pendingChoice !== pending || workScope() !== scope) return false;
         if (!response.ok || !data) {
-          if (data?.detail?.work_tools) restoreSelection(data.detail.work_tools);
+          if (data?.detail?.work_tools) {
+            restoreSelection({ ...data.detail.work_tools, effective: data.detail.effective_work_tools });
+          }
           throw new Error(data?.detail?.message || 'Could not save Work tools.');
         }
         restoreSelection(data);
@@ -1036,18 +1064,20 @@ export function createExploration({ getWorkspace, chooseWorkspace, getLimits = (
       if (!accepted || busy || !isCurrent() || !await chooseWorkspace() || busy || !isCurrent()) return false;
     }
     tools.open = false;
-    return saveSelection(true);
+    return saveSelection('explore_project', true);
   }
 
   tools.addEventListener('change', async event => {
-    if (event.target !== choice) return;
-    if (pendingChoice) return updateChoice();
-    if (choice.checked && !getWorkspace().root) {
+    const input = event.target;
+    const id = input.dataset?.workTool;
+    if (switches.get(id)?.input !== input) return;
+    if (pendingChoice || input.disabled) return updateChoice();
+    if (input === choice && choice.checked && !getWorkspace().root) {
       const sessionId = getWorkspace().sessionId;
       await enableExplore(() => getWorkspace().sessionId === sessionId);
       updateChoice();
       if (getWorkspace().sessionId === sessionId) $('#work-tools-trigger').focus({ preventScroll: true });
-    } else await saveSelection(choice.checked);
+    } else await saveSelection(id, input.checked);
   });
 
   document.addEventListener('timezone-change', () => cards.forEach(updateCard));

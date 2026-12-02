@@ -7,7 +7,7 @@ import mimetypes
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import asdict, replace
 from datetime import date
 from hashlib import sha256
@@ -43,7 +43,7 @@ from models.profile import (
     PROFILE_POLICY_FIELDS, DEFAULT_LONG_CONTEXT_THRESHOLD, ConnectionProfile,
     normalize_output_limit_settings, normalize_profile_context_settings,
 )
-from models.work_tools import WorkToolChoices, WorkToolsSelection
+from models.work_tools import EXPLORE_PROJECT, WorkToolChoices, WorkToolsSelection
 from models.workspace import WorkspaceReadOptions
 from services.ai_service import AIService
 from services.app_runtime import AppRuntime, bind_runtime, configure_logging, current_runtime
@@ -72,6 +72,7 @@ from services.work_resume import (
     selected_files_fingerprint, workspace_fingerprint,
 )
 from services.work_handoff import render_handoff_history
+from services.work_tool_registry import ResolvedWorkTools, WorkToolSelectionError, resolve_work_tools
 from services.folder_picker_service import (
     FolderPickerService,
     PickerReconnectingError,
@@ -90,9 +91,8 @@ from services.project_context import (
     build_project_overview, describe_project_policy, validate_project_policy,
 )
 from services.project_exploration import (
-    EXPLORATION_INSTRUCTIONS, RESUMED_INSTRUCTIONS, ExplorationError,
+    RESUMED_INSTRUCTIONS, ExplorationError,
     ExplorationLimits, ProjectExplorer, check_exploration_limits,
-    project_function_tools,
 )
 from services.project_reader import ProjectReadLimits
 from services.profile_service import (
@@ -455,6 +455,7 @@ class ChatRequest(ContextRequestOptions):
     workspace_session_id: str | None = Field(default=None, min_length=1, max_length=64)
     workspace_structure: WorkspaceStructureRequest | None = None
     explore_project: bool = Field(default=False, strict=True)
+    work_tools: WorkToolChoices | None = None
     expected_work_tools_revision: int | None = Field(default=None, ge=0, strict=True)
     exploration_limits: ExplorationLimits | None = None
     profile_id: str | None = Field(default=None, min_length=1, strict=True)
@@ -474,19 +475,33 @@ class ChatRequest(ContextRequestOptions):
             self.regenerate_message_index is not None or self.recovery_id is not None
         ):
             raise ValueError("A client message identifier requires a new message.")
-        if self.explore_project and (
+        if (
+            self.work_tools is not None and "explore_project" in self.model_fields_set
+            and self.explore_project != (EXPLORE_PROJECT in self.work_tools)
+        ):
+            raise ValueError("The Work tools choice disagrees with explore_project.")
+        if EXPLORE_PROJECT in self.requested_work_tools and (
             self.workspace_revision is None or self.workspace_session_id is None
             or self.recovery_id is not None
         ):
             raise ValueError("Project exploration requires the current Workspace revision and session, and cannot reuse a recovery receipt.")
-        if self.exploration_limits is not None and not self.explore_project:
+        if self.exploration_limits is not None and EXPLORE_PROJECT not in self.requested_work_tools:
             raise ValueError("Exploration limits require explicit project exploration.")
         if self.expected_work_tools_revision is not None and (
             self.workspace_revision is None or self.workspace_session_id is None
             or self.recovery_id is not None
         ):
             raise ValueError("A Work tools selection requires the current Workspace revision and session.")
+        if self.work_tools is not None and self.recovery_id is not None:
+            raise ValueError("A recovery request uses its prepared inputs.")
         return self
+
+    @property
+    def requested_work_tools(self) -> WorkToolChoices:
+        """Adapt legacy Explore requests to the same explicit selection contract."""
+        if self.work_tools is not None:
+            return self.work_tools
+        return (EXPLORE_PROJECT,) if self.explore_project else ()
 
 
 class WorkToolsSelectionRequest(BaseModel):
@@ -499,6 +514,7 @@ class WorkToolsSelectionRequest(BaseModel):
     workspace_session_id: str = Field(min_length=1, max_length=64)
     enabled: WorkToolChoices
     expected_revision: int = Field(ge=0, strict=True)
+    include_effective: bool = Field(default=False, strict=True)
 
 
 class WorkRunControlRequest(BaseModel):
@@ -951,6 +967,7 @@ async def get_conversation(conversation_id: str):
     selection = conversation_profile_selection(conversation)
     data = conversation.to_dict()
     data.update(selection)
+    data["effective_work_tools"] = effective_saved_work_tools(conversation.work_tools)
     data["paused_run"] = paused_work_metadata(conversation)
     for message in data["messages"]:
         if message["role"] != "assistant" or not message.get("run_id"):
@@ -1059,11 +1076,15 @@ def require_resolved_pause(conversation_id: str) -> None:
         })
 
 
-def work_resume_configuration(app_settings=None, *, recorded_tools: list[dict] | None = None) -> dict:
+def work_resume_configuration(
+    app_settings=None, *, recorded_tools: list[dict] | None = None,
+    selected_tools: ResolvedWorkTools | None = None,
+) -> dict:
     """Fingerprint execution policy independently of the saved private model input."""
     runtime = current_runtime()
-    tools = project_function_tools()
+    tools = (selected_tools or resolve_work_tools((EXPLORE_PROJECT,))).functions
     if isinstance(recorded_tools, list):
+        tools = deepcopy(tools)
         # Use the recorded wording to keep description edits compatible with saved fingerprints.
         definitions = {
             tool["name"]: tool for tool in recorded_tools
@@ -1105,9 +1126,43 @@ def work_connection_fingerprint(
         raise ContextChangedError("The saved connection is no longer available. Prepare a new request.")
     return connection_fingerprint(
         profile, runtime.memory_service.capture_policy(profile_id),
-        context=work_resume_configuration(recorded_tools=run.get("snapshot", {}).get("tools")),
+        context=work_resume_configuration(
+            recorded_tools=run.get("snapshot", {}).get("tools"),
+            selected_tools=saved_work_tools(run),
+        ),
         version=version, legacy_name=legacy_name,
     )
+
+
+def saved_work_tools(run: dict) -> ResolvedWorkTools:
+    """Restore pinned work authority and use the Explore contract for old checkpoints."""
+    snapshot = run.get("snapshot", {})
+    if "work_tool_scope" not in snapshot:
+        return resolve_work_tools((EXPLORE_PROJECT,))
+    saved = snapshot["work_tool_scope"]
+    requested = saved.get("requested") if isinstance(saved, dict) else None
+    recorded = snapshot.get("tools")
+    if (
+        isinstance(requested, list) and all(isinstance(tool, str) for tool in requested)
+        and isinstance(recorded, list) and all(
+            isinstance(tool, dict) and isinstance(tool.get("description"), str)
+            for tool in recorded
+        )
+    ):
+        try:
+            resolved = resolve_work_tools(tuple(requested))
+            if (
+                resolved.metadata() == saved and resolved.functions
+                and len(recorded) == len(resolved.functions)
+                and all(
+                    {**current, "description": previous["description"]} == previous
+                    for current, previous in zip(resolved.functions, recorded)
+                )
+            ):
+                return replace(resolved, functions=recorded)
+        except ValueError:
+            pass
+    raise ContextChangedError("Saved Work tools are unavailable. Prepare a new request instead of resuming this run.")
 
 
 def work_profile_snapshot(profile: ConnectionProfile) -> dict:
@@ -1216,6 +1271,7 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
             raise ContextChangedError("Conversation changed. Reload before resuming saved work.")
         workspace = runtime.conversation_workspaces.for_conversation(conversation)
         saved = require_resume_authority(run, conversation, workspace)
+        active_tools = saved_work_tools(run)
         operation = runtime.context_recovery.begin(conversation.id)
         operation.release_workspace = claim_workspace(workspace)
         upload_ids = [
@@ -1307,8 +1363,8 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                 "connection_fingerprint": target_fingerprint,
             }
             assessment = policy.assess(
-                active_saved["instructions"] + EXPLORATION_INSTRUCTIONS + RESUMED_INSTRUCTIONS,
-                active_saved["input_messages"], tools=project_function_tools(),
+                active_saved["instructions"] + active_tools.instructions + RESUMED_INSTRUCTIONS,
+                active_saved["input_messages"], tools=active_tools.functions,
                 visual_tokens=active_saved.get("visual_tokens", 0),
             )
             if assessment["blocked"]:
@@ -1390,6 +1446,7 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                 explorer = ProjectExplorer(
                     request_ai, runtime.work_run_store, run_id, workspace,
                     prepare_input=inputs, check_authority=authority, policy=policy,
+                    tools=active_tools.functions, instructions=active_tools.instructions,
                     visual_tokens=active_saved.get("visual_tokens", 0), limits=limits,
                     protected=project_protected_paths(), resumed=True,
                     on_assessment=assess_input,
@@ -1746,9 +1803,28 @@ def require_workspace_idle(workspace: WorkspaceService | None = None) -> None:
         })
 
 
+def resolve_requested_work_tools(requested: WorkToolChoices) -> ResolvedWorkTools:
+    """Report unavailable or conflicting tool selections before using them."""
+    try:
+        return resolve_work_tools(requested)
+    except WorkToolSelectionError as exc:
+        raise HTTPException(status_code=422, detail={
+            "code": "invalid_work_tools", "message": str(exc),
+        }) from exc
+
+
+def effective_saved_work_tools(selection: WorkToolsSelection) -> list[dict]:
+    """Allow an unavailable saved selection to be opened and replaced without granting tools."""
+    try:
+        return resolve_work_tools(selection.enabled).metadata()["effective"]
+    except WorkToolSelectionError:
+        return []
+
+
 def workspace_payload(workspace: WorkspaceService, entries: list[dict] | None) -> dict:
     """Represent an unselected folder as null without a fallback path."""
     runtime = current_runtime()
+    choice = runtime.conversation_workspaces.work_tools(workspace)
     payload = {
         "root": str(workspace.root) if workspace.root is not None else None,
         "revision": workspace.revision,
@@ -1756,7 +1832,8 @@ def workspace_payload(workspace: WorkspaceService, entries: list[dict] | None) -
         "entries": entries if entries is not None else [],
         "available": workspace.is_available(),
         "read_options": workspace.read_options.model_dump(),
-        "work_tools": runtime.conversation_workspaces.work_tools(workspace).model_dump(mode="json"),
+        "work_tools": choice.model_dump(mode="json"),
+        "effective_work_tools": effective_saved_work_tools(choice),
     }
     if entries is None:
         payload["entries_loaded"] = False
@@ -1775,6 +1852,7 @@ def work_tools_conflict(selection: WorkToolsSelection) -> HTTPException:
         "code": "work_tools_changed",
         "message": "Work tools changed. Review the current selection and try again.",
         "work_tools": selection.model_dump(mode="json"),
+        "effective_work_tools": effective_saved_work_tools(selection),
     })
 
 
@@ -1787,7 +1865,8 @@ async def update_work_tools_selection(payload: WorkToolsSelectionRequest):
     current = workspaces.work_tools(workspace)
     if current.revision != payload.expected_revision:
         raise work_tools_conflict(current)
-    if payload.enabled:
+    active_tools = resolve_requested_work_tools(payload.enabled)
+    if active_tools.uses_workspace:
         require_selected_workspace(workspace)
     selection = current.with_enabled(payload.enabled)
     try:
@@ -1799,7 +1878,10 @@ async def update_work_tools_selection(payload: WorkToolsSelectionRequest):
             "code": "work_tools_save_failed",
             "message": "Could not save the Work tools selection. Please try again.",
         }) from None
-    return selection.model_dump(mode="json")
+    result = selection.model_dump(mode="json")
+    if payload.include_effective:
+        result["effective"] = active_tools.metadata()["effective"]
+    return result
 
 
 @router.get("/api/chat/status")
@@ -1845,10 +1927,10 @@ def project_protected_paths() -> list[Path]:
     return paths
 
 
-def chat_uses_workspace(payload: ChatRequest) -> bool:
+def chat_uses_workspace(payload: ChatRequest, tools: ResolvedWorkTools) -> bool:
     """Distinguish explicit project input from a folder-independent chat request."""
     return bool(
-        payload.explore_project or payload.workspace_file or payload.workspace_files
+        tools.uses_workspace or payload.workspace_file or payload.workspace_files
         or payload.attachment_files or payload.workspace_structure is not None
         or any(source.source == "workspace" for source in payload.attachment_sources or [])
     )
@@ -2826,6 +2908,7 @@ async def estimate_resume_context(run: dict, conversation, workspace, profile: C
     run_id = run["id"]
     try:
         saved = require_resume_authority(run, conversation, workspace)
+        active_tools = saved_work_tools(run)
         memory_used = saved.get("memory_used") or PromptBuilder.has_memory_context(
             saved["instructions"], saved["input_messages"],
         )
@@ -2852,8 +2935,8 @@ async def estimate_resume_context(run: dict, conversation, workspace, profile: C
             """Check the paused Workspace before sizing its stored input."""
             require_resume_workspace(workspace, saved)
             return ContextBudget.estimate(
-                instructions + EXPLORATION_INSTRUCTIONS + RESUMED_INSTRUCTIONS, inputs,
-                tools=project_function_tools(), visual_tokens=visual_tokens,
+                instructions + active_tools.instructions + RESUMED_INSTRUCTIONS, inputs,
+                tools=active_tools.functions, visual_tokens=visual_tokens,
             )
 
         tokens = await until_disconnect(request, run_local, estimate)
@@ -2893,8 +2976,11 @@ async def estimate_saved_context(payload: ContextEstimateRequest, request: Reque
     history = conversation.messages if conversation else []
     version = conversation.version if conversation else None
     choice = runtime.conversation_workspaces.work_tools(live_workspace)
-    tools = project_function_tools() if "explore_project" in choice.enabled else None
-    suffix = EXPLORATION_INSTRUCTIONS if tools else ""
+    active_tools = resolve_requested_work_tools(choice.enabled)
+    tools = active_tools.functions or None
+    suffix = active_tools.instructions
+    if active_tools.uses_workspace:
+        require_selected_workspace(live_workspace)
 
     policy = resolve_context_policy(payload.profile_id, profile_data=profile)
     budget, memory = runtime.context_budget, runtime.memory_service
@@ -3246,24 +3332,26 @@ async def chat(payload: ChatRequest, request: Request = None):
                 expected_conversation_version=data["version"],
                 attachment_sources=data.get("attachment_sources"),
             )
+            active_tools = resolve_work_tools(())
         else:
             live_workspace = resolve_workspace(
                 payload.conversation_id, payload.workspace_session_id,
             )
+            active_tools = resolve_requested_work_tools(payload.requested_work_tools)
             if (
                 payload.conversation_id is not None
                 or payload.workspace_session_id is not None
-                or chat_uses_workspace(payload)
+                or chat_uses_workspace(payload, active_tools)
             ):
                 require_workspace_revision(
                     payload.workspace_revision, payload.workspace_session_id, live_workspace,
                 )
-            if chat_uses_workspace(payload):
+            if chat_uses_workspace(payload, active_tools):
                 require_selected_workspace(live_workspace)
             if payload.expected_work_tools_revision is not None:
                 tools = runtime.conversation_workspaces.work_tools(live_workspace)
                 if (tools.revision != payload.expected_work_tools_revision
-                        or payload.explore_project != ("explore_project" in tools.enabled)):
+                        or set(active_tools.requested) != set(tools.enabled)):
                     raise work_tools_conflict(tools)
             conversation = (
                 runtime.conversation_manager.get(payload.conversation_id or "")
@@ -3319,7 +3407,7 @@ async def chat(payload: ChatRequest, request: Request = None):
                         "code": "attachment_workspace_changed",
                         "message": "Saved Workspace attachments have no connection identity. Select the files again or remove them before regenerating.",
                     })
-            if chat_uses_workspace(payload):
+            if chat_uses_workspace(payload, active_tools):
                 require_workspace_revision(
                     payload.workspace_revision, payload.workspace_session_id, live_workspace,
                 )
@@ -3344,7 +3432,7 @@ async def chat(payload: ChatRequest, request: Request = None):
         workspace_bound = (
             data.get("workspace_bound", data.get("workspace_root") is not None)
             if ticket is not None else (
-                chat_uses_workspace(payload) or live_workspace.root is not None
+                chat_uses_workspace(payload, active_tools) or live_workspace.root is not None
             )
         )
         if workspace_bound:
@@ -3361,11 +3449,13 @@ async def chat(payload: ChatRequest, request: Request = None):
         if stream_preparation:
             async def prepare_with_progress(progress: MemoryPreparation):
                 """Prepare the claimed turn under the streaming disconnect watcher."""
-                return await prepare_chat(payload, conversation, operation, progress=progress)
+                return await prepare_chat(
+                    payload, conversation, operation, active_tools, progress=progress,
+                )
 
             return ChatPreparationResponse(prepare_with_progress, operation=operation)
         return await until_disconnect(
-            request, prepare_chat, payload, conversation, operation,
+            request, prepare_chat, payload, conversation, operation, active_tools,
         )
     except HTTPException:
         if operation is not None:
@@ -3382,7 +3472,7 @@ async def chat(payload: ChatRequest, request: Request = None):
 
 
 async def prepare_chat(
-    payload: ChatRequest, conversation, operation, *,
+    payload: ChatRequest, conversation, operation, active_tools: ResolvedWorkTools, *,
     progress: MemoryPreparation | None = None,
 ):
     """Prepare a versioned conversation turn and return its server-sent response stream."""
@@ -3397,7 +3487,7 @@ async def prepare_chat(
     workspace_bound = (
         data.get("workspace_bound", data.get("workspace_root") is not None)
         if data else (
-            chat_uses_workspace(payload) or request_workspace.root is not None
+            chat_uses_workspace(payload, active_tools) or request_workspace.root is not None
         )
     )
     request_attachments.workspace = request_workspace
@@ -3410,7 +3500,7 @@ async def prepare_chat(
         + ([payload.workspace_file] if payload.workspace_file else [])
         + [source.path for source in payload.attachment_sources or [] if source.source == "workspace"]
     )
-    if payload.explore_project:
+    if active_tools.uses_workspace:
         try:
             await run_local(validate_project_policy, request_workspace, project_protected_paths())
         except ProjectReadError as exc:
@@ -3562,7 +3652,7 @@ async def prepare_chat(
         }
         if attachments.content else {}
     )
-    exploration_tools = project_function_tools() if payload.explore_project else None
+    exploration_tools = active_tools.functions or None
     reply_progress = progress or MemoryPreparation(lambda: None)
     replay = None
     try:
@@ -3595,8 +3685,8 @@ async def prepare_chat(
                 progress=reply_progress,
                 **({
                     "reply_tools": exploration_tools,
-                    "reply_instructions_suffix": EXPLORATION_INSTRUCTIONS,
-                } if payload.explore_project else {}),
+                    "reply_instructions_suffix": active_tools.instructions,
+                } if exploration_tools else {}),
                 **attachment_options,
             )
         prepared_with_memory = (instructions, input_messages) != original_context
@@ -3616,7 +3706,7 @@ async def prepare_chat(
                     replay_history_attachments, instructions, input_messages, slots,
                     request_attachments, attachments, min(limits, default=request_budget.input_limit),
                     tools=exploration_tools,
-                    instructions_suffix=EXPLORATION_INSTRUCTIONS if payload.explore_project else "",
+                    instructions_suffix=active_tools.instructions,
                 )
                 instructions, input_messages = replay.instructions, replay.inputs
                 if not prepared_with_memory:
@@ -3669,11 +3759,9 @@ async def prepare_chat(
 
     def assess_inputs(instructions, messages) -> dict:
         """Count enabled exploration definitions without changing ordinary chat estimates."""
-        if payload.explore_project:
-            instructions += EXPLORATION_INSTRUCTIONS
         return policy.assess(
-            instructions, messages, visual_tokens=attachments.visual_tokens,
-            **({"tools": exploration_tools} if payload.explore_project else {}),
+            instructions + active_tools.instructions, messages,
+            visual_tokens=attachments.visual_tokens, tools=exploration_tools,
         )
 
     context_assessment = assess_inputs(instructions, input_messages)
@@ -3823,7 +3911,7 @@ async def prepare_chat(
 
         try:
             outgoing_instructions, outgoing_messages = current_inputs()
-            if payload.explore_project:
+            if exploration_tools:
                 selected = active_replay()
                 replayed_sources = selected.references if selected else []
                 source_user_index = (
@@ -3852,6 +3940,7 @@ async def prepare_chat(
                         "context_policy": asdict(policy),
                         "memory_policy": request_memory_policy.policy,
                         "tools": exploration_tools,
+                        "work_tool_scope": active_tools.metadata(),
                         "resource_limits": asdict(ProjectReadLimits()),
                         "goals": (payload.exploration_limits or ExplorationLimits()).model_dump(),
                         **({"resume_context": {
@@ -3869,7 +3958,7 @@ async def prepare_chat(
                             "connection_fingerprint_version": CONNECTION_FINGERPRINT_VERSION,
                             "connection_fingerprint": connection_fingerprint(
                                 pinned_profile, request_memory_policy,
-                                context=work_resume_configuration(request_settings),
+                                context=work_resume_configuration(request_settings, selected_tools=active_tools),
                             ),
                         }} if resume_workspace_fingerprint else {}),
                     },
@@ -3885,6 +3974,7 @@ async def prepare_chat(
                     reported_memory_source = "new_summary" if progress.selected_new_summary else "saved_summary"
                 start_event["memory_source"] = reported_memory_source
             if run_id is not None:
+                start_event["work_tool_scope"] = active_tools.metadata()
                 start_event["run_id"] = run_id
                 start_event["user_index"] = source_user_index
                 start_event["pause_available"] = bool(resume_workspace_fingerprint)
@@ -3909,6 +3999,7 @@ async def prepare_chat(
                     request_ai, runtime.work_run_store, run_id, live_workspace,
                     prepare_input=exploration_input,
                     check_authority=exploration_authority, policy=policy,
+                    tools=exploration_tools, instructions=active_tools.instructions,
                     visual_tokens=attachments.visual_tokens,
                     limits=payload.exploration_limits,
                     protected=project_protected_paths(),
@@ -4046,7 +4137,7 @@ async def prepare_chat(
             for notice in policy_events():
                 yield notice
             error = {"type": "error", **exc.detail()}
-            if not data and not payload.explore_project:
+            if not data and not exploration_tools:
                 offer = {"available": False}
                 try:
                     if (
@@ -4101,7 +4192,7 @@ async def prepare_chat(
                 ) as exc:
                     offer["reason"] = str(exc)
                 error["recovery"] = offer
-            if payload.explore_project:
+            if exploration_tools:
                 error["recovery"] = {
                     "available": False,
                     "reason": "Request stopped. Review the input and prepare a new request; this attempt is not automatically resumed.",

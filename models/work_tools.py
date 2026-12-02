@@ -1,10 +1,11 @@
-"""Store the explicit Work tools selection independently of a transcript or run."""
+"""Store explicit Work tools choices independently of a transcript or run."""
 
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
+EXPLORE_PROJECT: Literal["explore_project"] = "explore_project"
 WorkToolChoices = Annotated[tuple[Literal["explore_project"], ...], Field(max_length=1)]
 
 
@@ -18,6 +19,6 @@ class WorkToolsSelection(BaseModel):
 
     def with_enabled(self, enabled: WorkToolChoices) -> "WorkToolsSelection":
         """Advance the revision only when the user changes the selection."""
-        if enabled == self.enabled:
+        if set(enabled) == set(self.enabled):
             return self
-        return WorkToolsSelection(enabled=enabled, revision=self.revision + 1)
+        return WorkToolsSelection(enabled=tuple(sorted(enabled)), revision=self.revision + 1)

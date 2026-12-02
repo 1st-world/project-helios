@@ -141,7 +141,8 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
       if (file.reference.source === 'workspace') file.available = state.workspaceAvailable
         && file.reference.workspace_revision === revision && file.reference.workspace_session_id === sessionId;
     }
-    document.dispatchEvent(new CustomEvent('workspace-change', { detail: { changed, workTools: data.work_tools } }));
+    const workTools = data.work_tools && { ...data.work_tools, effective: data.effective_work_tools };
+    document.dispatchEvent(new CustomEvent('workspace-change', { detail: { changed, workTools } }));
     if (changed) {
       const removed = state.pendingFiles.filter(file => file.reference.source === 'workspace').length;
       state.attachments = state.attachments.filter(file => file.reference.source === 'upload');

@@ -60,6 +60,8 @@ Provider 입력을 구성할 때 앱 지침은 `instructions`에 두고, Workspa
 
 ## 로컬 MCP 프로젝트 읽기 기반
 
+[Work tools 등록부](../../services/work_tool_registry.py)는 사용자가 고른 도구와 필요한 하위 동작의 범위를 요청의 함수 정의와 지침으로 구성합니다. Composer 추정, 전송 전 검사, Explore 실행에 같은 구성을 사용합니다. 실행에는 Resume과 모델 인계에 필요한 도구 범위와 함수 정의를 저장합니다. Resume은 도구 권한과 별도로 Workspace 지문과 저장한 입력의 변경 여부를 확인합니다.
+
 `ProjectMCPClient`는 선택한 Workspace에 대해 앱에 포함된 stdio 서버의 `list_files`, `search_filename`, `search_text`, `read_file`을 호출합니다. 공식 Python MCP SDK `2.3.0`과 프로토콜 `2026-07-28`을 고정합니다. Explore project UI와 [명시적 탐색 API](api.ko-kr.md)에서 반복 실행을 지원합니다. 도구 Off의 일반 채팅·Settings·Attach와 저장된 탐색 조회는 MCP 서버를 시작하지 않습니다.
 
 Explore는 MCP 세션을 시작하거나 재사용하기 전에 인자 스키마와 직렬화 크기를 검사합니다. MCP 클라이언트와 서버도 각 경계에서 같은 검사를 적용합니다. Explore는 검증 오류를 원래 도구 호출의 결과로 반환합니다.

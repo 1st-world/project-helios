@@ -60,6 +60,8 @@ Only provider-supplied `summary_text` is handled. It is not raw internal reasoni
 
 ## Local MCP project-reading foundation
 
+The [Work tools registry](../../services/work_tool_registry.py) resolves explicit choices and scoped dependencies into the functions and instructions for a request. Composer estimates, input checks, and Explore use that contract. A run stores its resolved scope and function definitions for Resume and handoff. Resume checks the Workspace manifest and captured inputs for changes separately from tool authority.
+
 `ProjectMCPClient` calls the bundled stdio server's `list_files`, `search_filename`, `search_text`, and `read_file` for a selected Workspace. It pins the official Python MCP SDK to `2.3.0` and protocol `2026-07-28`. Explore project UI and the [explicit exploration API](api.md) support repeated calls. Ordinary chat with tools Off, Settings, Attach, and saved exploration queries do not start an MCP server.
 
 Explore checks the argument schema and serialized size before starting or reusing an MCP session. The MCP client and server apply the same checks at their boundaries. Explore returns a validation error as the result for the original tool call.

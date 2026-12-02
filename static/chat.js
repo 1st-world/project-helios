@@ -560,7 +560,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     state.conversationLoading = false;
     selectModel?.(data.id, data);
     setPausedRun(data.id, data.paused_run);
-    selectWorkspace?.(data.id, { ...data.workspace, available: data.workspace_available, work_tools: data.work_tools }, { preserveSelection: preserveScroll });
+    selectWorkspace?.(data.id, { ...data.workspace, available: data.workspace_available,
+      work_tools: data.work_tools, effective_work_tools: data.effective_work_tools }, { preserveSelection: preserveScroll });
     const summaryStates = new Map();
     if (state.conversationId === id) {
       for (const [message, summary] of responseSummaries) {
@@ -765,7 +766,9 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       if (error.name === 'AbortError') throw error;
     }
     return { ...describeRequestError(payload, 'Request failed.', status), code: payload?.detail?.code,
-      workTools: payload?.detail?.work_tools };
+      workTools: payload?.detail?.work_tools && {
+        ...payload.detail.work_tools, effective: payload.detail.effective_work_tools,
+      } };
   }
 
   async function sendMessage(options = {}) {

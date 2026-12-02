@@ -215,7 +215,7 @@ Storage의 네이티브 폴더 선택은 `/api/storage/recovery/picker/{token}`�
 
 ### Workspace 범위와 미리보기
 
-개발용 `POST /api/chat`의 `explore_project: true`로 읽기 탐색을 명시적으로 선택합니다. 새 대화는 `POST /api/workspace`로 독립된 초안을 만들고, 반환된 `session_id`를 `workspace_session_id`로 전달해 `PUT /api/workspace/root`에서 폴더를 선택합니다. 첫 채팅에서 같은 식별자를 보내면 연결을 대화에 저장합니다. 저장된 대화는 `GET /api/workspace?conversation_id=<id>&include_entries=false`로 조회하고, 채팅·폴더 변경·문맥 및 구조 미리보기·파일 읽기·첨부 검사에 `conversation_id`와 현재 `workspace_revision`·`workspace_session_id`를 함께 보냅니다. Workspace가 필요하며 기본 프로젝트 개요는 자동 적용됩니다. 추가 도구 탐색은 별도 선택입니다. 전체 tree나 파일 본문·절대 root를 자동으로 넣지 않습니다. 식별자를 생략하는 기존 API의 임시 Workspace는 브라우저 대화의 선택과 분리됩니다.
+개발용 `POST /api/chat`의 `work_tools: ["explore_project"]`로 읽기 탐색을 명시적으로 선택합니다. 새 대화는 `POST /api/workspace`로 독립된 초안을 만들고, 반환된 `session_id`를 `workspace_session_id`로 전달해 `PUT /api/workspace/root`에서 폴더를 선택합니다. 첫 채팅에서 같은 식별자를 보내면 연결을 대화에 저장합니다. 저장된 대화는 `GET /api/workspace?conversation_id=<id>&include_entries=false`로 조회하고, 채팅·폴더 변경·문맥 및 구조 미리보기·파일 읽기·첨부 검사에 `conversation_id`와 현재 `workspace_revision`·`workspace_session_id`를 함께 보냅니다. Workspace가 필요하며 기본 프로젝트 개요는 자동 적용됩니다. 추가 도구 탐색은 별도 선택입니다. 전체 tree나 파일 본문·절대 root를 자동으로 넣지 않습니다. 식별자를 생략하는 기존 API의 임시 Workspace는 브라우저 대화의 선택과 분리됩니다.
 
 `POST /api/workspace/path-check`에 `{"path":"<폴더 경로>"}`를 보내면 연결을 적용하기 전에 Helios가 실행 중인 컴퓨터의 폴더를 확인합니다. 유효한 폴더에는 `204`를, 경로에 문제가 있으면 오류와 함께 `400`을 반환합니다. Workspace 선택은 유지됩니다.
 
@@ -225,12 +225,18 @@ Storage의 네이티브 폴더 선택은 `/api/storage/recovery/picker/{token}`�
 
 Workspace 응답과 대화 상세는 `enabled` 배열과 독립적인 `revision`을 담은 `work_tools`를 반환합니다. 새 초안과 저장된 선택이 없는 이전 대화는 빈 배열로 시작합니다. `PUT /api/work-tools/selection`에 `workspace_revision`, `workspace_session_id`, `enabled`, `expected_revision`을 보내 선택을 저장합니다. 저장된 대화에는 `conversation_id`도 보냅니다. 지원하는 도구 ID는 `explore_project`이며, 켜려면 사용할 수 있는 Workspace가 필요합니다. 응답은 갱신된 `work_tools` 객체입니다. 선택을 저장해도 본문의 `version`과 대화 정렬 시각은 그대로 유지합니다. 초안의 선택은 첫 대화와 함께 저장합니다. 폴더나 **Automatic reading** 옵션을 바꾸면 저장된 선택이 해제됩니다.
 
-브라우저에서 전송할 때는 `POST /api/chat`에 현재 `expected_work_tools_revision`을 보내고 `explore_project`를 저장된 선택과 맞춥니다. 저장 또는 전송에 사용한 선택이 오래됐으면 `409 work_tools_changed`와 현재 선택을 담은 `detail.work_tools`를 반환합니다. 서버는 실행 전에 Workspace와 선택을 확인합니다. `expected_work_tools_revision`을 생략하면 기존과 같이 `explore_project`를 해당 요청에만 적용하며 저장된 선택은 유지합니다.
+Workspace 응답과 대화 상세에는 실제 도구 범위를 담은 `effective_work_tools` 배열도 있습니다. 각 항목은 도구 `id`, 적용 범위 `scope`, 그 도구를 필요로 하는 상위 도구 ID의 목록 `required_by`를 담습니다. 선택 갱신 시 `include_effective: true`를 보내면 `enabled`와 `revision` 외에 이 배열을 `effective`로 반환합니다.
+
+브라우저에서 전송할 때는 `POST /api/chat`에 명시적인 `work_tools` 배열과 현재 `expected_work_tools_revision`을 보냅니다. 저장 또는 전송에 사용한 선택이 오래됐으면 `409 work_tools_changed`와 함께 `detail.work_tools` 및 `detail.effective_work_tools`로 현재 선택과 적용 범위를 반환합니다. 리비전을 생략하면 `work_tools`는 해당 요청에만 적용합니다. 기존 `explore_project` 불리언도 지원하며 두 형식을 함께 쓰면 같은 선택이어야 합니다. 둘 다 생략하면 일반 채팅으로 처리합니다.
+
+도구 선택에서 ID의 순서는 무관하며 중복 ID는 허용하지 않습니다. 저장, 초안 추정, 전송 시 등록부에서 해석할 수 없는 선택은 `422 invalid_work_tools`를 반환합니다. 사용할 수 없게 된 저장 선택은 빈 `effective_work_tools` 배열과 함께 반환하므로 사용자가 다른 선택으로 바꿀 수 있습니다.
+
+서버는 실행 전에 Workspace를 확인하고 요청의 도구 범위를 확정합니다. 도구 사용이 수락된 실행의 `start` 이벤트에는 계약 버전, 요청한 ID, 적용 범위를 담은 `work_tool_scope`가 포함됩니다. Resume과 모델 인계에는 저장된 실행 권한을 적용합니다.
 
 아래는 한 요청에만 적용하는 API 예시입니다. 폴더 선택 응답에 나온 실제 `revision`과 `session_id`를 사용합니다.
 
 ```json
-{"prompt":"이 프로젝트의 설정 로딩을 설명해 주세요.","explore_project":true,"workspace_revision":1,"workspace_session_id":"<current session>","exploration_limits":null}
+{"prompt":"이 프로젝트의 설정 로딩을 설명해 주세요.","work_tools":["explore_project"],"workspace_revision":1,"workspace_session_id":"<current session>","exploration_limits":null}
 ```
 
 ### 도구 프로토콜과 입력 정책
