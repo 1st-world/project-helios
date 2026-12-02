@@ -1,0 +1,14 @@
+# Align editor line endings to LF while preserving bundled vendor files.
+root = true
+
+[*]
+end_of_line = lf
+
+[static/vendor/**]
+end_of_line = unset
+
+[static/vendor/{README.md,manifest.json}]
+end_of_line = lf
+
+[static/fonts/pretendard/**]
+end_of_line = unset
