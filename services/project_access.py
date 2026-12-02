@@ -113,7 +113,7 @@ class ProjectAccess:
         self.identity = (info.st_dev, info.st_ino)
         self.protected = tuple(path.resolve() for path in protected)
         self.options = options or WorkspaceReadOptions()
-        self._policies: dict[Path, tuple[tuple | None, GitIgnoreSpec]] = {}
+        self._policies: dict[Path, tuple[tuple | None, GitIgnoreSpec, str | None]] = {}
         self._empty_policy = GitIgnoreSpec.from_lines([])
 
     def check_root(self) -> None:
@@ -155,12 +155,12 @@ class ProjectAccess:
                 return True
         return False
 
-    def _policy(self, path: Path) -> tuple[tuple | None, GitIgnoreSpec]:
+    def _policy(self, path: Path) -> tuple[tuple | None, GitIgnoreSpec, str | None]:
         """Load bounded UTF-8 ignore rules, failing closed on unsafe policy files."""
         try:
             info = path.lstat()
         except FileNotFoundError:
-            return None, self._empty_policy
+            return None, self._empty_policy, None
         except OSError:
             raise ProjectReadError("ignore_policy_unavailable", reason="unreadable") from None
         if is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -191,7 +191,7 @@ class ProjectAccess:
                 and not isinstance(exc, ProjectReadError) else "unreadable"
             )
             raise ProjectReadError("ignore_policy_unavailable", reason=reason) from None
-        result = version, rules
+        result = version, rules, hashlib.sha256(data).hexdigest()
         # Cache size is independent of the number of files traversed.
         if len(self._policies) >= 64:
             self._policies.pop(next(iter(self._policies)))
@@ -233,7 +233,7 @@ class ProjectAccess:
                 result[key] = {"status": "disabled"}
                 continue
             try:
-                version, _ = self._policy(self.root / filename)
+                version, _, _ = self._policy(self.root / filename)
                 result[key] = {"status": "ready" if version is not None else "missing"}
             except ProjectReadError as exc:
                 result[key] = {"status": "error", "reason": exc.reason or "unreadable"}
@@ -247,13 +247,13 @@ class ProjectAccess:
         rules = []
         custom = self._empty_policy
         if not policy:
-            _, custom = self._policy(self.root / ".heliosignore")
+            _, custom, _ = self._policy(self.root / ".heliosignore")
             if self.options.use_gitignore:
                 self._policy(self.root / ".gitignore")
         parts = [] if name == "." else name.split("/")
         for index, part in enumerate(parts):
             if not policy and self.options.use_gitignore:
-                _, spec = self._policy(current / ".gitignore")
+                _, spec, _ = self._policy(current / ".gitignore")
                 rules.append((current, spec))
             current = current / part
             if self._runtime(current) or part.casefold() == ".git":
@@ -294,11 +294,11 @@ class ProjectAccess:
     def policy_stamp(self, path: Path) -> tuple:
         """Bind continuations to the ignore files covering their current scope."""
         self.check_root()
-        return (
-            self.options.ignore_hidden, self.options.use_gitignore,
-            tuple((item.relative_to(self.root).as_posix(), self._policy(item)[0])
-                  for item in self.policy_files(path)),
-        )
+        rules = []
+        for item in self.policy_files(path):
+            version, _, digest = self._policy(item)
+            rules.append((item.relative_to(self.root).as_posix(), (version, digest)))
+        return (self.options.ignore_hidden, self.options.use_gitignore, tuple(rules))
 
     def open_file(self, path: Path, *, policy: bool = False):
         """Verify the opened identity and final location before allowing file reads."""

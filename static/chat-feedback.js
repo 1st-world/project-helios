@@ -106,6 +106,7 @@ export function describeRequestError(payload, fallback = 'Request failed.', stat
     : code === 'handoff_memory_policy' ? 'Selected model memory permission'
     : code === 'handoff_target_changed' ? 'Selected model settings changed'
     : code === 'handoff_output_unusable' ? 'Model response incompatible'
+    : code === 'resume_evidence_changed' ? 'Workspace evidence changed'
     : code === 'attachment_model_unsupported' ? 'Attachment unsupported by model'
     : localToolFailure ? 'Explore project unavailable'
     : code.startsWith('attachment_') ? 'Attachment request failed' : 'Request failed');

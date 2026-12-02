@@ -78,6 +78,12 @@ class ProjectReader:
             cursor.close()
         self._cursors.clear()
 
+    def discard_cursor(self, token: str) -> None:
+        """Release a continuation and its open resources when no later page needs it."""
+        cursor = self._cursors.pop(token, None)
+        if cursor is not None:
+            cursor.close()
+
     def _folder(self, path: Path, state: _Cursor) -> Iterator:
         """Visit one directory lazily and invalidate its iterator after replacement."""
         name = path.relative_to(self.access.root).as_posix()
@@ -317,7 +323,7 @@ class ProjectReader:
         now = time.monotonic()
         for token, state in list(self._cursors.items()):
             if now - state.touched >= self.limits.cursor_seconds:
-                self._cursors.pop(token).close()
+                self.discard_cursor(token)
         if not isinstance(arguments, dict):
             raise ProjectReadError("invalid_arguments")
         allowed = {

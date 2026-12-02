@@ -1144,6 +1144,22 @@ class WorkRunStore:
         except WorkHandoffError:
             raise WorkContextUnavailableError("Saved work history cannot be replayed completely.") from None
 
+    def verification_observations(self, run_id: str, *, limit: int) -> list[dict]:
+        """Read bounded completed tool evidence from committed execution segments."""
+        observations = []
+        rows = self.connection.execute(
+            "SELECT t.data FROM tool_steps t JOIN work_execution_segments s "
+            "ON s.run_id=t.run_id AND s.id=t.segment_id WHERE t.run_id=? "
+            "AND t.status IN ('completed', 'failed') "
+            "AND COALESCE(json_extract(s.data, '$.state'), 'committed')='committed' "
+            "ORDER BY t.rowid LIMIT ?", (run_id, limit),
+        )
+        for (raw,) in rows:
+            tool = json.loads(raw)
+            observations.append({"tool": tool.get("name"), "arguments": tool.get("parsed_arguments"),
+                                 "output": tool.get("output")})
+        return observations
+
     def _portable_history(self, run_id: str) -> list[dict]:
         """Render all committed observations for replay across execution segments."""
         history = self._committed_history(run_id)
@@ -1425,7 +1441,6 @@ class WorkRunStore:
             "AND json_extract(item.value, '$.type')='message' "
             "AND (json_extract(m.outcome, '$.status')!='completed' "
             "OR json_array_length(m.outcome, '$.protocol_errors')>0 "
-            "OR length(trim(json_extract(m.outcome, '$.text')))=0 "
             "OR EXISTS (SELECT 1 FROM json_each(m.outcome, '$.output') tool "
             "WHERE json_extract(tool.value, '$.type')='function_call')) "
             "ORDER BY CAST(item.key AS INTEGER), CAST(part.key AS INTEGER)",

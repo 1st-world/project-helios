@@ -70,6 +70,8 @@ export function describeWorkRun(run = {}) {
   }
   if (['input_policy_blocked', 'context_preflight_blocked'].includes(code)) return state('Input check blocked', 'warning',
     'The estimated input exceeded the selected budget before the next model call. Review the input budget or prepare a smaller request. This is a local check, not a confirmed provider rejection.', ['limits', 'prepare-request']);
+  if (code === 'resume_evidence_changed') return neutral('Workspace evidence changed', 'info',
+    'Helios could not confirm the files or search results used by this work. Review the Workspace before preparing a new request.', ['workspace', 'prepare-request']);
   if (['authority_changed', 'conversation_changed', 'context_recovery_unavailable', 'resume_context_changed'].includes(code)) return neutral('Context changed', 'info',
     'The conversation or tool context changed. Further work stopped; this attempt is not resumed automatically. Review the current input and tool settings before preparing a new request.', ['workspace', 'prepare-request']);
   const localToolFailure = code === 'project_tool_unavailable' || code.startsWith('mcp_');

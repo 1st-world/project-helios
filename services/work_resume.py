@@ -8,14 +8,14 @@ import hashlib
 import json
 import os
 import stat
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 
 from models.app_settings import MEMORY_POLICY_FIELDS
 from services.context_budget import ContextChangedError
 from services.local_work import check_local_cancelled
 from services.project_access import (
-    ProjectAccess, ProjectReadError, final_handle_path, is_link, signature,
+    ProjectAccess, ProjectReadError, directory_identity, final_handle_path, is_link, signature,
 )
 from services.workspace_service import WorkspaceAccessError
 
@@ -27,6 +27,14 @@ _MEMORY_PLANNING_FIELDS = {
     "summary_target_tokens", "compaction_target_tokens",
     "use_saved_summaries", "generation_enabled", "background_enabled",
 }
+
+
+@dataclass(frozen=True)
+class WorkspaceCheckpoint:
+    """Keep Workspace authority separate from its changing visible entries."""
+
+    manifest: str
+    authority: str
 
 
 def _digest(value: object) -> str:
@@ -100,6 +108,13 @@ def _directory_identity(info: os.stat_result) -> tuple:
 def workspace_fingerprint(
     workspace, protected: list[Path], *, max_entries: int = WORKSPACE_MANIFEST_LIMIT,
 ) -> str:
+    """Read the original whole-manifest fingerprint for a legacy checkpoint."""
+    return workspace_checkpoint(workspace, protected, max_entries=max_entries).manifest
+
+
+def workspace_checkpoint(
+    workspace, protected: list[Path], *, max_entries: int = WORKSPACE_MANIFEST_LIMIT,
+) -> WorkspaceCheckpoint:
     """Hash an authorized metadata manifest or fail closed on changes and resource limits.
 
     Access checks read only bounded ignore-policy files; source file contents are not read.
@@ -114,7 +129,11 @@ def workspace_fingerprint(
             str(workspace.root), workspace.revision, workspace.session_id, workspace.read_options,
         )
         access = ProjectAccess(Path(workspace.root), protected, options=workspace.read_options)
+        if access.root != workspace.root:
+            raise ProjectReadError("workspace_changed")
+        root_identity = directory_identity(access.root)
         records = {}
+        rules = {}
         checked = []
         pending = [access.root]
         visited = 0
@@ -126,6 +145,9 @@ def workspace_fingerprint(
             folder_info = folder.lstat()
             directory_before = _entry_signature(folder_info)
             policy_before = access.policy_stamp(folder)
+            for policy_name, (_, digest) in policy_before[2]:
+                if digest is not None:
+                    rules[policy_name] = digest
             records[("directory", relative_folder)] = _directory_identity(folder_info)
             checked.append((folder, directory_before, False))
             for policy_path in access.policy_files(folder):
@@ -195,13 +217,21 @@ def workspace_fingerprint(
             if current != previous:
                 raise ProjectReadError("workspace_changed")
         access.check_root()
-        if binding != (str(workspace.root), workspace.revision, workspace.session_id, workspace.read_options):
+        if (binding != (str(workspace.root), workspace.revision, workspace.session_id, workspace.read_options)
+                or directory_identity(access.root) != root_identity):
             raise ProjectReadError("workspace_changed")
-        return _digest({
+        manifest = _digest({
             "version": 2, "workspace": binding[:3],
             "read_options": workspace.read_options.model_dump(),
             "entries": [[*key, value] for key, value in sorted(records.items())],
         })
+        authority = _digest({
+            "workspace": binding[:3], "root_identity": root_identity,
+            "read_options": workspace.read_options.model_dump(),
+            "protected": sorted({str(path) for path in access.protected}),
+            "rules": rules,
+        })
+        return WorkspaceCheckpoint(manifest, authority)
     except (OSError, ProjectReadError, TypeError, ValueError):
         raise ContextChangedError(
             "The Workspace could not be verified for resumption. Prepare a new request."

@@ -68,8 +68,8 @@ from services.work_run_store import (
     ACTIVE_STATES, WorkContextUnavailableError, WorkRunStore,
 )
 from services.work_resume import (
-    CONNECTION_FINGERPRINT_VERSION, connection_fingerprint,
-    selected_files_fingerprint, workspace_fingerprint,
+    CONNECTION_FINGERPRINT_VERSION, WorkspaceCheckpoint, connection_fingerprint,
+    selected_files_fingerprint, workspace_checkpoint,
 )
 from services.work_handoff import render_handoff_history
 from services.work_tool_registry import ResolvedWorkTools, WorkToolSelectionError, resolve_work_tools
@@ -89,6 +89,9 @@ from services.prompt_builder import PromptBuilder
 from services.project_access import ProjectReadError
 from services.project_context import (
     build_project_overview, describe_project_policy, validate_project_policy,
+)
+from services.project_evidence import (
+    MAX_RECHECK_PAGES, WorkspaceEvidenceChanged, require_workspace_evidence,
 )
 from services.project_exploration import (
     RESUMED_INSTRUCTIONS, ExplorationError,
@@ -1221,10 +1224,21 @@ def require_resume_authority(run: dict, conversation, workspace, saved: dict | N
     return saved
 
 
-def require_resume_workspace(workspace: WorkspaceService, saved: dict) -> None:
-    """Verify that the visible Workspace still matches the paused manifest."""
-    if workspace_fingerprint(workspace, project_protected_paths()) != saved.get("workspace_fingerprint"):
-        raise ContextChangedError("Workspace files changed while paused. Prepare a new request instead of resuming saved work.")
+def require_resume_local_inputs(
+    workspace: WorkspaceService, saved: dict, observations: list[dict],
+) -> WorkspaceCheckpoint:
+    """Verify explicit input originals and the Workspace evidence before replay or estimation."""
+    runtime = current_runtime()
+    if selected_files_fingerprint(
+        workspace, saved.get("selected_files", []),
+        max_total_bytes=saved.get("selected_files_max_bytes", runtime.attachment_service.MAX_TOTAL_BYTES),
+    ) != saved.get("selected_files_fingerprint"):
+        raise ContextChangedError("Selected Workspace files changed while paused. Prepare a new request.")
+    runtime.attachment_store.validate_originals([
+        source["attachment_id"] for source in saved.get("attachment_sources", [])
+        if source.get("source") == "upload"
+    ])
+    return require_workspace_evidence(workspace, project_protected_paths(), saved, observations)
 
 
 @router.post("/api/work-runs/{run_id}/pause")
@@ -1280,17 +1294,10 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
         ]
         operation.release_attachments = runtime.attachment_store.claim(upload_ids)
 
-        def validate_checkpoint():
-            """Recheck local input identities without opening a Provider or MCP session."""
-            require_resume_workspace(workspace, saved)
-            if selected_files_fingerprint(
-                workspace, saved.get("selected_files", []),
-                max_total_bytes=runtime.attachment_service.MAX_TOTAL_BYTES,
-            ) != saved.get("selected_files_fingerprint"):
-                raise ContextChangedError("Selected Workspace files changed while paused. Prepare a new request.")
-            runtime.attachment_store.validate_originals(upload_ids)
-
-        await until_disconnect(request, run_local, validate_checkpoint)
+        observations = runtime.work_run_store.verification_observations(run_id, limit=MAX_RECHECK_PAGES + 1)
+        verified_workspace = await until_disconnect(
+            request, run_local, require_resume_local_inputs, workspace, saved, observations,
+        )
         require_resume_authority(run, conversation, workspace, saved)
         request_messages = conversation.messages
         original_segment = runtime.work_run_store.current_segment(run_id)
@@ -1402,11 +1409,26 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
             authority()
             return active_saved["instructions"], active_saved["input_messages"]
 
+        async def verify_current_evidence():
+            """Recheck local evidence before another paid step or final answer adoption."""
+            nonlocal verified_workspace
+            latest = runtime.work_run_store.verification_observations(run_id, limit=MAX_RECHECK_PAGES + 1)
+            try:
+                verified_workspace = await run_local(
+                    require_resume_local_inputs, workspace,
+                    {**saved, "workspace_fingerprint": verified_workspace.manifest}, latest,
+                )
+            except AttachmentError as exc:
+                raise ContextChangedError(str(exc)) from exc
+            authority()
+
         async def events():
             """Stream the claimed continuation and adopt its answer exactly once."""
             claimed = False
             claimed_run = None
             completed = False
+            final_delta = None
+            recheck_evidence = saved.get("workspace_authority") is not None
             reported_assessment = None
             current_assessment = None
 
@@ -1450,6 +1472,7 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                     visual_tokens=active_saved.get("visual_tokens", 0), limits=limits,
                     protected=project_protected_paths(), resumed=True,
                     on_assessment=assess_input,
+                    recheck_before_model=verify_current_evidence if recheck_evidence else None,
                 )
                 async with aclosing(explorer.stream(profile_id)) as source:
                     async for event in source:
@@ -1461,18 +1484,26 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                         if event["type"] == "done":
                             completed = True
                             continue
+                        if event["type"] == "work_output" and "delta" in event:
+                            # A model's text is only classified as a tool update or final answer at completion.
+                            continue
+                        event["segment_id"] = explorer.segment_id
+                        if event["type"] == "delta":
+                            final_delta = event
+                            continue
                         if event["type"] == "paused":
                             operation.close()
                             event["run"] = runtime.work_run_store.public_metadata(
                                 runtime.work_run_store.get(run_id), messages=conversation.messages,
                             )
-                        event["segment_id"] = explorer.segment_id
                         yield f"data: {json.dumps(event)}\n\n"
                         if event["type"] == "paused":
                             return
-                if not completed:
+                if not completed or final_delta is None:
                     raise RuntimeError("Resumed work ended without a saved boundary.")
                 authority()
+                if recheck_evidence:
+                    await verify_current_evidence()
                 message = runtime.conversation_manager.adopt_run_reply(
                     conversation, run_id, runtime.work_run_store,
                     expected_messages=request_messages,
@@ -1482,6 +1513,7 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                     request_memory.compact_if_needed, conversation,
                     profile_id=profile_id, summary_policy=resume_memory_policy,
                 )
+                yield f"data: {json.dumps(final_delta)}\n\n"
                 yield f"data: {json.dumps({'type': 'done', 'run_id': run_id, 'created_at': message.created_at.isoformat(), 'response_metadata': response_display_metadata(run_id, conversation.id)})}\n\n"
             except (ContextChangedError, ContextBudgetExceeded, ExplorationError, ProviderFailure) as exc:
                 code = getattr(exc, "code", None) or (
@@ -1524,6 +1556,13 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
             background=background_tasks,
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+    except WorkspaceEvidenceChanged as exc:
+        if operation is not None:
+            operation.close()
+        raise HTTPException(status_code=409, detail={
+            "code": exc.code,
+            "message": f"{exc} The run is still paused. Discard it to start from the current Workspace.",
+        }) from None
     except (ContextChangedError, RecoveryError, AttachmentError) as exc:
         if operation is not None:
             operation.close()
@@ -2931,9 +2970,11 @@ async def estimate_resume_context(run: dict, conversation, workspace, profile: C
             visual_tokens = saved.get("visual_tokens", 0)
             policy = resolve_context_policy(profile.id, profile_data=profile)
 
+        observations = store.verification_observations(run_id, limit=MAX_RECHECK_PAGES + 1)
+
         def estimate():
-            """Check the paused Workspace before sizing its stored input."""
-            require_resume_workspace(workspace, saved)
+            """Check local originals before sizing the input that Resume may replay."""
+            require_resume_local_inputs(workspace, saved, observations)
             return ContextBudget.estimate(
                 instructions + active_tools.instructions + RESUMED_INSTRUCTIONS, inputs,
                 tools=active_tools.functions, visual_tokens=visual_tokens,
@@ -2946,6 +2987,8 @@ async def estimate_resume_context(run: dict, conversation, workspace, profile: C
         require_resume_authority(current, conversation, workspace, saved)
     except (ContextChangedError, WorkContextUnavailableError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except AttachmentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return {
         "scope": "resume", "pending_tool_results": pending_tools,
         "estimated_input_tokens": tokens,
@@ -3493,7 +3536,7 @@ async def prepare_chat(
     request_attachments.workspace = request_workspace
     request_budget = runtime.context_budget
     request_settings = runtime.settings_service.current
-    resume_workspace_fingerprint = None
+    resume_workspace = None
     resume_selected_fingerprint = None
     resume_selected_files = (
         payload.workspace_files + payload.attachment_files
@@ -3509,15 +3552,15 @@ async def prepare_chat(
                 "message": "Workspace exclusion rules could not be verified. Open Workspace to review the custom rules and selected exclusions before using Work tools.",
             }) from None
         try:
-            resume_workspace_fingerprint = await run_local(
-                workspace_fingerprint, request_workspace, project_protected_paths(),
+            resume_workspace = await run_local(
+                workspace_checkpoint, request_workspace, project_protected_paths(),
             )
             resume_selected_fingerprint = await run_local(
                 selected_files_fingerprint, request_workspace, resume_selected_files,
                 max_total_bytes=request_attachments.MAX_TOTAL_BYTES,
             )
         except ContextChangedError:
-            resume_workspace_fingerprint = None
+            resume_workspace = None
             logger.info("Pause is unavailable because the Workspace checkpoint could not be verified.")
     validate_selection_entries(
         payload.workspace_files + payload.attachment_files + (payload.attachment_sources or [])
@@ -3566,6 +3609,7 @@ async def prepare_chat(
         history_end = payload.regenerate_message_index
         user_prompt = source_message.content
     request_messages = conversation.messages
+    overview_hash = None
     if data:
         workspace_context, attachments = data["workspace_context"], data["attachments"]
     else:
@@ -3579,6 +3623,7 @@ async def prepare_chat(
             workspace_context = build_project_overview(
                 request_workspace, project_protected_paths(),
             )
+            overview_hash = sha256(workspace_context.encode("utf-8")).hexdigest()
             if payload.workspace_structure is not None:
                 workspace_context += "\n\n" + build_workspace_structure(
                     request_workspace, payload.workspace_structure,
@@ -3610,12 +3655,12 @@ async def prepare_chat(
                 )),
             )
             check_local_cancelled()
-            return workspace_context, attachments
+            return workspace_context, attachments, overview_hash
 
         try:
-            workspace_context, attachments = (
+            workspace_context, attachments, overview_hash = (
                 await run_local(prepare_local_inputs) if workspace_bound or payload.attachment_sources
-                else ("", PreparedAttachments())
+                else ("", PreparedAttachments(), None)
             )
         except AttachmentError as exc:
             raise HTTPException(
@@ -3951,7 +3996,9 @@ async def prepare_chat(
                             "visual_tokens": attachments.visual_tokens,
                             "attachment_sources": (saved_attachment_sources or []) + replayed_sources,
                             "message_attachment_sources": saved_attachment_sources,
-                            "workspace_fingerprint": resume_workspace_fingerprint,
+                            "workspace_fingerprint": resume_workspace.manifest,
+                            "workspace_authority": resume_workspace.authority,
+                            "workspace_overview_sha256": overview_hash if payload.workspace_structure is None else None,
                             "selected_files": resume_selected_files,
                             "selected_files_fingerprint": resume_selected_fingerprint,
                             "selected_files_max_bytes": request_attachments.MAX_TOTAL_BYTES,
@@ -3960,7 +4007,7 @@ async def prepare_chat(
                                 pinned_profile, request_memory_policy,
                                 context=work_resume_configuration(request_settings, selected_tools=active_tools),
                             ),
-                        }} if resume_workspace_fingerprint else {}),
+                        }} if resume_workspace else {}),
                     },
                 )
             start_event = {
@@ -3977,7 +4024,7 @@ async def prepare_chat(
                 start_event["work_tool_scope"] = active_tools.metadata()
                 start_event["run_id"] = run_id
                 start_event["user_index"] = source_user_index
-                start_event["pause_available"] = bool(resume_workspace_fingerprint)
+                start_event["pause_available"] = bool(resume_workspace)
                 start_event["active_elapsed_seconds"] = runtime.work_run_store.active_elapsed(run_id)
                 start_event["run"] = runtime.work_run_store.public_metadata(
                     runtime.work_run_store.get(run_id), messages=conversation.messages,

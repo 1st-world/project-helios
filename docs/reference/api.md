@@ -134,7 +134,7 @@ The API can update the next-response choice during active or paused work. Alread
 
 `POST /api/context/estimate` requires `profile_id`, `workspace_revision`, and `workspace_session_id`. Include `conversation_id` for a saved conversation. For a draft, `prompt` and `attachment_sources` are optional. The response returns `estimated_input_tokens`, `declared_model_input_limit`, and `scope` (`draft` or `resume`). Previewing can use applicable saved memory and requires no Provider call.
 
-A paused conversation uses the saved checkpoint and the requested profile. Send `paused_run_id` to require a particular checkpoint. HTTP `409` indicates a conflict, such as a stale checkpoint ID or a changed Workspace manifest. A Workspace mismatch during preview preserves the checkpoint.
+A paused conversation uses the saved checkpoint and the requested profile. Send `paused_run_id` to require a particular checkpoint. The preview checks the same Workspace evidence and explicit inputs as Resume. HTTP `409` indicates a conflict, such as a stale checkpoint ID or evidence that cannot be confirmed. A preview leaves the checkpoint intact.
 
 A same-model preview includes saved model outputs and completed tool results from the current execution segment. `pending_tool_results: true` means pending tools can add input before the next model call. A model switch estimates the first handoff call and returns `pending_tool_results: false`.
 
@@ -275,7 +275,11 @@ Request cancellation or disconnect stops work, holding the Workspace lease until
 
 `POST /api/work-runs/{run_id}/pause` accepts `{ "conversation_id": "..." }` to request a safe step boundary. After cleanup, the stream ends with `paused`; final answers end with `done`. `/resume` additionally requires `expected_conversation_version` and streams the same run through SSE. `/stop` persists explicit cancellation for active or paused runs without replacing completed results. A conversation request slot and atomic checkpoint claim prevent duplicate continuations. `/api/chat` and message edits in a paused conversation return `409 work_run_paused` while preserving the checkpoint. Conversation and work-history responses include `paused_run` independently of history pagination.
 
-Private resume input is retained in a separate `work_runs.sqlite3` table without copying connection credentials. A bounded metadata manifest checks automatic read scope and ignore policies; explicit Workspace files and upload originals are verified with SHA-256. Metadata-preserving external edits and filesystem races after verification remain possible; this is not a filesystem snapshot. Old MCP cursors are rejected as `cursor_expired` after resumption and the model is instructed to restart pagination in its new tool session.
+Private resume input is retained in a separate `work_runs.sqlite3` table without copying connection credentials. Resume verifies the folder identity and ignore rules separately from the bounded metadata manifest. Explicit Workspace files and upload originals are verified with SHA-256. Checkpoints written before scoped evidence verification still require a matching manifest.
+
+Pause saves the step boundary after checking authority and explicitly selected Workspace files. When the manifest changes, Resume rechecks the saved overview and completed tool observations within their original scope and coverage. Listing and filename search compare visible entries or matches. Text search also rereads eligible files that previously returned no matches. If the initial recheck cannot confirm the evidence, Resume returns `409 resume_evidence_changed` and retains the checkpoint. After claiming the run, the server rechecks before model calls and before adopting the answer. If a later recheck cannot confirm the evidence, the stream reports `resume_evidence_changed`. An uncommitted handoff restores the source checkpoint. Changes that preserve source file metadata and edits after a check may escape detection. Old cursors still return `cursor_expired` in the new MCP session.
+
+Resume streams progress, reasoning summaries when supported, and usage as they arrive. It sends model text for an intermediate tool step once the step is classified. The final answer is sent only after verification and adoption.
 
 ### Execution segments and model handoff
 

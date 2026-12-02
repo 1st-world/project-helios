@@ -6,7 +6,7 @@ The caller owns input consent, conversation adoption, and the Workspace lease.
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, aclosing
 from copy import deepcopy
 
@@ -17,13 +17,13 @@ from services.context_budget import ContextBudgetExceeded, ContextChangedError
 from services.context_policy import ContextPolicy
 from services.local_work import run_local
 from services.project_access import ProjectAccess, ProjectReadError
+from services.project_evidence import require_workspace_authority
 from services.project_tools import (
-    TOOL_NAMES, TOOL_PROGRESS_UNITS, tool_definitions, validate_arguments,
+    FUNCTION_PREFIX, TOOL_NAMES, TOOL_PROGRESS_UNITS, tool_definitions, validate_arguments,
 )
 from services.work_run_store import ACTIVE_STATES, WorkRunStore
-from services.work_resume import selected_files_fingerprint, workspace_fingerprint
+from services.work_resume import selected_files_fingerprint
 
-FUNCTION_PREFIX = "helios_project_"
 logger = logging.getLogger(__name__)
 EXPLORATION_INSTRUCTIONS = (
     "\n\nProject tools are enabled when relevant. "
@@ -147,6 +147,7 @@ class ProjectExplorer:
         visual_tokens: int = 0, limits: ExplorationLimits | None = None,
         protected: list | None = None,
         on_assessment: Callable[[dict], None] | None = None,
+        recheck_before_model: Callable[[], Awaitable[None]] | None = None,
         resumed: bool = False,
     ) -> None:
         """Pin one run, trusted boundaries, and callbacks that are checked before each action."""
@@ -168,6 +169,7 @@ class ProjectExplorer:
         self.policy, self.visual_tokens = policy, visual_tokens
         self.limits = limits or ExplorationLimits()
         self.on_assessment = on_assessment
+        self.recheck_before_model = recheck_before_model
         self.tools, self.tool_instructions = tools, instructions
         local_functions = {FUNCTION_PREFIX + name: name for name in TOOL_NAMES}
         self.local_tools = {
@@ -254,17 +256,15 @@ class ProjectExplorer:
             logger.error("Could not finalize work run (error_type=%s)", type(exc).__name__)
 
     async def _pause(self) -> bool:
-        """Commit a resumable boundary only after authority and local files still match."""
+        """Save a complete step boundary while the scope and explicit inputs still match."""
         if not self.store.pause_requested(self.run_id):
             return False
         self._guard()
         if self.store.current_segment(self.run_id).get("state") == "pending":
             return self.store.restore_handoff(self.run_id, reason="user_requested")
         saved = self.store.resume_context(self.run_id) or {}
-        fingerprint = await run_local(workspace_fingerprint, self.workspace, self.protected)
+        await run_local(require_workspace_authority, self.workspace, self.protected, saved)
         self._guard()
-        if fingerprint != saved.get("workspace_fingerprint"):
-            raise ContextChangedError("Workspace files changed. Prepare a new request instead of resuming saved work.")
         if await run_local(
             selected_files_fingerprint, self.workspace, saved.get("selected_files", []),
             max_total_bytes=saved.get("selected_files_max_bytes", 50_000_000),
@@ -380,6 +380,12 @@ class ProjectExplorer:
                         if paused:
                             break
                         continue
+                    if self.recheck_before_model is not None:
+                        await self.recheck_before_model()
+                        self._guard()
+                        if await self._pause():
+                            paused = True
+                            break
                     yield {"type": "work_progress", "run_id": self.run_id, "phase": "model"}
                     outcome = None
                     async with aclosing(ai.stream_response(
@@ -394,7 +400,7 @@ class ProjectExplorer:
                                 outcome = event["outcome"]
                                 final_response = (
                                     outcome.status == "completed" and not outcome.protocol_errors
-                                    and not outcome.function_calls and outcome.has_text
+                                    and not outcome.function_calls and (outcome.has_text or bool(outcome.refusal.strip()))
                                 )
                                 yield {"type": "work_output", "run_id": self.run_id,
                                        "call_id": event["call_id"], "response_id": outcome.response_id,
@@ -442,8 +448,8 @@ class ProjectExplorer:
         except ExplorationError as exc:
             self._finish("stopped" if exc.stopped else "failed", exc.code)
             raise
-        except ContextChangedError:
-            self._finish("stopped", "authority_changed")
+        except ContextChangedError as exc:
+            self._finish("stopped", getattr(exc, "code", None) or "authority_changed")
             raise
         except ContextBudgetExceeded:
             self._finish("stopped", "input_policy_blocked")
