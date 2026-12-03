@@ -1,11 +1,9 @@
 /* Render public summaries and host ordered work records independently of final answer text and input history. */
 
 import { createDisclosure } from './disclosure.js';
-import { escapeHtml, refreshIcons } from './ui.js';
+import { refreshIcons, renderMarkdown } from './ui.js';
 
-export function renderReasoningText(text) {
-  return window.DOMPurify ? DOMPurify.sanitize(marked.parse(text)) : escapeHtml(text).replace(/\n/g, '<br>');
-}
+export const renderReasoningText = renderMarkdown;
 
 export function createReasoningSummary({ open = false, work = false } = {}) {
   const el = document.createElement('details');

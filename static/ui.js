@@ -90,9 +90,28 @@ export function setRefreshBusy(button, busy, disabled = busy) {
 }
 
 export function escapeHtml(value) {
-  const div = document.createElement('div');
-  div.textContent = value;
-  return div.innerHTML;
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function renderMarkdown(text) {
+  const { marked, DOMPurify } = window;
+  if (DOMPurify?.isSupported === true && typeof DOMPurify.sanitize === 'function' && typeof marked?.parse === 'function') {
+    try {
+      const html = marked.parse(text, { async: false });
+      if (typeof html === 'string') {
+        const sanitized = DOMPurify.sanitize(html);
+        if (typeof sanitized === 'string') return sanitized;
+      }
+    } catch {
+      // Keep unrenderable output readable as escaped text.
+    }
+  }
+  return escapeHtml(text).replace(/\n/g, '<br>');
 }
 
 export function nameInText(value, fallback = '') {

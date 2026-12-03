@@ -352,7 +352,13 @@ export function createProfiles({ isGenerating, onModelContextChange = () => {}, 
         info.setAttribute('aria-label', `Edit profile: ${p.name}`);
         info.setAttribute('aria-pressed', String(p.id === state.editingProfileId));
         info.onclick = async () => { if (await canDiscardProfileChanges()) selectProfileForEditing(p); };
-        info.innerHTML = `<strong>${escapeHtml(p.name)}</strong><span class="profile-meta" title="${escapeHtml(p.endpoint)}">${escapeHtml(p.deployment)} · ${escapeHtml(p.endpoint)}</span>`;
+        const nameEl = document.createElement('strong');
+        nameEl.textContent = p.name ?? '';
+        const metaEl = document.createElement('span');
+        metaEl.className = 'profile-meta';
+        metaEl.title = p.endpoint ?? '';
+        metaEl.textContent = `${p.deployment ?? ''} · ${p.endpoint ?? ''}`;
+        info.append(nameEl, metaEl);
         const actions = document.createElement('div');
         actions.className = 'profile-actions';
         if (p.id !== state.defaultProfileId) {

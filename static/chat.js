@@ -1,6 +1,6 @@
 /* Own conversation state, render messages and request feedback, and coordinate reply streaming and regeneration. */
 
-import { $, closeMobileSidebar, escapeHtml, nameInText, refreshIcons, setStatusMessage, toast } from './ui.js';
+import { $, closeMobileSidebar, escapeHtml, nameInText, refreshIcons, renderMarkdown, setStatusMessage, toast } from './ui.js';
 import { describeContextWarning, describeRequestError } from './chat-feedback.js';
 import { describeWorkRun } from './work-run-status.js';
 import { describeAttachmentNotes } from './attachments.js';
@@ -88,27 +88,23 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     </div>
   `;
 
-  marked.use(markedHighlight.markedHighlight({
-    highlight(code, language) {
-      return language && hljs.getLanguage(language) ? hljs.highlight(code, { language }).value : hljs.highlightAuto(code).value;
-    }
-  }));
+  const { marked, markedHighlight, hljs, DOMPurify } = window;
+  if (typeof marked?.use === 'function' && typeof markedHighlight?.markedHighlight === 'function'
+      && typeof hljs?.highlightAuto === 'function' && typeof hljs.highlight === 'function' && typeof hljs.getLanguage === 'function') {
+    marked.use(markedHighlight.markedHighlight({
+      highlight(code, language) {
+        return language && hljs.getLanguage(language) ? hljs.highlight(code, { language }).value : hljs.highlightAuto(code).value;
+      }
+    }));
+  }
 
-  if (window.DOMPurify) {
+  if (DOMPurify?.isSupported === true && typeof DOMPurify.addHook === 'function') {
     DOMPurify.addHook('afterSanitizeAttributes', (node) => {
       if (node.tagName === 'A') {
         node.setAttribute('target', '_blank');
         node.setAttribute('rel', 'noopener noreferrer');
       }
     });
-  }
-
-  function renderMarkdown(text) {
-    const parsed = marked.parse(text);
-    if (window.DOMPurify) {
-      return DOMPurify.sanitize(parsed);
-    }
-    return parsed;
   }
 
   function isNearBottom(threshold = 80) {
