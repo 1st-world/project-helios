@@ -10,7 +10,10 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from openai import APIConnectionError, APIError, AsyncOpenAI, RateLimitError
+import httpx
+from openai import (
+    APIConnectionError, APIError, AsyncOpenAI, DefaultAsyncHttpxClient, RateLimitError,
+)
 
 from models.message import Message
 from models.profile import ConnectionProfile
@@ -25,6 +28,7 @@ from services.provider_errors import (
     ConnectionConfigurationError, ProviderFailure, provider_metadata,
     safe_identifier,
 )
+from services.provider_transport import ProviderHTTPTransport
 from services.response_outcome import ResponseAccumulator, ResponseOutcome
 from services.reasoning_summary import ReasoningSummaryStream
 from services.summary_usage_store import SummaryUsageStore
@@ -288,10 +292,14 @@ class AIService:
                     raise ConnectionConfigurationError("Connection profile not found.")
             else:
                 target_profile = self.profile_service.get_active_profile()
-        if not target_profile or not target_profile.is_configured:
+        if target_profile is None:
             raise ConnectionConfigurationError(
                 "No configured Azure OpenAI profile found. Please add connection details in Settings."
             )
+        try:
+            target_profile.validate_connection()
+        except ValueError as exc:
+            raise ConnectionConfigurationError(str(exc)) from None
         return target_profile
 
     def resolve_profile_id(self, profile_id: str | None = None) -> str:
@@ -315,9 +323,14 @@ class AIService:
         if cached:
             return cached["client"], target_profile
         client = AsyncOpenAI(
-            api_key=target_profile.api_key,
+            api_key=target_profile.api_key.strip(),
             base_url=base_url,
             max_retries=0,
+            http_client=DefaultAsyncHttpxClient(
+                transport=ProviderHTTPTransport(httpx.URL(base_url)),
+                follow_redirects=False,
+                trust_env=False,
+            ),
         )
         # Retain older connection clients until shutdown so edits do not abort sent requests.
         self._clients[cache_key] = {"client": client}
@@ -325,7 +338,7 @@ class AIService:
 
     @property
     def configured(self) -> bool:
-        """Return whether the active profile has all required connection details."""
+        """Return whether the active profile passes the local connection checks."""
         if not self.profile_service:
             return False
         active = self.profile_service.get_active_profile()

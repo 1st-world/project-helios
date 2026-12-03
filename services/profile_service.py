@@ -13,6 +13,7 @@ from models.app_settings import (
 from models.profile import (
     DEFAULT_LONG_CONTEXT_THRESHOLD, ConnectionProfile, LegacyInputBoundary,
     normalize_output_limit_settings, normalize_profile_context_settings,
+    validate_profile_api_key, validate_profile_endpoint,
 )
 from services.context_budget import ContextBudget
 from services.context_policy import ContextPolicy
@@ -305,6 +306,11 @@ class ProfileService:
     ) -> ConnectionProfile:
         """Create a normalized profile and select it when no active profile exists."""
         cleaned_name = name.strip() or "New Azure Profile"
+        cleaned_endpoint = validate_profile_endpoint(endpoint)
+        cleaned_key = validate_profile_api_key(api_key)
+        cleaned_deployment = deployment.strip()
+        if not cleaned_deployment:
+            raise ValueError("Deployment name must not be empty.")
         output_settings = {}
         if model_max_output_tokens is not _UNSET_OUTPUT_LIMIT:
             output_settings["model_max_output_tokens"] = model_max_output_tokens
@@ -314,9 +320,9 @@ class ProfileService:
         profile = ConnectionProfile(
             id=str(uuid4()),
             name=cleaned_name,
-            endpoint=endpoint.strip(),
-            api_key=api_key.strip(),
-            deployment=deployment.strip(),
+            endpoint=cleaned_endpoint,
+            api_key=cleaned_key,
+            deployment=cleaned_deployment,
             reasoning_summary=reasoning_summary,
             input_price_per_million=input_price_per_million,
             output_price_per_million=output_price_per_million,
@@ -385,9 +391,9 @@ class ProfileService:
         if name is not None and name.strip():
             profile.name = name.strip()
         if endpoint is not None:
-            profile.endpoint = endpoint.strip()
+            profile.endpoint = validate_profile_endpoint(endpoint)
         if api_key is not None and api_key.strip():
-            profile.api_key = api_key.strip()
+            profile.api_key = validate_profile_api_key(api_key)
         if deployment is not None and deployment.strip():
             profile.deployment = deployment.strip()
         if clear_input_price:

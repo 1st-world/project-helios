@@ -1,8 +1,12 @@
 """Represent Azure OpenAI connection settings and optional usage pricing."""
 
+import ipaddress
 import math
 from dataclasses import asdict, dataclass, field
+from urllib.parse import urlsplit
 from uuid import uuid4
+
+import httpx
 
 from models.input_budget import normalize_input_budget_settings
 
@@ -95,6 +99,69 @@ def normalize_profile_context_settings(settings: dict) -> dict:
     return changes
 
 
+def is_blocked_provider_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Apply the Provider address policy to IPv4, IPv6, and IPv4-mapped IPv6."""
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return (
+        address.is_loopback or address.is_link_local
+        or address.is_unspecified or address.is_multicast
+    )
+
+
+def validate_profile_endpoint(value: str) -> str:
+    """Validate that a profile endpoint is a safe https:// API base URL."""
+    if not isinstance(value, str):
+        raise ValueError("Endpoint URL must be a string.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Endpoint URL must not be empty.")
+    if any(
+        ord(char) <= 32 or ord(char) == 127 or char.isspace() or char in "\"'<>\\"
+        for char in cleaned
+    ):
+        raise ValueError("Endpoint URL contains invalid characters.")
+    try:
+        parsed = urlsplit(cleaned)
+        _ = parsed.port
+        hostname = httpx.URL(cleaned).raw_host.decode("ascii").lower().rstrip(".")
+    except (ValueError, httpx.InvalidURL):
+        raise ValueError("Endpoint URL must be a valid https:// URL.") from None
+    if parsed.scheme.lower() != "https":
+        raise ValueError("Endpoint URL must use https://.")
+    if (
+        not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or "?" in cleaned
+        or "#" in cleaned
+    ):
+        raise ValueError(
+            "Endpoint URL must be an https:// API base without credentials, query parameters, or fragments."
+        )
+    if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
+        raise ValueError("Endpoint URL must not target a local host.")
+    try:
+        addr = ipaddress.ip_address(hostname)
+    except ValueError:
+        return cleaned
+    if is_blocked_provider_address(addr):
+        raise ValueError("Endpoint URL must not target an address reserved for local or multicast use.")
+    return cleaned
+
+
+def validate_profile_api_key(value: str) -> str:
+    """Validate that a profile API key is non-empty printable ASCII."""
+    if not isinstance(value, str):
+        raise ValueError("API key must be a string.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("API key must not be empty.")
+    if any(ord(char) < 32 or ord(char) >= 127 for char in cleaned):
+        raise ValueError("API key contains invalid characters.")
+    return cleaned
+
+
 @dataclass
 class ConnectionProfile:
     """Hold connection credentials and optional ordinary, cache, and long-context rates."""
@@ -180,12 +247,19 @@ class ConnectionProfile:
 
     @property
     def is_configured(self) -> bool:
-        """Return whether endpoint, API key, and deployment are all populated."""
-        return bool(
-            self.endpoint.strip()
-            and self.api_key.strip()
-            and self.deployment.strip()
-        )
+        """Report whether this profile passes the local connection checks."""
+        try:
+            self.validate_connection()
+        except ValueError:
+            return False
+        return True
+
+    def validate_connection(self) -> None:
+        """Check connection settings without contacting the Provider."""
+        validate_profile_endpoint(self.endpoint)
+        validate_profile_api_key(self.api_key)
+        if not self.deployment.strip():
+            raise ValueError("Deployment name must not be empty.")
 
     def request_settings(self) -> dict:
         """Return private request settings without the display-only profile name."""

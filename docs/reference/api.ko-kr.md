@@ -22,7 +22,11 @@ Microsoft의 [v1 API와 모델 지원 안내](https://learn.microsoft.com/en-us/
 
 ## Endpoint 처리
 
-프로필의 Endpoint는 리소스 루트 또는 Foundry 프로젝트의 API 기준 주소입니다. [AIService](../../services/ai_service.py)는 앞뒤 공백과 끝의 `/`을 정리한 뒤, 경로가 `/openai/v1`으로 끝나면 이를 유지하고 그렇지 않으면 `/openai/v1/`을 붙입니다. OpenAI SDK는 그 기준 주소 아래의 `responses`로 요청합니다. 기존 `/api/projects/<project-name>` 경로를 제거하거나 호스트 루트로 바꾸지 않습니다.
+프로필의 Endpoint는 리소스 루트 또는 Foundry 프로젝트의 API 기준 주소입니다. 인증 정보, 쿼리, 프래그먼트가 없는 `https://` URL과 인쇄 가능한 ASCII 문자로 구성된 비어 있지 않은 API 키를 사용합니다. 로컬 검증을 통과하지 못한 기존 프로필은 미설정으로 표시되며 계속 편집할 수 있습니다. 프로필 저장 요청의 검증 오류에는 제출한 값을 담지 않습니다.
+
+Provider 요청은 환경 변수의 프록시 설정을 거치지 않고 검증한 주소로 HTTPS 연결을 맺습니다. 확인된 주소 중 루프백, 링크-로컬, 미지정 또는 멀티캐스트 주소가 있으면 요청을 거절합니다. TLS는 설정한 호스트 이름을 검증합니다. 클라이언트는 리다이렉트 응답을 오류로 처리합니다.
+
+[AIService](../../services/ai_service.py)는 앞뒤 공백과 끝의 `/`를 정리한 뒤, 경로가 `/openai/v1`으로 끝나면 이를 유지하고 그렇지 않으면 `/openai/v1/`을 붙입니다. OpenAI SDK는 그 기준 주소 아래의 `responses`로 요청하며, 프로젝트 Endpoint의 `/api/projects/<project-name>` 경로를 유지합니다.
 
 프로젝트 Endpoint의 조합 예시는 다음과 같습니다.
 

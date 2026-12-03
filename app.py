@@ -28,6 +28,8 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -963,6 +965,38 @@ async def profile_storage_failure(_: Request, exc: ProfileStorageError):
         "code": "profiles_storage_conflict" if conflict else "profiles_save_failed",
         "message": str(exc),
     }})
+
+
+def _validation_input_contains_api_key(value: object) -> bool:
+    """Find API key fields in validation inputs with arbitrary JSON nesting."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            if "api_key" in item:
+                return True
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+    return False
+
+
+async def validation_error_response(request: Request, exc: RequestValidationError):
+    """Keep submitted credentials out of Pydantic validation error responses."""
+    writes_profile = request.scope.get("endpoint") in (create_profile, update_profile)
+    sanitized = []
+    for error in exc.errors():
+        item = dict(error)
+        loc = item.get("loc") or ()
+        if writes_profile or "api_key" in loc or _validation_input_contains_api_key(item.get("input")):
+            item.pop("input", None)
+            item.pop("ctx", None)
+        else:
+            ctx = item.get("ctx")
+            if isinstance(ctx, dict) and isinstance(ctx.get("error"), Exception):
+                item["ctx"] = {**ctx, "error": str(ctx["error"])}
+        sanitized.append(item)
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(sanitized)})
 
 
 @router.delete("/api/profiles/{profile_id}")
@@ -4606,6 +4640,7 @@ def create_app(settings: Settings, *, maintenance: MaintenanceSession | None = N
     application.add_middleware(RuntimeMiddleware)
     application.add_middleware(LocalSecurityMiddleware)
     application.add_exception_handler(ProfileStorageError, profile_storage_failure)
+    application.add_exception_handler(RequestValidationError, validation_error_response)
     application.add_exception_handler(AttachmentError, attachment_error_response)
     application.include_router(router)
     # Serve WOFF2 consistently when the host does not register its MIME type.

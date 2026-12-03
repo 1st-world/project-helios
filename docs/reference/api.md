@@ -22,7 +22,11 @@ Microsoft's [v1 API and model support guide](https://learn.microsoft.com/en-us/a
 
 ## Endpoint handling
 
-A profile Endpoint is a resource root or Foundry project API base. [AIService](../../services/ai_service.py) trims surrounding whitespace and trailing `/` characters, retains an existing `/openai/v1` suffix, and otherwise appends `/openai/v1/`. The OpenAI SDK calls `responses` beneath that base. Existing `/api/projects/<project-name>` paths are retained rather than replaced with the host root.
+A profile Endpoint is a resource root or Foundry project API base. Use an `https://` URL with no embedded credentials, query, or fragment, and a non-empty API key made of printable ASCII. Saved profiles that fail local validation remain editable and appear as unconfigured. Validation errors on profile writes omit submitted values.
+
+Provider requests use direct HTTPS connections to checked addresses, bypassing environment proxy settings. A request is rejected if any resolved address is loopback, link-local, unspecified, or multicast. TLS verifies the configured hostname. The client treats redirect responses as errors.
+
+[AIService](../../services/ai_service.py) trims surrounding whitespace and trailing `/` characters, retains an existing `/openai/v1` suffix, and otherwise appends `/openai/v1/`. The OpenAI SDK calls `responses` beneath that base and preserves the `/api/projects/<project-name>` prefix for project endpoints.
 
 For a project endpoint:
 
