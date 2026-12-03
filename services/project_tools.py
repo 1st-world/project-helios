@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from pathlib import PurePath
 
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -171,6 +172,7 @@ def validate_result(name: str, arguments: dict, payload: dict, normalize) -> Non
                 or payload["complete"] != (payload["next_cursor"] is None)
                 or payload["order"] != ("filesystem" if name == "list_files" else "traversal")):
             raise ValueError()
+        scope_path = PurePath(scope)
         filename_query = filename_conditions(arguments, normalize) if name == "search_filename" else None
         item_schema = ITEM_SCHEMAS["list_files" if name == "search_filename" else name]
         for item in payload["items"]:
@@ -179,13 +181,13 @@ def validate_result(name: str, arguments: dict, payload: dict, normalize) -> Non
                 path = normalize(item["path"])
                 if path != item["path"] or path == ".":
                     raise ValueError()
-                if scope != "." and path != scope and not path.startswith(scope + "/"):
+                item_path = PurePath(path)
+                if not item_path.is_relative_to(scope_path):
                     raise ValueError()
-                relative = path if scope == "." else path[len(scope) + 1:]
-                if name == "list_files" and (path == scope or "/" in relative):
+                if name == "list_files" and item_path.parent != scope_path:
                     raise ValueError()
                 if filename_query is not None and (
-                    item["type"] != "file" or not matches_filename(path.rsplit("/", 1)[-1], filename_query)
+                    item["type"] != "file" or not matches_filename(item_path.name, filename_query)
                 ):
                     raise ValueError()
             if name == "search_text":

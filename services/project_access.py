@@ -23,6 +23,8 @@ RECOVERY_DIRECTORY = re.compile(
     rf"(?:{re.escape(RECOVERY_COPY_PREFIX)}[0-9a-f]{{32}}|{re.escape(RECOVERY_STAGE_PREFIX)}[0-9a-z_]+)",
     re.IGNORECASE | re.ASCII,
 )
+SQLITE_SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
+REGISTRY_STAGE_PREFIXES = (".helios-profiles-", ".helios-settings-")
 
 
 def _is_recovery_path(path: Path) -> bool:
@@ -108,10 +110,10 @@ class ProjectAccess:
             raise ProjectReadError("workspace_required") from None
         if not stat.S_ISDIR(info.st_mode) or is_link(info):
             raise ProjectReadError("workspace_required")
-        if _is_recovery_path(self.root):
+        self.protected = tuple(path.resolve() for path in protected)
+        if self._runtime(self.root) or any(part.casefold() == ".git" for part in self.root.parts):
             raise ProjectReadError("protected_path")
         self.identity = (info.st_dev, info.st_ino)
-        self.protected = tuple(path.resolve() for path in protected)
         self.options = options or WorkspaceReadOptions()
         self._policies: dict[Path, tuple[tuple | None, GitIgnoreSpec, str | None]] = {}
         self._empty_policy = GitIgnoreSpec.from_lines([])
@@ -145,15 +147,33 @@ class ProjectAccess:
         return "/".join(part for part in parts if part not in {"", "."}) or "."
 
     def _runtime(self, path: Path) -> bool:
-        """Protect runtime locations, file backups, and generated recovery directories."""
+        """Protect host stores and their backups, staging files, and sidecars."""
         if _is_recovery_path(path):
             return True
+        name = path.name.casefold()
+        parent = path.parent
+        ancestors = path.parents
+        # JSON registries stage writes by payload key even when their filenames differ.
+        registry_stage = name.endswith(".tmp") and name.startswith(REGISTRY_STAGE_PREFIXES)
         for protected in self.protected:
-            if path == protected or protected in path.parents:
+            if path == protected or protected in ancestors:
                 return True
-            if path.parent == protected.parent and path.name.startswith(protected.name + "."):
+            if parent != protected.parent:
+                continue
+            protected_name = protected.name.casefold()
+            if (registry_stage or name.startswith(protected_name + ".")
+                    or any(name == protected_name + suffix for suffix in SQLITE_SIDECAR_SUFFIXES)):
                 return True
         return False
+
+    def _canonical_path(self, path: Path) -> Path:
+        """Keep the filesystem's spelling while rejecting short aliases and redirects."""
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(self.root):
+            raise ProjectReadError("outside_workspace")
+        if resolved != path:
+            raise ProjectReadError("aliased_path")
+        return resolved
 
     def _policy(self, path: Path) -> tuple[tuple | None, GitIgnoreSpec, str | None]:
         """Load bounded UTF-8 ignore rules, failing closed on unsafe policy files."""
@@ -250,17 +270,19 @@ class ProjectAccess:
             _, custom, _ = self._policy(self.root / ".heliosignore")
             if self.options.use_gitignore:
                 self._policy(self.root / ".gitignore")
-        parts = [] if name == "." else name.split("/")
-        for index, part in enumerate(parts):
+        if name == ".":
+            return self._canonical_path(current)
+        for part in name.split("/"):
             if not policy and self.options.use_gitignore:
                 _, spec, _ = self._policy(current / ".gitignore")
                 rules.append((current, spec))
-            current = current / part
-            if self._runtime(current) or part.casefold() == ".git":
+            child = current / part
+            if self._runtime(child) or part.casefold() == ".git":
                 raise ProjectReadError("protected_path")
-            info = current.lstat()
+            info = child.lstat()
             if is_link(info) or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
                 raise ProjectReadError("linked_path")
+            current = self._canonical_path(child)
             if not policy:
                 ignored = False
                 for base, spec in rules:
@@ -270,7 +292,7 @@ class ProjectAccess:
                     match = spec.check_file(candidate)
                     if match.include is not None:
                         ignored = match.include
-                hidden = part.startswith(".") or bool(getattr(info, "st_file_attributes", 0) & 0x6)
+                hidden = current.name.startswith(".") or bool(getattr(info, "st_file_attributes", 0) & 0x6)
                 candidate = current.relative_to(self.root).as_posix()
                 if stat.S_ISDIR(info.st_mode):
                     candidate += "/"
@@ -283,12 +305,6 @@ class ProjectAccess:
                     raise ProjectReadError("ignored_path")
                 if self.options.ignore_hidden and hidden:
                     raise ProjectReadError("hidden_path")
-        resolved = current.resolve(strict=True)
-        if not resolved.is_relative_to(self.root):
-            raise ProjectReadError("outside_workspace")
-        if resolved != current:
-            # Short Windows names must not bypass long-name ignore or hidden rules.
-            raise ProjectReadError("aliased_path")
         return current
 
     def policy_stamp(self, path: Path) -> tuple:
