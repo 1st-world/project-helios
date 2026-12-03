@@ -211,15 +211,35 @@ The same-origin WebSocket at `/api/usage/changes` accepts the `revision` from `G
 
 `GET /api/usage/summaries` reads the separate summary-call store, optionally filtered by `conversation_id`. For totals that include summary calls with other call types, use `GET /api/usage` alone to avoid double-counting.
 
+## Workspace API
+
+### Scope and folder selection
+
+Create a folder-free draft with `POST /api/workspace`. For a saved conversation, fetch its current state with `GET /api/workspace?conversation_id=<id>`. Set `include_entries=false` to skip the folder listing. Use the response's `session_id` and `revision` as `workspace_session_id` and `workspace_revision` on folder changes, previews, chat, and [Workspace attachment inspections](#select-and-inspect-files). Include `conversation_id` for saved conversations. The first chat request with the draft's identity saves its Workspace binding to the conversation. Legacy requests without identifiers use a separate temporary Workspace.
+
+To check a folder before applying it, send `{"path":"<absolute folder path>"}` to `POST /api/workspace/path-check`. It returns HTTP `204` for a valid folder or HTTP `400` with a folder error.
+
+The native picker uses a same-origin `WS /api/workspace/picker/{token}` connection with a client-generated UUID. Send `{"action":"start"}` to open the picker on the host. Include `conversation_id` or `workspace_session_id` to start in the current Workspace folder. To reconnect, send `{"action":"resume"}` with the same token in the URL. Send `{"action":"cancel"}` to stop the picker. A successful selection returns `status: "selected"` and the chosen `path`.
+
+Send the scope fields and the absolute `path` to `PUT /api/workspace/root` to apply a folder. Send `"path": null` to disconnect it. You can also pass `read_options` to update the Workspace exclusions. Wait for active Workspace work to finish before changing the selection.
+
+### Preview context and files
+
+Pass the current Workspace scope fields to these local preview APIs. They run without model calls or MCP processes.
+
+| Request | Result |
+| --- | --- |
+| `POST /api/workspace/context` | Returns `context`, `revision`, and `session_id` for the bounded overview of the Workspace's direct children. |
+| `POST /api/workspace/structure` | Returns `context`, `root`, `revision`, and `session_id` for the requested structure. Use `path`, `max_depth`, `max_entries`, and `include_absolute_path` to select its scope and detail. |
+| `POST /api/read-file` | Returns `path` and UTF-8 `content` for a relative `path` using `/` separators. It applies the Workspace exclusions, protected-path rules, and current `attachment_max_text_bytes` limit. |
+
+A file preview returns HTTP `400` for an excluded or protected path, invalid UTF-8, or a file over the limit. It returns HTTP `403` on filesystem permission denial and HTTP `404` if the file is missing.
+
+Chat includes the bounded overview automatically when a Workspace is connected. In `POST /api/chat`, `workspace_structure` adds an explicitly selected structure using the same options as the structure preview. Sending `workspace_structure: null` still includes the automatic overview.
+
 ## Project exploration API
 
-### Workspace scope and previews
-
-Explicitly select read-only exploration with `work_tools: ["explore_project"]` in the development `POST /api/chat` API. For a new chat, create an independent draft with `POST /api/workspace`, then select a folder with `PUT /api/workspace/root`, passing the returned `session_id` as `workspace_session_id`. The first chat request with this identity saves the connection to its conversation. For a saved conversation, query `GET /api/workspace?conversation_id=<id>&include_entries=false` and pass `conversation_id` with its current `workspace_revision` and `workspace_session_id` to chat, folder changes, context and structure previews, file reads, and attachment inspections. A Workspace is required, and its basic project overview is automatic. Additional tool exploration remains an explicit choice. Full trees, file contents, and absolute roots are not automatically inserted into model input. The temporary Workspace used by legacy API requests without identifiers is separate from browser conversations' selections.
-
-Send `{"path":"<folder path>"}` to `POST /api/workspace/path-check` to check an existing host folder before applying it. The check returns `204` for a valid folder or `400` with a folder error. It leaves the Workspace selection unchanged.
-
-Send the same scope fields to `POST /api/workspace/context` to preview the automatic overview locally without model calls or MCP processes. Existing `workspace_structure` and `POST /api/workspace/structure` remain available for explicit additional structure requests in the development API. Their depth, entry-count, and absolute-path options apply only to that additional request; `workspace_structure: null` does not disable the basic overview. Disconnect the Workspace to chat without project context.
+Select a folder through the [Workspace API](#workspace-api) and send `work_tools: ["explore_project"]` to `POST /api/chat` to enable read-only exploration.
 
 ### Conversation tool selection
 

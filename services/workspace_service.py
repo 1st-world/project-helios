@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
+from models.app_settings import DEFAULT_APP_SETTINGS
 from models.workspace import WorkspaceReadOptions
 from services.bounded_io import read_bounded
 from services.local_work import check_local_cancelled
@@ -160,34 +161,51 @@ class WorkspaceService:
 
         return walk(root, {root})
 
-    def read_text(self, relative_path: str, *, max_bytes: int | None = None) -> str:
-        """Read an existing UTF-8 file after validating its workspace-relative path."""
-        path = self._resolve(relative_path)
-        if not path.exists() or not path.is_file():
-            raise FileNotFoundError(relative_path)
+    def read_text(
+        self,
+        relative_path: str,
+        *,
+        max_bytes: int | None = None,
+        protected: list[Path] | None = None,
+    ) -> str:
+        """Read bounded UTF-8 text with project policy checks when protected paths are supplied."""
+        limit = (
+            DEFAULT_APP_SETTINGS.attachment_max_text_bytes
+            if max_bytes is None else max_bytes
+        )
         try:
-            if max_bytes is not None:
-                with path.open("rb") as source:
-                    data = read_bounded(source, max_bytes)
-                if len(data) > max_bytes:
+            access = None
+            if protected is None:
+                path = self._resolve(relative_path)
+            else:
+                root = self.root
+                if root is None:
                     raise WorkspaceAccessError(
-                        f"Workspace text exceeds the local read limit of {max_bytes} bytes."
+                        "No workspace is selected. Select a workspace before accessing project files."
                     )
-                return (
-                    data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                access = ProjectAccess(root, protected, options=self.read_options)
+                if access.root != root:
+                    raise ProjectReadError("workspace_changed")
+                path = access.resolve(relative_path)
+            if not path.is_file():
+                raise FileNotFoundError(relative_path)
+            with (access.open_file(path) if access is not None else path.open("rb")) as source:
+                data = read_bounded(source, limit)
+            if len(data) > limit:
+                raise WorkspaceAccessError(
+                    f"Workspace text exceeds the local read limit of {limit} bytes."
                 )
-            parts: list[str] = []
-            with path.open("r", encoding="utf-8") as source:
-                while True:
-                    check_local_cancelled()
-                    text = source.read(64 * 1024)
-                    check_local_cancelled()
-                    if not text:
-                        break
-                    parts.append(text)
-            return "".join(parts)
-        except PermissionError:
-            raise
+            return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        except NotADirectoryError as exc:
+            raise FileNotFoundError(relative_path) from exc
+        except ProjectReadError as exc:
+            raise WorkspaceAccessError(
+                f"Workspace path cannot be read ({exc.code})."
+            ) from None
+        except UnicodeEncodeError:
+            raise WorkspaceAccessError(
+                "Workspace path cannot be read (invalid_project_path)."
+            ) from None
         except UnicodeDecodeError as exc:
             raise WorkspaceAccessError(
                 "File is not valid UTF-8 text."

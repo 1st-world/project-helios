@@ -2433,6 +2433,8 @@ async def read_file(payload: ReadFileRequest, request: Request = None):
     try:
         content = await until_disconnect(
             request, run_local, workspace.read_text, payload.path,
+            protected=project_protected_paths(),
+            max_bytes=current_runtime().attachment_service.MAX_TEXT_BYTES,
         )
         require_workspace_root(workspace.root, workspace.revision, live_workspace)
         return {
@@ -2443,11 +2445,11 @@ async def read_file(payload: ReadFileRequest, request: Request = None):
         raise HTTPException(status_code=404, detail="File not found.")
     except PermissionError:
         logger.warning(
-            "Permission denied reading workspace file: %s", payload.path
+            "Permission denied reading workspace file: %r", payload.path
         )
         raise HTTPException(status_code=403, detail="Permission denied.")
     except WorkspaceAccessError as exc:
-        logger.warning("Workspace access rejected: %s", payload.path)
+        logger.warning("Workspace access rejected: %r", payload.path)
         raise HTTPException(status_code=400, detail=str(exc))
     except HTTPException:
         raise

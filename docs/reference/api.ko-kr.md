@@ -211,15 +211,35 @@ Storage의 네이티브 폴더 선택은 `/api/storage/recovery/picker/{token}`�
 
 `GET /api/usage/summaries`는 별도 요약 호출 저장소를 조회하며 `conversation_id`로 필터링할 수 있습니다. 다른 호출과 요약 호출을 함께 집계할 때는 중복 합산을 피할 수 있도록 `GET /api/usage`만 사용합니다.
 
+## Workspace API
+
+### 범위와 폴더 선택
+
+`POST /api/workspace`로 폴더가 연결되지 않은 초안을 만듭니다. 저장된 대화의 현재 상태는 `GET /api/workspace?conversation_id=<id>`로 조회합니다. `include_entries=false`를 보내면 폴더 목록은 조회하지 않습니다. 응답의 `session_id`와 `revision`을 각각 `workspace_session_id`와 `workspace_revision`으로 폴더 변경, 미리보기, 채팅, [Workspace 첨부 검사](#파일-선택과-검사)에 보냅니다. 저장된 대화에는 `conversation_id`도 보냅니다. 초안의 식별자를 첫 채팅에 보내면 Workspace 연결을 대화에 저장합니다. 식별자를 생략하는 기존 요청은 별도의 임시 Workspace를 사용합니다.
+
+폴더를 적용하기 전에 `POST /api/workspace/path-check`에 `{"path":"<폴더 절대 경로>"}`를 보내 확인할 수 있습니다. 유효한 폴더에는 HTTP `204`를, 경로에 문제가 있으면 오류와 함께 HTTP `400`을 반환합니다.
+
+네이티브 폴더 선택은 클라이언트가 생성한 UUID로 동일 출처의 `WS /api/workspace/picker/{token}`에 연결합니다. `{"action":"start"}`로 Helios가 실행 중인 컴퓨터의 선택창을 엽니다. 현재 Workspace에서 시작하려면 `conversation_id` 또는 `workspace_session_id`를 함께 보냅니다. 같은 토큰으로 다시 연결한 뒤 `{"action":"resume"}`을 보내거나, `{"action":"cancel"}`로 선택을 중지할 수 있습니다. 폴더를 고르면 `status: "selected"`와 선택한 `path`를 반환합니다.
+
+`PUT /api/workspace/root`에 범위 필드와 절대 경로 `path`를 보내 폴더를 적용합니다. `"path": null`을 보내면 연결을 해제합니다. `read_options`로 Workspace 제외 옵션도 갱신할 수 있습니다. 진행 중인 Workspace 작업이 끝난 뒤에 폴더를 변경합니다.
+
+### 문맥과 파일 미리보기
+
+다음 미리보기 API에 현재 Workspace 범위 필드를 보냅니다. 모델이나 MCP 프로세스를 호출하지 않고 로컬에서 실행합니다.
+
+| 요청 | 결과 |
+| --- | --- |
+| `POST /api/workspace/context` | Workspace 바로 아래 항목의 제한된 개요를 `context`, `revision`, `session_id`로 반환합니다. |
+| `POST /api/workspace/structure` | 지정한 폴더 구조를 `context`, `root`, `revision`, `session_id`로 반환합니다. `path`, `max_depth`, `max_entries`, `include_absolute_path`로 범위와 상세 수준을 선택합니다. |
+| `POST /api/read-file` | `/`로 구분한 상대 경로 `path`를 받아 `path`와 UTF-8 `content`를 반환합니다. Workspace 제외 규칙과 보호 경로 정책, 현재 `attachment_max_text_bytes` 한도를 적용합니다. |
+
+파일 미리보기는 제외 또는 보호 경로, 잘못된 UTF-8, 한도를 초과한 파일에 HTTP `400`을 반환합니다. 파일 시스템 권한이 없으면 HTTP `403`을, 파일이 없으면 HTTP `404`를 반환합니다.
+
+Workspace가 연결되면 채팅에 제한된 개요가 자동으로 들어갑니다. `POST /api/chat`의 `workspace_structure`로 구조 미리보기와 같은 옵션을 지정해 폴더 구조를 추가할 수 있습니다. `workspace_structure: null`을 보내도 자동 개요는 포함됩니다.
+
 ## 프로젝트 탐색 API
 
-### Workspace 범위와 미리보기
-
-개발용 `POST /api/chat`의 `work_tools: ["explore_project"]`로 읽기 탐색을 명시적으로 선택합니다. 새 대화는 `POST /api/workspace`로 독립된 초안을 만들고, 반환된 `session_id`를 `workspace_session_id`로 전달해 `PUT /api/workspace/root`에서 폴더를 선택합니다. 첫 채팅에서 같은 식별자를 보내면 연결을 대화에 저장합니다. 저장된 대화는 `GET /api/workspace?conversation_id=<id>&include_entries=false`로 조회하고, 채팅·폴더 변경·문맥 및 구조 미리보기·파일 읽기·첨부 검사에 `conversation_id`와 현재 `workspace_revision`·`workspace_session_id`를 함께 보냅니다. Workspace가 필요하며 기본 프로젝트 개요는 자동 적용됩니다. 추가 도구 탐색은 별도 선택입니다. 전체 tree나 파일 본문·절대 root를 자동으로 넣지 않습니다. 식별자를 생략하는 기존 API의 임시 Workspace는 브라우저 대화의 선택과 분리됩니다.
-
-`POST /api/workspace/path-check`에 `{"path":"<폴더 경로>"}`를 보내면 연결을 적용하기 전에 Helios가 실행 중인 컴퓨터의 폴더를 확인합니다. 유효한 폴더에는 `204`를, 경로에 문제가 있으면 오류와 함께 `400`을 반환합니다. Workspace 선택은 유지됩니다.
-
-`POST /api/workspace/context`에 같은 범위 필드를 보내면 자동 개요를 로컬에서 미리 봅니다. 모델 호출이나 MCP 프로세스는 시작하지 않습니다. 기존 `workspace_structure`와 `POST /api/workspace/structure`는 개발용 명시적 추가 구조 요청으로 유지합니다. 깊이·항목 수·절대 경로 옵션은 이 추가 요청에만 적용되며, `workspace_structure: null`은 기본 개요를 끄지 않습니다. 프로젝트 문맥 없이 대화하려면 Workspace 연결을 해제합니다.
+[Workspace API](#workspace-api)로 폴더를 선택한 뒤 `POST /api/chat`에 `work_tools: ["explore_project"]`를 보내 읽기 전용 탐색을 활성화합니다.
 
 ### 대화별 도구 선택
 
