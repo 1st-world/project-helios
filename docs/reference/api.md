@@ -76,7 +76,7 @@ An unavailable or unsupported manifest returns `attachment_storage_unavailable`.
 
 ### Run a basic check
 
-`GET /api/storage/diagnostics` checks the configured settings, profiles, transcripts, and individual SQLite databases. It reads the inspected stores without changing them and saves the resulting report separately. Databases with journal sidecars or WAL mode are deferred. A second basic check requested while one is running receives HTTP `409` with `detail.code: "storage_check_in_progress"`.
+Send `POST /api/storage/diagnostics` with an empty body to check the configured settings, profiles, transcripts, and individual SQLite databases. It reads the inspected stores without changing them and saves the resulting report separately. Databases with journal sidecars or WAL mode are deferred. A second basic check requested while one is running receives HTTP `409` with `detail.code: "storage_check_in_progress"`.
 
 The response includes the report, `id`, `finished_at`, and `saved`. If saving fails, `saved` is false and the response still contains the new report.
 

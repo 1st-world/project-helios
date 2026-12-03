@@ -1,6 +1,7 @@
 """Serve the Helios web client and API, connecting application services and managing their lifecycle."""
 
 import asyncio
+import ipaddress
 import json
 import logging
 import mimetypes
@@ -139,6 +140,145 @@ if __name__ == "__main__":
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+WEBSOCKET_ORIGIN_SCHEMES = {"ws": "http", "wss": "https"}
+ORIGIN_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _is_ip_literal(hostname: str) -> bool:
+    """Return whether a hostname is a literal IPv4 or IPv6 address."""
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return False
+
+
+def _parse_host_header(value: str) -> tuple[str, int | None] | None:
+    """Parse a Host header into a normalized hostname and optional port."""
+    cleaned = value.strip()
+    if not cleaned or any(ord(char) <= 32 or ord(char) == 127 for char in cleaned):
+        return None
+    try:
+        parsed = urlsplit(f"http://{cleaned}")
+        port = parsed.port
+    except ValueError:
+        return None
+    if (not parsed.hostname or parsed.username is not None or parsed.password is not None
+            or parsed.path or parsed.query or parsed.fragment):
+        return None
+    return parsed.hostname.lower(), port
+
+
+def _host_allowed(hostname: str, server: tuple | None) -> bool:
+    """Check whether the requested Host matches the server's loopback or bound host."""
+    server_host = server[0].strip("[]").lower() if server and server[0] else ""
+    if not server_host or server_host in LOOPBACK_HOSTS:
+        return hostname in LOOPBACK_HOSTS
+    if server_host in {"0.0.0.0", "::"}:
+        return hostname in LOOPBACK_HOSTS or _is_ip_literal(hostname)
+    return hostname == server_host
+
+
+def _origin_matches_host(
+    origin: str, expected_host: tuple[str, int | None] | None, request_scheme: str,
+) -> bool:
+    """Compare the scheme, hostname, and effective port of the request and Origin."""
+    expected_scheme = WEBSOCKET_ORIGIN_SCHEMES.get(request_scheme, request_scheme)
+    default_port = ORIGIN_DEFAULT_PORTS.get(expected_scheme)
+    if expected_host is None or default_port is None:
+        return False
+    try:
+        parsed = urlsplit(origin.strip())
+    except ValueError:
+        return False
+    if (
+        parsed.scheme != expected_scheme
+        or parsed.path != ""
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    origin_host = _parse_host_header(parsed.netloc)
+    if origin_host is None:
+        return False
+    hostname, port = expected_host
+    origin_hostname, origin_port = origin_host
+    origin_port = origin_port if origin_port is not None else default_port
+    port = port if port is not None else default_port
+    return (origin_hostname, origin_port) == (hostname, port)
+
+
+def _websocket_origin_matches_host(websocket: WebSocket) -> bool:
+    """Require a same-origin header before accepting a browser WebSocket."""
+    host = _parse_host_header(websocket.headers.get("host", ""))
+    return _origin_matches_host(
+        websocket.headers.get("origin", ""), host, websocket.scope.get("scheme", "ws"),
+    )
+
+
+class LocalSecurityMiddleware:
+    """Reject DNS-rebinding Host headers and cross-origin mutating or socket requests."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        """Wrap the ASGI application."""
+        self.app = app
+
+    @staticmethod
+    async def _reject(
+        scope: Scope, receive: Receive, send: Send, detail: str,
+    ) -> None:
+        """Reject disallowed HTTP requests with 403 or close disallowed WebSockets."""
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        await JSONResponse({"detail": detail}, status_code=403)(scope, receive, send)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Validate Host, Origin, and Sec-Fetch-Site before dispatching requests."""
+        scope_type = scope["type"]
+        if scope_type not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+        headers = scope.get("headers") or ()
+        host_headers = [
+            value.decode("latin-1") for key, value in headers if key.lower() == b"host"
+        ]
+        origin_headers = [
+            value.decode("latin-1") for key, value in headers if key.lower() == b"origin"
+        ]
+        fetch_sites = [
+            value.decode("latin-1").strip().lower()
+            for key, value in headers if key.lower() == b"sec-fetch-site"
+        ]
+        if len(host_headers) > 1:
+            await self._reject(scope, receive, send, "Invalid Host header.")
+            return
+        parsed_host: tuple[str, int | None] | None = None
+        if len(host_headers) == 1:
+            parsed_host = _parse_host_header(host_headers[0])
+            if parsed_host is None or not _host_allowed(parsed_host[0], scope.get("server")):
+                await self._reject(scope, receive, send, "Host header is not allowed.")
+                return
+        check_origin = (
+            scope_type == "websocket"
+            or scope.get("method", "GET").upper() not in SAFE_HTTP_METHODS
+        )
+        if check_origin:
+            if any(site not in {"same-origin", "none"} for site in fetch_sites):
+                await self._reject(scope, receive, send, "Cross-origin request rejected.")
+                return
+            if origin_headers and (
+                len(origin_headers) != 1
+                or not _origin_matches_host(
+                    origin_headers[0], parsed_host, scope.get("scheme", "http"),
+                )
+            ):
+                await self._reject(scope, receive, send, "Cross-origin request rejected.")
+                return
+        await self.app(scope, receive, send)
+
 
 class RuntimeMiddleware:
     """Bind a request and its streaming or background work to the owning app."""
@@ -238,8 +378,7 @@ async def call_usage_changes(
 ):
     """Notify a same-origin browser when recorded usage changes over one connection."""
     runtime = current_runtime()
-    origin = websocket.headers.get("origin", "")
-    if urlsplit(origin).netloc != websocket.headers.get("host"):
+    if not _websocket_origin_matches_host(websocket):
         await websocket.close(code=1008)
         return
     await websocket.accept()
@@ -995,8 +1134,7 @@ async def get_conversation(conversation_id: str):
 async def conversation_memory_updates(websocket: WebSocket, conversation_id: str):
     """Send background summary status for one conversation to a same-origin viewer."""
     runtime = current_runtime()
-    origin = websocket.headers.get("origin", "")
-    if urlsplit(origin).netloc != websocket.headers.get("host"):
+    if not _websocket_origin_matches_host(websocket):
         await websocket.close(code=1008)
         return
     await websocket.accept()
@@ -2206,9 +2344,7 @@ async def relay_native_picker(
     label: str, connection_error: str, *, workspace_scoped: bool = True,
 ):
     """Relay same-origin picker sessions with optional Workspace directory context."""
-    # Reject cross-origin pages before allowing access to native dialogs.
-    origin = websocket.headers.get("origin", "")
-    if urlsplit(origin).netloc != websocket.headers.get("host"):
+    if not _websocket_origin_matches_host(websocket):
         await websocket.close(code=1008)
         return
     await websocket.accept()
@@ -2519,7 +2655,7 @@ async def storage_usage(request: Request):
     return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
 
-@router.get("/api/storage/diagnostics")
+@router.post("/api/storage/diagnostics")
 async def storage_diagnostics(request: Request):
     """Check the configured stores and save a separate copy of the resulting report."""
     runtime = current_runtime()
@@ -4466,6 +4602,7 @@ def create_app(settings: Settings, *, maintenance: MaintenanceSession | None = N
     application.state.settings = settings
     application.state.storage_maintenance = maintenance
     application.add_middleware(RuntimeMiddleware)
+    application.add_middleware(LocalSecurityMiddleware)
     application.add_exception_handler(ProfileStorageError, profile_storage_failure)
     application.add_exception_handler(AttachmentError, attachment_error_response)
     application.include_router(router)

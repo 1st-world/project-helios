@@ -155,7 +155,7 @@ export function initializeStorageDiagnostics(dialog) {
     renderChecks();
 
     try {
-      const response = await fetch('/api/storage/diagnostics', { cache: 'no-store', signal: controller.signal });
+      const response = await fetch('/api/storage/diagnostics', { method: 'POST', cache: 'no-store', signal: controller.signal });
       if (current !== controller) return;
       if (response.status === 409) {
         basicNotice = ['A storage check is already running. Try again shortly.', 'warning'];
