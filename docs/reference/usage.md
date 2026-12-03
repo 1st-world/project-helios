@@ -180,7 +180,7 @@ When memory covers a message, later requests that use that summary carry the fac
 
 Use **Use in next message** to send an earlier file explicitly, for example after summarization or to include an image or PDF. Helios opens **Attach files** with the same copy and keeps files already selected for the next message. You can add new files and check the combined selection. Editing and regenerating a sent message use its saved attachments and keep the next-message selection separate. If a saved copy is unavailable, you can attach the original again in a new message.
 
-Copies still referenced by saved messages, open drafts, or active or paused work are protected from removal in **Storage cleanup**. Sending the same copy again links both messages to that copy.
+In **Storage cleanup**, you can remove an unreferenced copy during its upload grace period. Saved messages, open drafts, and active or paused work protect the copies they reference. Sending the same copy again links both messages to that copy.
 
 Workspace path references in older conversations still point to the original Workspace connection. If that connection is unavailable or changed, the attachment is marked **Unavailable**. To use the file in a new message, choose it through **Add files**.
 

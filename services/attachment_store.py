@@ -269,13 +269,15 @@ class AttachmentStore:
                 if released:
                     return
                 released = True
+                idle = False
                 for identity in identities:
                     self._busy[identity] -= 1
                     if not self._busy[identity]:
                         del self._busy[identity]
                         self._released.add(identity)
-                if identities:
-                    self._changed(identities)
+                        idle = True
+                if idle:
+                    self._changed()
 
         return release
 
@@ -376,8 +378,6 @@ class AttachmentStore:
                 return {**metadata, "state": "protected", "reason": "in_use"}
         except AttachmentReferencesUnavailableError:
             return {**metadata, "state": "unavailable", "reason": "references_unavailable"}
-        if not row["deleted"] and row["unclaimed_until"] > time():
-            return {**metadata, "state": "protected", "reason": "upload_grace_period"}
         return {**metadata, "state": "available", "revision": file["revision"]}
 
     def review_cleanup(self, offset: int, limit: int) -> dict:
@@ -492,7 +492,7 @@ class AttachmentStore:
             yield tuple(ordered[start:start + 500])
 
     def _make_eligible(self, db: sqlite3.Connection, identities: set[str]) -> None:
-        """Persist release intent in the same transaction as its owning draft change."""
+        """Persist the end of the grace period for released or expired copies."""
         for batch in self._batches(identities):
             placeholders = ",".join("?" for _ in batch)
             db.execute(
@@ -501,7 +501,11 @@ class AttachmentStore:
             )
 
     def collect(self, candidates: set[str] | None = None) -> list[str]:
-        """Collect affected or newly expired copies; reconcile all eligible records only once."""
+        """Check expired, released, and explicitly eligible copies for unused originals.
+
+        Args:
+            candidates: Copy IDs whose provisional grace may end before its deadline.
+        """
         with self._lock:
             if not self.root.exists():
                 self._released.clear()
@@ -509,29 +513,31 @@ class AttachmentStore:
                 return []
             self._initialize()
             now = time()
-            pending = {str(UUID(identity)) for identity in (candidates or set()) | self._released}
+            eligible = {str(UUID(identity)) for identity in (candidates or ())}
             with closing(sqlite3.connect(self.root / "manifest.sqlite3")) as db:
-                pending.update(row[0] for row in db.execute(
+                eligible.update(row[0] for row in db.execute(
                     "SELECT attachment_id FROM attachment_drafts WHERE expires_at<=?", (now,),
                 ))
-                pending.update(row[0] for row in db.execute(
+                eligible.update(row[0] for row in db.execute(
                     "SELECT id FROM uploads WHERE deleted=0 "
                     "AND unclaimed_until>0 AND unclaimed_until<=?", (now,),
                 ))
+                # A request lease ending can unblock deletion without ending upload grace.
+                pending = eligible | self._released
                 if not self._reconciled:
                     pending.update(row[0] for row in db.execute(
                         "SELECT id FROM uploads WHERE deleted=0 AND unclaimed_until=0",
                     ))
                 db.execute("DELETE FROM attachment_drafts WHERE expires_at<=?", (now,))
-                self._make_eligible(db, pending)
+                self._make_eligible(db, eligible)
                 db.commit()
-                # Persist release intent before ownership verification can defer deletion.
+                # Retain rechecks if ownership verification defers deletion.
                 self._released.update(pending)
                 identities = set()
                 for batch in self._batches(pending):
                     placeholders = ",".join("?" for _ in batch)
                     rows = db.execute(
-                        "SELECT id FROM uploads WHERE deleted=0 "
+                        "SELECT id FROM uploads WHERE deleted=0 AND unclaimed_until=0 "
                         f"AND id IN ({placeholders}) AND NOT EXISTS ("
                         "SELECT 1 FROM attachment_drafts "
                         "WHERE attachment_id=uploads.id AND expires_at>?)",
@@ -557,11 +563,11 @@ class AttachmentStore:
     def next_cleanup_delay(self) -> float | None:
         """Combine persisted wall-clock expiries and monotonic retries as a wait duration."""
         with self._lock:
+            if self._released:
+                return 0
             if not self.root.exists():
                 return None
             self._initialize()
-            if self._released:
-                return 0
             with closing(sqlite3.connect(self.root / "manifest.sqlite3")) as db:
                 deadlines = [
                     db.execute(

@@ -74,7 +74,7 @@ Microsoft의 [Foundry REST 참조](https://learn.microsoft.com/en-us/rest/api/mi
 
 `GET /api/storage/attachments`는 첨부 저장소에 실제 파일이 있고 매니페스트에 등록된 사본을 조회합니다. 결과에는 `items`, `total`, `next_offset`이 들어갑니다. `offset`(기본값 `0`)과 `limit`(기본값 `50`, 최댓값 `100`)을 사용하면 오래된 순서로 조회할 수 있습니다. 항목마다 `attachment_id`, 표시 파일명, `created_at`, `state`를 제공합니다. 파일 크기를 확인할 수 있으면 `size_bytes`가, 삭제할 수 있으면 `revision`이 들어갑니다. 보호되거나 검증할 수 없는 항목에는 `reason`이 포함됩니다. 삭제를 기록한 뒤에도 파일이 남아 있으면 `pending_removal: true`로 표시합니다.
 
-`X-Helios-Maintenance: remove-attachment-copies` 헤더와 `{"items":[{"attachment_id":"<업로드 UUID>","revision":"<확인한 revision>"}]}` 본문을 붙여 `POST /api/storage/attachments/remove`를 보냅니다. 두 API 모두 루프백에서 보내고 호스트는 `localhost` 또는 `127.0.0.1`이어야 합니다. 한 번에 서로 다른 사본을 최대 100개까지 지정할 수 있습니다. 삭제 직전에 저장소, 파일 변경 여부, 현재 참조, 선택에 아직 등록되지 않은 업로드의 유예 기간을 다시 확인합니다. 사본별 결과는 `removed`, `missing`, `changed`, `protected`, `unavailable`, `failed`, `pending_removal` 중 하나입니다. `pending_removal`은 매니페스트에 삭제를 기록했으며 기존 정리 기능이 실제 파일 삭제를 재시도한다는 뜻입니다.
+`X-Helios-Maintenance: remove-attachment-copies` 헤더와 `{"items":[{"attachment_id":"<업로드 UUID>","revision":"<확인한 revision>"}]}` 본문을 붙여 `POST /api/storage/attachments/remove`를 보냅니다. 두 API 모두 루프백에서 보내고 호스트는 `localhost` 또는 `127.0.0.1`이어야 합니다. 한 번에 서로 다른 사본을 최대 100개까지 지정할 수 있습니다. 삭제 직전에 저장소, 파일 변경 여부, 현재 참조를 다시 확인합니다. 참조가 없는 사본은 업로드 유예 기간에도 삭제할 수 있습니다. 사본별 결과는 `removed`, `missing`, `changed`, `protected`, `unavailable`, `failed`, `pending_removal` 중 하나입니다. `pending_removal`은 매니페스트에 삭제를 기록했으며 기존 정리 기능이 실제 파일 삭제를 재시도한다는 뜻입니다.
 
 매니페스트를 안전하게 읽을 수 없거나 지원하지 않는 형식이면 `attachment_storage_unavailable`을 반환합니다. 대기 중인 관리형 유지보수 작업이 있으면 삭제 요청에 HTTP `409`를 반환합니다.
 
@@ -353,7 +353,7 @@ Workspace 참조는 `{"source":"workspace","path":"notes.txt"}`이며 검사 결
 
 `GET /api/attachments/uploads`는 보존 중인 사본 목록과 존재 여부를 반환합니다. `GET /api/attachments/uploads/{id}`는 사용할 수 있는 사본의 메타데이터를 반환합니다.
 
-API 클라이언트도 작성 중인 선택을 보존하려면 `PUT /api/attachments/drafts/{UUID}`에 `{"attachment_ids":["<upload UUID>"]}`를 보내고 24시간 이내에 갱신합니다. 빈 목록은 해당 초안의 참조를 해제합니다. 선택적인 `released_attachment_ids`는 최초 등록이 서버에 도달하지 않은 제거 사본도 해제하며, 다른 소유자나 유지할 선택의 참조는 보호합니다. 참조 없는 새 업로드에는 24시간의 유예가 있습니다. 해제된 사본은 더 이상 사용하지 않으면 백그라운드에서 정리합니다. 초안 갱신 응답으로 해제 상태가 저장되었는지 확인할 수 있으며, 파일 삭제는 별도로 진행됩니다.
+API 클라이언트도 작성 중인 선택을 보존하려면 `PUT /api/attachments/drafts/{UUID}`에 `{"attachment_ids":["<upload UUID>"]}`를 보내고 24시간 이내에 갱신합니다. 빈 목록은 해당 초안의 참조를 해제합니다. 선택적인 `released_attachment_ids`는 최초 등록이 서버에 도달하지 않은 제거 사본도 해제하며, 다른 소유자나 유지할 선택의 참조는 보호합니다. 참조 없는 새 업로드는 자동 정리 전에 24시간의 유예를 받습니다. 해제된 사본은 더 이상 사용하지 않으면 백그라운드에서 정리합니다. 초안 갱신 응답으로 해제 상태가 저장되었는지 확인할 수 있으며, 파일 삭제는 별도로 진행됩니다.
 
 `DELETE /api/attachments/uploads/{id}`는 참조 없는 사본만 명시적으로 삭제합니다. 대화·초안·요청·유효한 재시도에서 사용 중이면 `409`, 삭제·유실된 ID를 읽으면 `410`을 반환합니다. UI에는 재사용 보관 목록이 없습니다.
 

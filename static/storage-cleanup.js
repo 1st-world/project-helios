@@ -47,7 +47,6 @@ const stateNotes = new Map(Object.entries({
   work_run_in_progress: 'A work run is in progress.',
   work_status_unavailable: 'Helios could not verify the work status.',
   in_use: 'Referenced by a conversation or a draft.',
-  upload_grace_period: 'Recently uploaded. Helios is allowing time for it to be used.',
   references_unavailable: 'Helios could not verify attachment references.',
   metadata_unavailable: 'Helios could not verify the stored file details.',
   copy_missing: 'The saved copy is missing.',
