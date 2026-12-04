@@ -7,13 +7,16 @@ import base64
 import hashlib
 import json
 import warnings
+import zlib
 from collections.abc import Generator
 from contextlib import closing
 from dataclasses import dataclass, field
 from io import BytesIO
 from math import ceil
 from pathlib import Path
-from zipfile import BadZipFile, ZipFile
+from typing import BinaryIO
+from xml.parsers.expat import ExpatError, ParserCreate
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 from PIL import Image
 from pypdf import PdfReader
@@ -28,6 +31,10 @@ from services.attachment_xlsx import spreadsheet_sections
 from services.bounded_io import read_bounded
 from services.local_work import check_local_cancelled
 from services.workspace_service import WorkspaceAccessError, WorkspaceService
+
+
+class _XmlRootFound(Exception):
+    """Stop the XML preflight when parsing reaches the document element."""
 
 
 @dataclass
@@ -502,7 +509,7 @@ class AttachmentService:
         return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
     def _validate_zip(self, path: str, data: bytes) -> None:
-        """Reject encrypted or oversized Office containers before invoking their parsers."""
+        """Check Office ZIP limits, integrity, and XML prologs before format-specific parsing."""
         if data.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
             raise AttachmentError(
                 "attachment_encrypted",
@@ -530,9 +537,59 @@ class AttachmentService:
                         "Encrypted documents are not supported.",
                         path,
                     )
-        except BadZipFile as exc:
+                if any(member.compress_type not in {ZIP_STORED, ZIP_DEFLATED} for member in members):
+                    raise AttachmentError(
+                        "attachment_invalid",
+                        "Office documents must use stored ZIP entries or Deflate compression.",
+                        path,
+                    )
+                for member in members:
+                    check_local_cancelled()
+                    with archive.open(member) as entry:
+                        self._validate_office_part(path, member, entry)
+        except (BadZipFile, EOFError, ExpatError, LookupError, NotImplementedError, zlib.error) as exc:
             raise AttachmentError(
                 "attachment_invalid",
                 "File is not a valid Office document.",
                 path,
             ) from exc
+
+    @staticmethod
+    def _validate_office_part(path: str, member: ZipInfo, entry: BinaryIO) -> None:
+        """Drain one ZIP entry and reject DTDs before parsing past the XML prolog."""
+        def reject_doctype(*_details):
+            """Reject a document type declaration as soon as its opening is parsed."""
+            raise AttachmentError(
+                "attachment_invalid", "XML document type declarations are not supported.", path,
+            )
+
+        def stop_at_root(_name, _attributes):
+            """Stop before parsing the document body, where a DTD cannot occur."""
+            raise _XmlRootFound
+
+        declared_xml = member.filename.lower().endswith((".xml", ".rels", ".vml"))
+        parser = ParserCreate()
+        parser.StartDoctypeDeclHandler = reject_doctype
+        parser.StartElementHandler = stop_at_root
+        bytes_read = 0
+        while True:
+            check_local_cancelled()
+            chunk = entry.read(65536)
+            if not chunk:
+                break
+            bytes_read += len(chunk)
+            if parser is None:
+                continue
+            try:
+                parser.Parse(chunk, False)
+            except _XmlRootFound:
+                parser = None
+            except ExpatError:
+                if declared_xml:
+                    raise
+                # Parts without a known XML extension can contain binary data.
+                parser = None
+        if bytes_read != member.file_size:
+            raise BadZipFile("ZIP entry did not match its declared size.")
+        if parser is not None and declared_xml:
+            parser.Parse(b"", True)
