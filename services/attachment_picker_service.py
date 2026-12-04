@@ -1,4 +1,4 @@
-"""Import only native-picker-selected host files as validated attachment copies.
+"""Import files selected in the native file picker as validated attachment copies.
 
 Reuse folder-picker process ownership while keeping selected host paths off the wire.
 """

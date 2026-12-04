@@ -1,4 +1,4 @@
-"""Project saved references for read-only checks across Helios stores.
+"""Compare references across saved conversations, work runs, usage, and attachments.
 
 Readers accept validated SQLite snapshots and retain only the metadata needed for comparison.
 """

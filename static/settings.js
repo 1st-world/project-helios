@@ -1,4 +1,4 @@
-/* Navigate Settings categories, preserve disclosure state, and connect display and timezone preferences, app policy editing, and usage visibility. */
+/* Manage Settings navigation and disclosure state. Connect display preferences, app policies, tokenizer setup, and storage tools. */
 
 import { $, toast } from './ui.js';
 import { createAppSettings } from './app-settings.js';

@@ -1,4 +1,7 @@
-"""Recheck the bounded Workspace evidence used by a paused read-only run."""
+"""Verify Workspace authority at Work run checkpoints and recheck saved evidence on Resume.
+
+Prepare a current overview and bounded tool results when a resumed run refreshes its evidence.
+"""
 
 import json
 from contextlib import closing

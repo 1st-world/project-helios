@@ -1,4 +1,7 @@
-"""Build a bounded project overview without traversing subfolders or reading source contents."""
+"""Build a bounded overview of the Workspace root's direct entries for model input.
+
+Report and validate the Workspace read policy used for exploration.
+"""
 
 import json
 from contextlib import closing

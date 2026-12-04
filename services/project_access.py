@@ -1,6 +1,7 @@
-"""Enforce automatic project-reading boundaries and selected exclusion rules.
+"""Validate Workspace paths for browsing, previews, project tools, and proposal targets.
 
-This is application-level path validation, not an operating-system sandbox.
+Enforce root and file identity, path restrictions, and applicable read exclusions
+at the application layer.
 """
 
 import codecs

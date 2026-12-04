@@ -1,4 +1,4 @@
-"""Extract slide text, picture descriptions, and saved chart data from PPTX files.
+"""Extract slide text, speaker notes, picture alt text, and saved chart data from PPTX files.
 
 Read slide and chart XML without rendering visuals or refreshing workbook data.
 """

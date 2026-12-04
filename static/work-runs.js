@@ -1,4 +1,4 @@
-/* Manage saved tool selections, paged run activity, and immutable evidence views. */
+/* Manage Work tool selection and display live and saved runs. Page run activity and open recorded tool results. */
 
 import { $, refreshIcons, setStatusIcon, toast } from './ui.js';
 import { showActionDialog } from './dialogs.js';

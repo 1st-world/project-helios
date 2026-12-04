@@ -1,4 +1,7 @@
-"""Restore immutable attachments on retained history within reply and local read limits."""
+"""Replay saved text attachments on retained user messages in model input.
+
+Give current selections priority and enforce file-count, byte, and token limits.
+"""
 
 import sqlite3
 from collections.abc import Callable

@@ -1,4 +1,4 @@
-/* Present immutable tool evidence with exact text continuity, readable coverage, and optional technical details. */
+/* Render saved Explore project results with contiguous text ranges, coverage, and technical details. */
 
 import { setStatusIcon } from './ui.js';
 

@@ -1,4 +1,4 @@
-"""Extract the saved structure of a DOCX attachment without rendering it."""
+"""Extract DOCX paragraphs, lists, tables, headers, and footers as structured text."""
 
 from collections.abc import Generator, Iterable
 from io import BytesIO, StringIO
