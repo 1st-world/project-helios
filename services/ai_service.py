@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
+import anyio
 import httpx
 from openai import (
     APIConnectionError, APIError, AsyncOpenAI, DefaultAsyncHttpxClient, RateLimitError,
@@ -36,6 +37,7 @@ from services.usage_service import UsageService
 from services.work_run_store import WorkRunStore
 
 logger = logging.getLogger(__name__)
+_STREAM_CLOSE_TIMEOUT = 5.0
 
 
 class _ProfileSnapshot:
@@ -667,7 +669,8 @@ class AIService:
         finally:
             if stream is not None and callable(getattr(stream, "close", None)):
                 try:
-                    await stream.close()
+                    with anyio.fail_after(_STREAM_CLOSE_TIMEOUT, shield=True):
+                        await stream.close()
                 except Exception as exc:
                     logger.warning("Provider stream cleanup failed (call_id=%s, error_type=%s)", call["id"], type(exc).__name__)
 
