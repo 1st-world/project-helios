@@ -6,7 +6,7 @@ import { createWorkspace } from './workspace.js';
 import { initializeUI } from './ui.js';
 import { initializeSettings } from './settings.js';
 import { createUsage } from './usage.js';
-import { createExploration } from './exploration.js';
+import { createWorkRuns } from './work-runs.js';
 import { createWorkToolSettings } from './work-tool-settings.js';
 import { createContextUsage } from './context-usage.js';
 
@@ -24,7 +24,7 @@ const profiles = createProfiles({ isGenerating: () => chat.isGenerating(), onMod
 const contextUsage = createContextUsage({ getWorkspace: workspace.getWorkspaceInfo,
   getModelSelection: profiles.getModelSelection, getAttachments: workspace.getAttachmentReferences,
   getPausedRun: () => chat.getPausedRun() });
-const exploration = createExploration({
+const exploration = createWorkRuns({
   getWorkspace: workspace.getWorkspaceInfo,
   chooseWorkspace: workspace.chooseWorkspace,
   getLimits: () => workToolSettings.limits(),

@@ -18,10 +18,10 @@ from uuid import uuid4
 
 from models.message import Message
 from models.reasoning import extract_reasoning_summary
-from services.call_usage_store import CallUsageStore
 from services.context_budget import ContextChangedError
 from services.json_storage import decode_storage_json
 from services.response_outcome import ResponseOutcome
+from services.usage_store_calls import CallUsageStore
 from services.work_handoff import (
     WorkHandoffError, build_handoff_material, build_work_history, render_handoff_history,
 )

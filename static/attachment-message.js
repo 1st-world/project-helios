@@ -1,6 +1,6 @@
 /* Show attachments on sent messages and let users select saved copies for their next message. */
 
-import { attachmentIcon, attachmentKey, attachmentSize, attachmentSourceLabel } from './attachments.js';
+import { attachmentIcon, attachmentKey, attachmentSize, attachmentSourceLabel } from './attachment-display.js';
 import { refreshIcons } from './ui.js';
 
 function icon(name) {

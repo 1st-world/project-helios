@@ -17,7 +17,7 @@ from services.local_work import run_local
 logger = logging.getLogger(__name__)
 
 
-class FilePickerService(FolderPickerService):
+class AttachmentPickerService(FolderPickerService):
     """Prepare a bounded, atomic file selection before exposing attachment references."""
 
     WORKER_NAME = "file_picker_worker.py"

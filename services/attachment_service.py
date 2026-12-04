@@ -23,11 +23,11 @@ from pypdf import PdfReader
 
 from models.app_settings import DEFAULT_APP_SETTINGS
 from models.attachment import AttachmentSource, WorkspaceAttachment
-from services.attachment_docx import word_sections
 from services.attachment_errors import AttachmentError
-from services.attachment_pptx import presentation_sections
+from services.attachment_extract_docx import word_sections
+from services.attachment_extract_pptx import presentation_sections
+from services.attachment_extract_xlsx import spreadsheet_sections
 from services.attachment_store import AttachmentStore, StagedUpload
-from services.attachment_xlsx import spreadsheet_sections
 from services.bounded_io import read_bounded
 from services.local_work import check_local_cancelled
 from services.workspace_service import WorkspaceAccessError, WorkspaceService

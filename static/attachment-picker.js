@@ -2,7 +2,7 @@
 
 import { $ } from './ui.js';
 
-export function createFilePicker({ getWorkspaceScope, isBusy, onSelected, onChange, onStatusChange, onCloseRequested }) {
+export function createAttachmentPicker({ getWorkspaceScope, isBusy, onSelected, onChange, onStatusChange, onCloseRequested }) {
   const storageKey = 'helios.attachmentPicker';
   let current = null;
   let leaving = false;

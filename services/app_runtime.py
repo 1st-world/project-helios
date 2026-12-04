@@ -15,25 +15,25 @@ from config import Settings
 from models.app_settings import AppSettings, DEFAULT_APP_SETTINGS
 from services.ai_service import AIService
 from services.attachment_cleanup import AttachmentCleanup
+from services.attachment_picker_service import AttachmentPickerService
+from services.attachment_preview_cache import AttachmentPreviewCache
 from services.attachment_service import AttachmentService
 from services.attachment_store import AttachmentStore
-from services.call_usage_store import CallUsageStore
 from services.context_budget import ContextBudget
-from services.context_preview_attachments import ContextPreviewAttachments
 from services.context_recovery import ContextRecoveryRegistry
 from services.conversation_profiles import ConversationProfiles
 from services.conversation_service import ConversationManager
 from services.conversation_workspaces import ConversationWorkspaces
-from services.file_picker_service import FilePickerService
 from services.folder_picker_service import FolderPickerService
 from services.memory_service import ConversationMemoryService
 from services.profile_service import ProfileService
 from services.settings_service import SettingsService
 from services.storage_maintenance import MaintenanceSession
 from services.storage_references import CALL_USAGE, MANIFEST, SUMMARY_USAGE, WORK_RUNS
-from services.summary_usage_store import SummaryUsageStore
 from services.token_estimator import VocabularyDownloadProgress, use_tokenizer_path
 from services.usage_service import UsageService
+from services.usage_store_calls import CallUsageStore
+from services.usage_store_summaries import SummaryUsageStore
 from services.work_run_store import WorkRunStore
 from services.workspace_service import WorkspaceService
 
@@ -79,7 +79,7 @@ class AppRuntime:
         self.workspace_service = WorkspaceService(settings.workspace_root)
         self.conversation_workspaces = ConversationWorkspaces(self.conversation_manager)
         self.context_recovery = ContextRecoveryRegistry()
-        self.context_preview_attachments = ContextPreviewAttachments()
+        self.attachment_preview_cache = AttachmentPreviewCache()
         self.summary_usage_store = SummaryUsageStore(self.databases[SUMMARY_USAGE])
         resources.callback(self.summary_usage_store.close)
         self.call_usage_store = CallUsageStore(self.databases[CALL_USAGE])
@@ -97,7 +97,7 @@ class AppRuntime:
             self.workspace_service, limits=policy.attachment_limits(), store=self.attachment_store,
         )
         self.folder_picker_service = FolderPickerService()
-        self.file_picker_service = FilePickerService(self.attachment_service)
+        self.attachment_picker_service = AttachmentPickerService(self.attachment_service)
         self.attachment_cleanup = AttachmentCleanup(self.attachment_store, self.context_recovery)
         self.attachment_store.on_change = self.attachment_cleanup.notify
         self.conversation_manager.on_attachments_released = self.attachment_cleanup.notify

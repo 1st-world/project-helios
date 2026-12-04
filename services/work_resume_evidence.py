@@ -8,7 +8,7 @@ from time import monotonic
 
 from services.context_budget import ContextChangedError
 from services.project_access import ProjectReadError
-from services.project_context import build_project_overview
+from services.project_overview import build_project_overview
 from services.project_reader import SCAN_WORK_WINDOWS, ProjectReadLimits, ProjectReader, uses_scan_budget
 from services.project_tools import FUNCTION_PREFIX, TOOL_NAMES, validate_arguments
 from services.work_resume import WorkspaceCheckpoint, workspace_checkpoint

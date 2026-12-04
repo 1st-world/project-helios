@@ -5,7 +5,7 @@ from dataclasses import replace
 from hashlib import sha256
 
 from models.message import Message
-from services.project_context import OVERVIEW_DESCRIPTION
+from services.project_overview import OVERVIEW_DESCRIPTION
 from services.work_run_store import WorkContextUnavailableError, WorkRunStore
 
 

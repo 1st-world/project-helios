@@ -2,7 +2,7 @@
 
 import { $, refreshIcons, setStatusIcon, toast } from './ui.js';
 import { showActionDialog } from './dialogs.js';
-import { renderExplorationEvidence } from './exploration-evidence.js';
+import { renderExplorationEvidence } from './work-explore-evidence.js';
 import { createDisclosure } from './disclosure.js';
 import { modelCallMetadata, workRunMetadata } from './response-usage.js';
 import { createResponseFooter } from './response-footer.js';
@@ -22,7 +22,7 @@ function node(tag, text, className) {
   return element;
 }
 
-export function createExploration({ getWorkspace, chooseWorkspace, getLimits = () => ({}), onAction = () => {}, renderContent = render => render(), onPausedChange = () => {}, onSelectionChange = () => {} }) {
+export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () => ({}), onAction = () => {}, renderContent = render => render(), onPausedChange = () => {}, onSelectionChange = () => {} }) {
   const choice = $('#explore-project');
   const tools = $('#work-tools');
   const switches = new Map([...tools.querySelectorAll('input[data-work-tool]')].map(input => {

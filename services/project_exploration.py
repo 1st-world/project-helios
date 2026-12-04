@@ -17,12 +17,12 @@ from services.context_budget import ContextBudgetExceeded, ContextChangedError
 from services.context_policy import ContextPolicy
 from services.local_work import run_local
 from services.project_access import ProjectAccess, ProjectReadError
-from services.project_evidence import require_workspace_authority
 from services.project_tools import (
     FUNCTION_PREFIX, TOOL_NAMES, TOOL_PROGRESS_UNITS, tool_definitions, validate_arguments,
 )
 from services.work_run_store import ACTIVE_STATES, WorkRunStore
 from services.work_resume import selected_files_fingerprint
+from services.work_resume_evidence import require_workspace_authority
 
 logger = logging.getLogger(__name__)
 EXPLORATION_INSTRUCTIONS = (

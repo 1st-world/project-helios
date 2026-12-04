@@ -11,7 +11,7 @@ from services.project_access import is_link, signature
 from services.workspace_service import WorkspaceAccessError
 
 
-class ContextPreviewAttachments:
+class AttachmentPreviewCache:
     """Keep a bounded in-memory cache of estimate inputs with file revision checks."""
 
     MAX_TEXT_BYTES = 16 * 1024 * 1024

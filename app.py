@@ -51,6 +51,7 @@ from models.workspace import WorkspaceReadOptions
 from services.ai_service import AIService
 from services.app_runtime import AppRuntime, bind_runtime, configure_logging, current_runtime
 from services.attachment_errors import ProviderAttachmentError
+from services.attachment_replay import replay_history_attachments
 from services.attachment_service import (
     AttachmentError, AttachmentService, PreparedAttachments,
 )
@@ -74,6 +75,10 @@ from services.work_resume import (
     CONNECTION_FINGERPRINT_VERSION, WorkspaceCheckpoint, connection_fingerprint,
     selected_files_fingerprint, workspace_checkpoint,
 )
+from services.work_resume_evidence import (
+    MAX_RECHECK_PAGES, WorkspaceEvidenceChanged, WorkspaceRefresh,
+    prepare_workspace_refresh, require_workspace_evidence,
+)
 from services.work_handoff import render_handoff_history
 from services.work_tool_registry import ResolvedWorkTools, WorkToolSelectionError, resolve_work_tools
 from services.folder_picker_service import (
@@ -81,25 +86,19 @@ from services.folder_picker_service import (
     PickerReconnectingError,
 )
 from services.context_recovery import RecoveryError
-from services.history_attachments import replay_history_attachments
 from services.memory_service import (
     MemoryPolicyChangedError, MemoryPreparation,
 )
 from services.local_work import check_local_cancelled, run_local
-from services.live_storage_diagnostics import inspect_live_storage
 from services.model_context import reply_input_capacity
 from services.prompt_builder import PromptBuilder
 from services.project_access import ProjectReadError
-from services.project_context import (
-    build_project_overview, describe_project_policy, validate_project_policy,
-)
-from services.project_evidence import (
-    MAX_RECHECK_PAGES, WorkspaceEvidenceChanged, WorkspaceRefresh,
-    prepare_workspace_refresh, require_workspace_evidence,
-)
 from services.project_exploration import (
     RESUMED_INSTRUCTIONS, ExplorationError,
     ExplorationLimits, ProjectExplorer, check_exploration_limits,
+)
+from services.project_overview import (
+    build_project_overview, describe_project_policy, validate_project_policy,
 )
 from services.project_reader import ProjectReadLimits
 from services.profile_service import (
@@ -119,6 +118,7 @@ from services.storage_conversation_cleanup import (
     ConversationCleanupRequest, ConversationFileChanged, ConversationFileUnavailable,
     cleanup_timestamp, require_reviewed_transcript, review_transcripts,
 )
+from services.storage_diagnostics_live import inspect_live_storage
 from services.storage_maintenance import (
     RECOVERY_APPLY, RECOVERY_PREVIEW, CheckScope, MaintenanceBusy, MaintenanceSession, RecoveryOperation,
     load_check_result, load_recovery_result, own_storage, ownership_path,
@@ -310,7 +310,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
             runtime = AppRuntime(settings, stores, maintenance=maintenance)
             async with AsyncExitStack() as services:
                 services.push_async_callback(runtime.ai_service.close_clients)
-                services.push_async_callback(runtime.file_picker_service.close)
+                services.push_async_callback(runtime.attachment_picker_service.close)
                 services.push_async_callback(runtime.folder_picker_service.close)
                 if maintenance is not None:
                     runtime.conversation_workspaces.restore_drafts(maintenance.take_drafts())
@@ -2352,7 +2352,7 @@ async def attachment_picker(websocket: WebSocket, token: UUID):
     """Add host-selected attachment copies without accepting browser-supplied paths."""
     runtime = current_runtime()
     await relay_native_picker(
-        websocket, token, runtime.file_picker_service, "file",
+        websocket, token, runtime.attachment_picker_service, "file",
         "Could not connect to file picker. Try Choose files again.",
     )
 
@@ -3251,7 +3251,7 @@ async def estimate_saved_context(payload: ContextEstimateRequest, request: Reque
     if any(source.source == "workspace" for source in sources):
         require_selected_workspace(workspace)
     protected = project_protected_paths()
-    prepare_attachments = runtime.context_preview_attachments.prepare
+    prepare_attachments = runtime.attachment_preview_cache.prepare
 
     def estimate_inputs(builder: PromptBuilder) -> int:
         """Assemble current files first, then admit saved copies to the remaining budget."""

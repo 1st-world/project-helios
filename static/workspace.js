@@ -2,8 +2,8 @@
 
 import { $, closeMobileSidebar, refreshIcons, setStatusIcon, setStatusMessage, setText, toast } from './ui.js';
 import { createWorkspacePicker } from './workspace-picker.js';
-import { attachmentIcon, attachmentKey, attachmentSize, attachmentSourceLabel, attachmentSummary, attachmentWarnings } from './attachments.js';
-import { createFilePicker } from './file-picker.js';
+import { attachmentIcon, attachmentKey, attachmentSize, attachmentSourceLabel, attachmentSummary, attachmentWarnings } from './attachment-display.js';
+import { createAttachmentPicker } from './attachment-picker.js';
 import { createAttachmentDrafts } from './attachment-drafts.js';
 import { createAttachmentRail } from './attachment-rail.js';
 import { describeRequestError } from './chat-feedback.js';
@@ -64,7 +64,7 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
       updateWorkspaceControls();
     }, onCloseRequested: requestWorkspaceDialogClose });
 
-  const filePicker = createFilePicker({
+  const filePicker = createAttachmentPicker({
     async getWorkspaceScope() {
       await state.workspaceReady;
       if (!state.workspaceSessionId) throw new Error('Workspace session unavailable.');

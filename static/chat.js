@@ -3,8 +3,8 @@
 import { $, closeMobileSidebar, escapeHtml, nameInText, refreshIcons, renderMarkdown, setStatusMessage, toast } from './ui.js';
 import { describeContextWarning, describeRequestError } from './chat-feedback.js';
 import { describeWorkRun } from './work-run-status.js';
-import { describeAttachmentNotes } from './attachments.js';
-import { createMessageAttachments } from './message-attachments.js';
+import { describeAttachmentNotes } from './attachment-display.js';
+import { createMessageAttachments } from './attachment-message.js';
 import { calendarDate, formatMessageTimestamp, getTimezone } from './timezone.js';
 import { createDisclosure } from './disclosure.js';
 import { showActionDialog } from './dialogs.js';
