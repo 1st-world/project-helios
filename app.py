@@ -1477,6 +1477,7 @@ async def stop_work_run(run_id: str, payload: WorkRunControlRequest):
 async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: Request = None):
     """Validate an explicit continuation before claiming any new tool or Provider work."""
     runtime = current_runtime()
+    run = None
     operation = None
     try:
         run = require_work_run(payload.conversation_id, run_id)
@@ -1766,24 +1767,21 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
             background=background_tasks,
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
-    except WorkspaceEvidenceChanged as exc:
-        if operation is not None:
-            operation.close()
-        raise HTTPException(status_code=409, detail={
-            "code": exc.code,
-            "message": f"{exc} The run is still paused. Discard it to start from the current Workspace.",
-        }) from None
     except (ContextChangedError, RecoveryError, AttachmentError) as exc:
         if operation is not None:
             operation.close()
-        current = runtime.work_run_store.get(run_id) if "run" in locals() else None
-        same_boundary = current is not None and all(
+        current = runtime.work_run_store.get(run_id) if run is not None else None
+        same_pause = current is not None and current["status"] == "paused" and all(
             current.get(key) == run.get(key) for key in (
                 "execution_segment_id", "execution_revision", "checkpoint_revision",
             )
         )
-        if (same_boundary and isinstance(exc, (ContextChangedError, AttachmentError))
-                and run["status"] == "paused"
+        if isinstance(exc, WorkspaceEvidenceChanged):
+            message = str(exc)
+            if same_pause:
+                message += " The run is still paused. Discard it to start from the current Workspace."
+            raise HTTPException(status_code=409, detail={"code": exc.code, "message": message}) from None
+        if (same_pause and isinstance(exc, (ContextChangedError, AttachmentError))
                 and (conversation.version != run["base_version"]
                      or payload.expected_conversation_version == conversation.version)):
             runtime.work_run_store.finish(run_id, "stopped", reason="resume_context_changed")
