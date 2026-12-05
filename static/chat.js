@@ -2,6 +2,7 @@
 
 import { $, closeMobileSidebar, escapeHtml, nameInText, refreshIcons, renderMarkdown, setStatusMessage, toast } from './ui.js';
 import { describeContextWarning, describeRequestError } from './chat-feedback.js';
+import { createMessageTableLayout, observeChatGutter } from './chat-layout.js';
 import { describeWorkRun } from './work-run-status.js';
 import { describeAttachmentNotes } from './attachment-display.js';
 import { createMessageAttachments } from './attachment-message.js';
@@ -33,6 +34,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   };
 
   const chat = $('#chat');
+  const messageTables = createMessageTableLayout();
   const messageMetadata = new WeakMap();
   const messageAttachments = new WeakMap();
   const responseFooters = new Map();
@@ -322,6 +324,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   function disposeMessageDisclosures(root = chat) {
+    messageTables.unobserve(root);
     for (const [message, summary] of responseSummaries) {
       if (message !== root && !root.contains(message)) continue;
       summary.destroy();
@@ -382,7 +385,9 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     const actionsEl = el.querySelector('.message-action-buttons');
 
     const render = (text) => {
+      messageTables.unobserve(textEl);
       textEl.innerHTML = role === 'assistant' ? renderMarkdown(text) : escapeHtml(text).replace(/\n/g, '<br>');
+      messageTables.wrap(textEl);
     };
     render(content);
 
@@ -1340,6 +1345,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   function init() {
+    observeChatGutter(chat);
+
     $('#new-chat').onclick = newChat;
 
     send.onclick = () => {

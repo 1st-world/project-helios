@@ -231,6 +231,10 @@ button:disabled {
    Main Structure
    ======================================== */
 main {
+  --main-content-width: 900px;
+  --main-inline-padding: 32px;
+  --chat-scrollbar-gutter: 0px;
+  --main-content-inset: max(var(--main-inline-padding), var(--chat-scrollbar-gutter));
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -241,12 +245,22 @@ main {
 }
 
 footer {
+  z-index: 2;
   position: relative;
   flex: none;
-  width: min(900px, 100%);
+  width: min(var(--main-content-width), 100%);
   margin: 0 auto;
-  padding: 20px 32px 18px;
-  background: linear-gradient(transparent, var(--bg-app) 24%);
+  padding: 0 var(--main-content-inset) 18px;
+  background: var(--bg-app);
+}
+footer::before {
+  position: absolute;
+  bottom: 100%;
+  height: 28px;
+  inset-inline: var(--main-content-inset);
+  background: linear-gradient(transparent, var(--bg-app));
+  content: "";
+  pointer-events: none;
 }
 
 /* ========================================
@@ -594,13 +608,16 @@ body.sidebar-collapsed:not(.mobile-layout) .workspace-card:not(:disabled):hover 
    Chat Area & Messages
    ======================================== */
 .chat {
+  /* Percentage padding uses the main width, so subtract the reserved gutter once per side. */
+  --chat-content-inset: calc(max(0px, (100% - var(--main-content-width)) / 2) + var(--main-content-inset) - var(--chat-scrollbar-gutter));
   flex: 1;
-  width: min(900px, 100%);
+  width: 100%;
   min-height: 0;
-  margin: 0 auto;
-  padding: 34px 32px;
+  padding: 34px var(--chat-content-inset) 48px;
+  overflow-x: hidden;
   overflow-y: auto;
   scrollbar-color: var(--border-strong) transparent;
+  scrollbar-gutter: stable both-edges;
 }
 .chat:has(.empty-state) {
   display: flex;
@@ -683,6 +700,10 @@ body.sidebar-collapsed:not(.mobile-layout) .workspace-card:not(:disabled):hover 
   align-items: flex-end;
   max-width: 80%;
 }
+.message .message-text {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
 .message.user .message-text {
   padding: 10px 14px;
   border: 1px solid var(--border);
@@ -719,7 +740,7 @@ body.sidebar-collapsed:not(.mobile-layout) .workspace-card:not(:disabled):hover 
   padding: 2px 8px;
   gap: 6px;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 9999px;
   background: var(--bg-surface-elevated);
   color: var(--text-sub);
   font-size: var(--font-size-meta);
@@ -750,7 +771,7 @@ body.sidebar-collapsed:not(.mobile-layout) .workspace-card:not(:disabled):hover 
   width: 24px;
   height: 24px;
   padding: 0;
-  border-radius: 3px;
+  border-radius: 9999px;
   background: none;
   color: var(--text-sub);
 }
@@ -795,6 +816,7 @@ body.sidebar-collapsed:not(.mobile-layout) .workspace-card:not(:disabled):hover 
   padding: 10px;
   border: 1px solid var(--border-strong);
   border-radius: 6px;
+  outline: 0;
   background: var(--bg-app);
   color: var(--text-main);
   font-weight: var(--font-weight-regular);
@@ -879,6 +901,18 @@ body.sidebar-collapsed:not(.mobile-layout) .workspace-card:not(:disabled):hover 
   border-radius: 4px;
   background: var(--bg-element-hover);
   font-size: var(--font-size-code-inline);
+}
+.message-text img {
+  max-width: 100%;
+  height: auto;
+}
+.message-text .message-table-scroll {
+  overflow-x: auto;
+  overflow-wrap: normal;
+}
+.message-text .message-table-scroll:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .message-body table {
   width: 100%;
@@ -1334,10 +1368,10 @@ body.sidebar-collapsed:not(.mobile-layout) .workspace-card:not(:disabled):hover 
   display: inline-flex;
   align-items: center;
   min-width: 0;
-  padding: 1px 5px;
+  padding: 2px 6px;
   gap: 4px;
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: 9999px;
   background: var(--bg-element);
   color: var(--text-sub);
   font-weight: var(--font-weight-label);
@@ -1444,6 +1478,9 @@ body.sidebar-collapsed:not(.mobile-layout) .workspace-card:not(:disabled):hover 
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
+}
+.message-footer .message-usage-fields > .message-usage-calls + :not(.message-usage-recorded-calls) {
+  grid-column: 1;
 }
 .message-footer .message-usage-fields dt {
   color: var(--text-muted);
@@ -1678,6 +1715,9 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
 .composer-inputs[data-locked="true"] ~ .composer-caption .hint {
   display: none;
 }
+.composer-inputs[data-locked="true"] ~ .composer-caption:has(> .status[hidden]) {
+  display: none;
+}
 
 .composer-pause-notice {
   margin: 8px 0 0;
@@ -1687,20 +1727,20 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
 }
 
 .composer {
-  padding: 12px 13px 8px;
+  padding: 12px 8px 8px;
   border: 1px solid var(--border-strong);
-  border-radius: 10px;
+  border-radius: 22px;
   background: var(--bg-surface-elevated);
   box-shadow: var(--shadow-sm);
 }
 .composer:focus-within {
   border-color: var(--border-focus);
 }
-
-textarea {
+.composer textarea {
   display: block;
   width: 100%;
   max-height: 180px;
+  padding: 2px 8px;
   border: 0;
   outline: 0;
   background: transparent;
@@ -1708,7 +1748,7 @@ textarea {
   line-height: var(--line-height-input);
   resize: none;
 }
-textarea::placeholder {
+.composer textarea::placeholder {
   color: var(--text-tertiary);
 }
 
@@ -1717,13 +1757,13 @@ textarea::placeholder {
   position: relative;
   align-items: center;
   margin-top: 8px;
-  gap: 9px;
+  gap: 8px;
 }
 .composer-options {
   display: flex;
   flex: 1;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .quiet {
@@ -1748,14 +1788,8 @@ textarea::placeholder {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 7px 12px;
-  gap: 7px;
-  border-radius: 5px;
   background: var(--accent);
   color: var(--accent-fg);
-  font-weight: var(--font-weight-action);
-  font-size: var(--font-size-control);
-  line-height: var(--line-height-control);
 }
 .composer-primary:disabled,
 .composer-submit .composer-control:disabled {
@@ -1775,7 +1809,7 @@ textarea::placeholder {
   height: 32px;
   padding: 0 8px;
   gap: 6px;
-  border-radius: 6px;
+  border-radius: 9999px;
   background: transparent;
   color: var(--text-muted);
   font-size: var(--font-size-control);
@@ -1794,11 +1828,10 @@ textarea::placeholder {
   gap: 6px;
 }
 .composer-submit button {
-  justify-content: center;
   width: 34px;
   height: 34px;
   padding: 0;
-  border-radius: 8px;
+  border-radius: 9999px;
 }
 
 .context-usage {
@@ -1806,8 +1839,6 @@ textarea::placeholder {
   flex: none;
 }
 .context-usage > summary {
-  display: grid;
-  place-items: center;
   padding: 0;
   list-style: none;
   cursor: pointer;
@@ -1844,6 +1875,9 @@ textarea::placeholder {
   min-height: 16px;
   margin-top: 9px;
   gap: 6px 12px;
+}
+.composer-caption:has(> .status:not([hidden])) > .hint {
+  display: none;
 }
 
 .status {
@@ -1913,7 +1947,7 @@ textarea::placeholder {
   min-width: 18px;
   min-height: 18px;
   padding: 2px 5px;
-  border-radius: 9px;
+  border-radius: 9999px;
   background: var(--accent);
   color: var(--accent-fg);
   font-weight: var(--font-weight-label);
@@ -1939,7 +1973,7 @@ textarea::placeholder {
   overflow: hidden;
   transform: translateX(var(--popover-offset-x, 0px));
   border: 1px solid var(--border-strong);
-  border-radius: 12px;
+  border-radius: 14px;
   background: var(--bg-surface-elevated);
   box-shadow: var(--shadow-lg);
 }
@@ -2050,7 +2084,7 @@ textarea::placeholder {
   margin: 0;
   padding: 2px;
   border: 1px solid var(--border-strong);
-  border-radius: 12px;
+  border-radius: 9999px;
   background: var(--bg-element);
   color: var(--text-sub);
   cursor: inherit;
@@ -2264,9 +2298,9 @@ textarea::placeholder {
 
 .planned-badge {
   flex: none;
-  padding: 2px 5px;
+  padding: 2px 6px;
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: 9999px;
   color: var(--text-muted);
   font-weight: var(--font-weight-label);
   font-size: var(--font-size-badge);
@@ -2280,7 +2314,7 @@ textarea::placeholder {
   gap: 8px;
 }
 .attachment-rail {
-  --attachment-nav-size: 28px;
+  --attachment-nav-size: 34px;
   --attachment-nav-gap: 4px;
   --attachment-fade-end: calc(var(--attachment-nav-size) + 8px);
   --attachment-nav-inset: calc(var(--attachment-fade-end) + var(--attachment-nav-gap));
@@ -2324,7 +2358,7 @@ textarea::placeholder {
   cursor: grabbing;
 }
 .attachment-rail:has(> .attachment-rail-viewport:focus-visible) {
-  border-radius: 5px;
+  border-radius: 9999px;
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -2339,6 +2373,10 @@ textarea::placeholder {
   overflow: clip;
   gap: 8px;
 }
+.attachment-rail[data-overflow] .attachment-rail-track {
+  /* Keep the last rounded chip border clear of subpixel viewport clipping at max scroll. */
+  padding-inline-end: 2px;
+}
 .attachment-rail .attachment-rail-nav {
   display: none;
   z-index: 1;
@@ -2350,7 +2388,7 @@ textarea::placeholder {
   padding: 0;
   transform: translateY(-50%);
   border: 1px solid var(--border);
-  border-radius: 50%;
+  border-radius: 9999px;
   background: var(--bg-surface-elevated);
   color: var(--text-sub);
   transition:
@@ -2382,10 +2420,10 @@ textarea::placeholder {
   min-width: 0;
   max-width: 100%;
   min-height: 34px;
-  padding: 4px 8px;
+  padding: 4px 12px;
   gap: 6px;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 9999px;
   background: var(--bg-surface-elevated);
   color: var(--text-sub);
   font-size: var(--font-size-meta);
@@ -2458,7 +2496,7 @@ textarea::placeholder {
   width: 24px;
   height: 24px;
   padding: 0;
-  border-radius: 3px;
+  border-radius: 9999px;
   background: none;
   color: var(--text-muted);
   cursor: pointer;
@@ -2531,7 +2569,7 @@ textarea::placeholder {
   width: 28px;
   height: 28px;
   padding: 0;
-  border-radius: 50%;
+  border-radius: 9999px;
   background: transparent;
   color: inherit;
 }
@@ -2595,7 +2633,7 @@ textarea::placeholder {
   padding: var(--dialog-padding);
   overflow-y: auto;
   border: 1px solid var(--border-strong);
-  border-radius: 12px;
+  border-radius: 14px;
   background: var(--bg-surface-elevated);
   box-shadow: var(--shadow-lg);
   color: var(--text-main);
@@ -2711,10 +2749,10 @@ textarea::placeholder {
 .dialog-close {
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: 36px;
+  height: 36px;
   padding: 0;
-  border-radius: 5px;
+  border-radius: 9999px;
   background: transparent;
   color: var(--text-muted);
 }
@@ -4419,7 +4457,7 @@ textarea::placeholder {
   margin: 0;
   padding: 0;
   border: 1px solid var(--border-strong);
-  border-radius: 12px;
+  border-radius: 9999px;
   background: var(--bg-element);
   color: var(--text-sub);
   cursor: pointer;
@@ -4806,7 +4844,7 @@ textarea::placeholder {
   width: 24px;
   height: 24px;
   padding: 0;
-  border-radius: 6px;
+  border-radius: 9999px;
   background: transparent;
   color: var(--text-muted);
   line-height: var(--line-height-control);
@@ -4837,7 +4875,7 @@ textarea::placeholder {
   overflow-y: auto;
   overscroll-behavior: contain;
   border: 1px solid var(--border-strong);
-  border-radius: 12px;
+  border-radius: 14px;
   background: var(--bg-surface-elevated);
   box-shadow: var(--shadow-lg);
   color: var(--text-sub);
@@ -5138,7 +5176,7 @@ textarea::placeholder {
   padding: 2px 7px;
   gap: 4px;
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: 9999px;
   background: var(--bg-element);
   color: var(--text-muted);
   font-weight: var(--font-weight-label);
@@ -5246,7 +5284,7 @@ textarea::placeholder {
   padding: 4px 10px 4px 8px;
   gap: 8px;
   border: 1px solid var(--border-strong);
-  border-radius: 20px;
+  border-radius: 9999px;
   background: var(--bg-surface-elevated);
   box-shadow: var(--shadow-sm);
 }
@@ -5847,14 +5885,14 @@ button svg,
     pointer-events: auto;
     transition-delay: 0s;
   }
+  main {
+    --main-inline-padding: 12px;
+  }
   .chat {
-    padding: 62px 17px 25px;
+    padding-block: 62px 44px;
   }
   footer {
-    padding: 16px 12px 12px;
-  }
-  .composer-actions {
-    gap: 8px;
+    padding-bottom: 12px;
   }
   .composer-options {
     gap: 4px;
@@ -5865,16 +5903,11 @@ button svg,
   .composer-popover {
     width: min(320px, calc(100vw - 72px));
   }
-  .model-popover,
-  .context-usage-popover {
-    right: 0;
-    left: auto;
-  }
   .composer-control:not(.model-trigger) > span:not(.work-tools-count),
   .composer-caption .hint {
     display: none;
   }
-  .composer-caption:has(.status.hidden) {
+  .composer-caption:has(> .status[hidden]) {
     display: none;
   }
   .settings-dialog {

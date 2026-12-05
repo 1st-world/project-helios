@@ -91,8 +91,9 @@ export function createResponseFooter(footer, { timeLabel = 'Response saved', onR
     const body = element('div', 'message-usage-body');
     const fields = element('dl', 'message-usage-fields');
     const rows = [...view.rows, ...(view.longTier ? [{ label: 'Pricing tier', value: 'Long Tier' }] : [])];
+    const rowClasses = { 'Model calls': 'message-usage-calls', 'Recorded calls': 'message-usage-recorded-calls' };
     for (const row of rows) {
-      const pair = element('div');
+      const pair = element('div', rowClasses[row.label]);
       const value = element('dd');
       if (row.label === 'Pricing tier') value.append(element('span', 'message-meta-tag message-meta-tier', row.value));
       else value.textContent = row.value;

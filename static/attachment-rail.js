@@ -43,7 +43,11 @@ export function createAttachmentRail(rail) {
     const destination = direction < 0
       ? starts.findLast(start => start < left - edgeTolerance) ?? 0
       : starts.find(start => start > left + edgeTolerance) ?? end;
-    pendingLeft = Math.min(destination, end);
+    if (direction < 0) {
+      pendingLeft = destination <= edgeTolerance ? 0 : destination;
+    } else {
+      pendingLeft = destination >= end - edgeTolerance ? end : destination;
+    }
     viewport.scrollTo({ left: pendingLeft, behavior: reducedMotion.matches ? 'auto' : 'smooth' });
   }
 
