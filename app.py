@@ -712,11 +712,19 @@ class AttachmentSelectionRequest(ContextRequestOptions):
 
 
 class AttachmentDraftRequest(BaseModel):
-    """Retain opaque upload identifiers used by one browser tab's current selection."""
+    """Retain or close one browser tab's current selection of opaque upload identifiers."""
 
     model_config = ConfigDict(extra="forbid")
     attachment_ids: list[UUID] = Field(default_factory=list)
     released_attachment_ids: list[UUID] = Field(default_factory=list)
+    close: bool = False
+
+    @model_validator(mode="after")
+    def require_empty_selection_on_close(self):
+        """Reject a request that closes and retains the same draft."""
+        if self.close and self.attachment_ids:
+            raise ValueError("A closing attachment draft must have an empty selection.")
+        return self
 
 
 class RenameConversationRequest(BaseModel):
@@ -3437,12 +3445,13 @@ async def list_uploaded_attachments(request: Request = None):
 async def retain_attachment_draft(
     draft_id: UUID, payload: AttachmentDraftRequest, request: Request = None,
 ):
-    """Renew a tab's selected copies or release them after removal or discard."""
+    """Renew, release, or close a tab's draft and persist accepted closes on disconnect."""
     runtime = current_runtime()
     await attachment_storage_work(
-        request, runtime.attachment_store.replace_draft, str(draft_id),
+        None if payload.close else request, runtime.attachment_store.replace_draft, str(draft_id),
         [str(identity) for identity in payload.attachment_ids],
         [str(identity) for identity in payload.released_attachment_ids],
+        payload.close,
     )
     return {"retained": True}
 

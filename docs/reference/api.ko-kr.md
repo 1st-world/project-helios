@@ -355,6 +355,8 @@ Workspace 참조는 `{"source":"workspace","path":"notes.txt"}`이며 검사 결
 
 API 클라이언트도 작성 중인 선택을 보존하려면 `PUT /api/attachments/drafts/{UUID}`에 `{"attachment_ids":["<upload UUID>"]}`를 보내고 24시간 이내에 갱신합니다. 빈 목록은 해당 초안의 참조를 해제합니다. 선택적인 `released_attachment_ids`는 최초 등록이 서버에 도달하지 않은 제거 사본도 해제하며, 다른 소유자나 유지할 선택의 참조는 보호합니다. 참조 없는 새 업로드는 자동 정리 전에 24시간의 유예를 받습니다. 해제된 사본은 더 이상 사용하지 않으면 백그라운드에서 정리합니다. 초안 갱신 응답으로 해제 상태가 저장되었는지 확인할 수 있으며, 파일 삭제는 별도로 진행됩니다.
 
+초안을 종료하려면 `{"attachment_ids":[],"close":true}`를 보냅니다. 필요한 경우 `released_attachment_ids`도 포함합니다. 종료 요청은 재시도할 수 있습니다. 종료 후 24시간 동안 같은 초안 ID의 갱신 요청은 `409 attachment_draft_closed`를 반환합니다. 새 초안에는 새 UUID를 사용합니다.
+
 `DELETE /api/attachments/uploads/{id}`는 참조 없는 사본만 명시적으로 삭제합니다. 대화·초안·요청·유효한 재시도에서 사용 중이면 `409`, 삭제·유실된 ID를 읽으면 `410`을 반환합니다. UI에는 재사용 보관 목록이 없습니다.
 
 ### 채팅에서 첨부 사용

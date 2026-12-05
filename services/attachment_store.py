@@ -93,6 +93,13 @@ class AttachmentStore:
                 "draft_id TEXT NOT NULL, attachment_id TEXT NOT NULL, expires_at REAL NOT NULL, "
                 "PRIMARY KEY (draft_id, attachment_id))"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS closed_attachment_drafts ("
+                "draft_id TEXT PRIMARY KEY, expires_at REAL NOT NULL)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS closed_drafts_expiry ON closed_attachment_drafts(expires_at)"
+            )
             if not tables:
                 db.execute("CREATE TABLE store_metadata (schema_version TEXT NOT NULL)")
                 db.execute("INSERT INTO store_metadata VALUES (?)", (self.SCHEMA_VERSION,))
@@ -147,13 +154,18 @@ class AttachmentStore:
         with self._lock:
             self._initialize()
             with closing(sqlite3.connect(self.root / "manifest.sqlite3")) as db:
-                db.row_factory = sqlite3.Row
-                row = db.execute("SELECT * FROM uploads WHERE id=?", (identity,)).fetchone()
-            if row is None or row["deleted"] or not (self.root / f"{identity}.blob").is_file():
-                raise AttachmentError(
-                    "attachment_source_missing", "This uploaded original is unavailable. Select the file again.", identity, 410,
-                )
-            return self._metadata(dict(row))
+                return self._get_live_original(db, identity)
+
+    def _get_live_original(self, db: sqlite3.Connection, identity: str) -> dict:
+        """Validate and read an original through the caller's manifest connection."""
+        cursor = db.cursor()
+        cursor.row_factory = sqlite3.Row
+        row = cursor.execute("SELECT * FROM uploads WHERE id=?", (identity,)).fetchone()
+        if row is None or row["deleted"] or not (self.root / f"{identity}.blob").is_file():
+            raise AttachmentError(
+                "attachment_source_missing", "This uploaded original is unavailable. Select the file again.", identity, 410,
+            )
+        return self._metadata(dict(row))
 
     @staticmethod
     def _metadata(row: dict) -> dict:
@@ -449,31 +461,49 @@ class AttachmentStore:
 
     def replace_draft(
         self, draft_id: str, attachment_ids: list[str],
-        released_attachment_ids: list[str] | None = None,
+        released_attachment_ids: list[str] | None = None, close: bool = False,
     ) -> None:
-        """Renew one tab's selection and make released copies eligible for cleanup."""
+        """Update a draft and prevent late renewals after a tab closes it."""
         draft_id = str(UUID(draft_id))
         identities = {str(UUID(value)) for value in attachment_ids}
+        if close and identities:
+            raise ValueError("A closing attachment draft must have an empty selection.")
         released = {str(UUID(value)) for value in released_attachment_ids or []} - identities
         with self._lock:
             self._initialize()
             with closing(sqlite3.connect(self.root / "manifest.sqlite3")) as db:
+                # Serialize the close check and selection update in the manifest.
+                db.execute("BEGIN IMMEDIATE")
+                now = time()
+                if close:
+                    db.execute(
+                        "INSERT INTO closed_attachment_drafts VALUES (?, ?) "
+                        "ON CONFLICT(draft_id) DO UPDATE SET expires_at=excluded.expires_at",
+                        (draft_id, now + self.DRAFT_TTL),
+                    )
+                elif db.execute(
+                    "SELECT 1 FROM closed_attachment_drafts WHERE draft_id=? AND expires_at>?",
+                    (draft_id, now),
+                ).fetchone():
+                    raise AttachmentError(
+                        "attachment_draft_closed", "This attachment draft has closed.", "", 409,
+                    )
                 previous = {row[0] for row in db.execute(
                     "SELECT attachment_id FROM attachment_drafts WHERE draft_id=?", (draft_id,),
                 )}
                 removed = (previous - identities) | released
                 for identity in identities - previous:
-                    self.get(identity)
+                    self._get_live_original(db, identity)
                 if identities == previous:
                     db.execute(
                         "UPDATE attachment_drafts SET expires_at=? WHERE draft_id=?",
-                        (time() + self.DRAFT_TTL, draft_id),
+                        (now + self.DRAFT_TTL, draft_id),
                     )
                 else:
                     db.execute("DELETE FROM attachment_drafts WHERE draft_id=?", (draft_id,))
                     db.executemany(
                         "INSERT INTO attachment_drafts VALUES (?,?,?)",
-                        [(draft_id, identity, time() + self.DRAFT_TTL) for identity in identities],
+                        [(draft_id, identity, now + self.DRAFT_TTL) for identity in identities],
                     )
                     db.executemany(
                         "UPDATE uploads SET unclaimed_until=0 WHERE id=?",
@@ -529,6 +559,7 @@ class AttachmentStore:
                         "SELECT id FROM uploads WHERE deleted=0 AND unclaimed_until=0",
                     ))
                 db.execute("DELETE FROM attachment_drafts WHERE expires_at<=?", (now,))
+                db.execute("DELETE FROM closed_attachment_drafts WHERE expires_at<=?", (now,))
                 self._make_eligible(db, eligible)
                 db.commit()
                 # Retain rechecks if ownership verification defers deletion.
@@ -575,6 +606,7 @@ class AttachmentStore:
                         "WHERE deleted=0 AND unclaimed_until>0"
                     ).fetchone()[0],
                     db.execute("SELECT MIN(expires_at) FROM attachment_drafts").fetchone()[0],
+                    db.execute("SELECT MIN(expires_at) FROM closed_attachment_drafts").fetchone()[0],
                 ]
             delays = [max(0, due - time()) for due in deadlines if due is not None]
             delays.extend(max(0, due - monotonic()) for due, _ in self._retry_files.values())

@@ -355,6 +355,8 @@ A file-specific inspection error can include `detail.source_index`. It is the ze
 
 API clients retain draft selections with `PUT /api/attachments/drafts/{UUID}` and `{"attachment_ids":["<upload UUID>"]}`, renewing within 24 hours. An empty list releases that draft's references. Optional `released_attachment_ids` also releases removed copies whose initial registration never reached the server, while protecting other owners' references and the retained selection. New unclaimed uploads receive a 24-hour grace period before automatic cleanup. Released copies are cleaned in the background when no longer used. A draft response confirms the persisted release. Physical file deletion runs separately.
 
+To end a draft, send `{"attachment_ids":[],"close":true}`. Include `released_attachment_ids` if needed. Closing is safe to retry. For 24 hours after closing, updates to the same draft ID return `409 attachment_draft_closed`. Use a new UUID for a new draft.
+
 `DELETE /api/attachments/uploads/{id}` explicitly deletes only unreferenced copies. If a conversation, draft, running request, or valid retry receipt retains a copy, deletion returns `409`. Reading a deleted or missing ID returns `410`. The UI does not expose a reusable-file library.
 
 ### Use attachments in chat
