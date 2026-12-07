@@ -860,6 +860,51 @@ class WorkRunStore:
         self._notify_pause_changed()
         return run
 
+    def claim_active_refresh(self, run_id: str, *, expected_segment: str,
+                             expected_revision: int, resume_context: dict) -> dict:
+        """Replace an idle read-only segment without reopening its calls or resetting its clock."""
+        run = self.get(run_id)
+        source = self.current_segment(run_id)
+        if (run["status"] not in {"preparing", "tools", "ready"} or run.get("pending_handoff")
+                or source["id"] != expected_segment or run["execution_revision"] != expected_revision
+                or not run["snapshot"].get("has_resume_context")
+                or self.connection.execute(
+                    "SELECT 1 FROM tool_steps WHERE run_id=? AND segment_id=? "
+                    "AND status IN ('pending', 'in_progress')", (run_id, expected_segment),
+                ).fetchone()):
+            raise WorkContextUnavailableError("The active Workspace boundary changed before refresh.")
+        segment_id = str(uuid4())
+        position = self.connection.execute(
+            "SELECT COALESCE(MAX(position), -1)+1 FROM work_execution_segments WHERE run_id=?", (run_id,),
+        ).fetchone()[0]
+        now = _now()
+        segment = {
+            "id": segment_id, "position": position, "kind": "refresh", "version": 1,
+            "state": "committed", "started_at": now, "committed_at": now,
+            "source_segment_id": expected_segment, "automatic": True,
+            **{key: source[key] for key in ("profile", "context_policy", "memory_policy")},
+        }
+        refreshed = {**run, "status": "preparing", "execution_segment_id": segment_id,
+                     "execution_revision": expected_revision + 1}
+        with self.connection:
+            changed = self.connection.execute(
+                "UPDATE work_runs SET status='preparing', data=? WHERE id=? AND status=? "
+                "AND json_extract(data, '$.execution_segment_id')=? "
+                "AND json_extract(data, '$.execution_revision')=?",
+                (_json(refreshed), run_id, run["status"], expected_segment, expected_revision),
+            ).rowcount
+            if not changed:
+                raise WorkContextUnavailableError("The active Workspace boundary was already changed.")
+            self.connection.execute(
+                "INSERT INTO work_execution_segments VALUES (?, ?, ?, ?)",
+                (run_id, segment_id, position, _json(segment)),
+            )
+            self.connection.execute(
+                "INSERT INTO work_segment_contexts VALUES (?, ?, ?)",
+                (run_id, segment_id, _json({**resume_context, "workspace_refresh_position": position})),
+            )
+        return refreshed
+
     def _restore_handoff(self, run: dict, *, reason: str, status: str) -> bool:
         """Restore an uncommitted source inside the caller's termination transaction."""
         handoff = run.get("pending_handoff")
@@ -1251,19 +1296,8 @@ class WorkRunStore:
             "observations": observations,
         }
 
-    def handoff_material(self, run_id: str, conversation_id: str) -> dict:
-        """Project a paused boundary without claiming it or changing any saved tool request.
-
-        The caller must separately revalidate branch, connection, and input permissions before
-        using this private projection for a target-model request.
-        """
-        run = self.get(run_id, conversation_id)
-        if (run["status"] != "paused" or not self._checkpoint_matches(run)
-                or not self._checkpoint_valid(run_id, run["checkpoint"]["phase"])):
-            raise WorkContextUnavailableError("A complete paused boundary is required for model handoff.")
-        saved = self.segment_context(run_id, self._segment_id(run))
-        from_position = saved.get("workspace_refresh_position", 0) if saved else 0
-        refresh_base_count = None
+    def workspace_base_context(self, run_id: str, from_position: int) -> dict:
+        """Load the original or refreshed input before any portable handoff history was appended."""
         if from_position:
             segment = next((item for item in self.execution_segments(run_id)
                             if item["position"] == from_position and item["kind"] == "refresh"
@@ -1281,6 +1315,22 @@ class WorkRunStore:
                 or not isinstance(saved.get("input_messages"), list)
                 or not saved["input_messages"]):
             raise WorkContextUnavailableError("Saved model handoff input is unavailable.")
+        return saved
+
+    def handoff_material(self, run_id: str, conversation_id: str) -> dict:
+        """Project a paused boundary without claiming it or changing any saved tool request.
+
+        The caller must separately revalidate branch, connection, and input permissions before
+        using this private projection for a target-model request.
+        """
+        run = self.get(run_id, conversation_id)
+        if (run["status"] != "paused" or not self._checkpoint_matches(run)
+                or not self._checkpoint_valid(run_id, run["checkpoint"]["phase"])):
+            raise WorkContextUnavailableError("A complete paused boundary is required for model handoff.")
+        saved = self.segment_context(run_id, self._segment_id(run))
+        from_position = saved.get("workspace_refresh_position", 0) if saved else 0
+        saved = self.workspace_base_context(run_id, from_position)
+        refresh_base_count = saved.get("workspace_refresh_base_count") if from_position else None
         steps, tools, positions = self._portable_records(run_id, from_position=from_position)
         try:
             material = build_handoff_material(
@@ -1386,6 +1436,9 @@ class WorkRunStore:
             value = failure.get(key)
             if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,127}", value):
                 safe[key] = value
+        issue = failure.get("evidence_issue")
+        if safe.get("code") == "resume_evidence_changed" and issue in ("refresh_limit", "saved_input_unavailable"):
+            safe["evidence_issue"] = issue
         request_id = failure.get("request_id")
         if isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,256}", request_id):
             safe["request_id"] = request_id

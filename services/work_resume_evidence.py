@@ -1,6 +1,6 @@
 """Verify Workspace authority and distinguish stale evidence from an inconclusive check.
 
-Prepare a current overview and bounded tool results when a resumed run refreshes its evidence.
+Prepare a current overview and bounded tool results when active or paused work refreshes its evidence.
 """
 
 import json
@@ -30,6 +30,15 @@ class WorkspaceEvidenceChanged(ContextChangedError):
     """Keep the Resume conflict code when the available evidence cannot be verified."""
 
     code = "resume_evidence_changed"
+
+    def __init__(self, message: str, *, issue: str | None = None) -> None:
+        """Carry a stable display reason alongside the current explanation."""
+        super().__init__(message)
+        self.issue = issue
+
+    def detail(self) -> dict:
+        """Describe the evidence failure for both stream consumers."""
+        return {"code": self.code, "message": str(self), **({"evidence_issue": self.issue} if self.issue else {})}
 
 
 class WorkspaceEvidenceStale(WorkspaceEvidenceChanged):

@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from copy import copy
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -77,6 +77,7 @@ class AIService:
         self._run_segment_id: str | None = None
         self._run_execution_revision: int | None = None
         self._before_run_call: Callable[[], None] | None = None
+        self._verify_run_input: Callable[[], Awaitable[None]] | None = None
         self._prepare_run_call: Callable[[], tuple[str, list[dict]]] | None = None
         self.usage_service = usage_service
         self.profile_service = profile_service
@@ -171,6 +172,7 @@ class AIService:
         self, run_id: str, *,
         before_call: Callable[[], None],
         prepare_call: Callable[[], tuple[str, list[dict]]] | None = None,
+        verify_input: Callable[[], Awaitable[None]] | None = None,
     ) -> "AIService":
         """Bind run state, an authority guard, and optional last-moment input preparation."""
         run = self.work_run_store.get(run_id)
@@ -181,6 +183,7 @@ class AIService:
         snapshot._run_segment_id = run["execution_segment_id"]
         snapshot._run_execution_revision = run["execution_revision"]
         snapshot._before_run_call = before_call
+        snapshot._verify_run_input = verify_input
         snapshot._prepare_run_call = prepare_call
         snapshot._prepare_reply = None
         return snapshot
@@ -457,6 +460,8 @@ class AIService:
         profile = replace(profile)
         if self._prepare_reply is not None and self._run_id is None:
             instructions, input_messages = self._prepare_reply()
+        if self._verify_run_input is not None:
+            await self._verify_run_input()
         if self._before_run_call is not None:
             self._before_run_call()
         if self._prepare_run_call is not None:

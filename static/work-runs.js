@@ -960,6 +960,11 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       if (event.phase !== 'model') card.memorySource = null;
       card.phase = card.memorySource ? memoryWaitingLabel(card.memorySource) : workProgressLabel(event);
       card.loaded = false;
+      if (event.phase === 'workspace_refreshed') {
+        card.run.execution_segment_id = segmentId;
+        card.run.execution_revision = event.execution_revision;
+        card.run.execution_segments = event.execution_segments;
+      }
       if (event.phase === 'model' && event.call_id) {
         card.currentCallId = event.call_id;
         updateStep(card, { kind: 'model', segment_id: segmentId, call_id: event.call_id, status: 'in_progress' });

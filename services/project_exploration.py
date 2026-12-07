@@ -22,7 +22,7 @@ from services.project_tools import (
 )
 from services.work_run_store import ACTIVE_STATES, WorkRunStore
 from services.work_resume import selected_files_fingerprint
-from services.work_resume_evidence import require_workspace_authority
+from services.work_resume_evidence import WorkspaceEvidenceChanged, WorkspaceEvidenceStale, require_workspace_authority
 
 logger = logging.getLogger(__name__)
 EXPLORATION_INSTRUCTIONS = (
@@ -75,6 +75,10 @@ class ExplorationError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.stopped = stopped
+
+
+class _PausedBeforeModel(Exception):
+    """End the model setup after saving a pause with no submitted call."""
 
 
 def check_exploration_limits(store, run_id: str, call_store, limits: ExplorationLimits) -> None:
@@ -147,7 +151,8 @@ class ProjectExplorer:
         visual_tokens: int = 0, limits: ExplorationLimits | None = None,
         protected: list | None = None,
         on_assessment: Callable[[dict], None] | None = None,
-        recheck_before_model: Callable[[], Awaitable[None]] | None = None,
+        recheck_evidence: Callable[[], Awaitable[None]] | None = None,
+        refresh_evidence: Callable[[], Awaitable[dict]] | None = None,
         resumed: bool = False,
     ) -> None:
         """Pin one run, trusted boundaries, and callbacks that are checked before each action."""
@@ -169,7 +174,9 @@ class ProjectExplorer:
         self.policy, self.visual_tokens = policy, visual_tokens
         self.limits = limits or ExplorationLimits()
         self.on_assessment = on_assessment
-        self.recheck_before_model = recheck_before_model
+        self.recheck_evidence, self.refresh_evidence = recheck_evidence, refresh_evidence
+        self.refreshed_context = None
+        self.automatic_refresh_used = any(segment.get("automatic") for segment in store.execution_segments(run_id))
         self.tools, self.tool_instructions = tools, instructions
         local_functions = {FUNCTION_PREFIX + name: name for name in TOOL_NAMES}
         self.local_tools = {
@@ -224,7 +231,11 @@ class ProjectExplorer:
     def _prepare_call(self) -> tuple[str, list[dict]]:
         """Rebuild current authorized base context and replay every complete run bundle."""
         self._check_limits()
-        instructions, base = self.prepare_input()
+        if self.refreshed_context is None:
+            instructions, base = self.prepare_input()
+        else:
+            instructions = self.refreshed_context["instructions"]
+            base = self.refreshed_context["input_messages"]
         inputs = deepcopy(base)
         segment_id = self.store.current_segment(self.run_id)["id"]
         if self.store.model_call_count(self.run_id, segment_id=segment_id):
@@ -233,7 +244,7 @@ class ProjectExplorer:
                 segment_id=segment_id,
             ))
         instructions += self.tool_instructions
-        if self.resumed:
+        if self.resumed and self.refreshed_context is None:
             instructions += RESUMED_INSTRUCTIONS
         assessment = self.policy.assess(
             instructions, inputs, tools=self.tools, visual_tokens=self.visual_tokens,
@@ -243,6 +254,49 @@ class ProjectExplorer:
         if assessment["blocked"]:
             raise ContextBudgetExceeded("Exploration input, including tool definitions and results, exceeds the selected input budget.")
         return instructions, inputs
+
+    async def _verify_workspace(self) -> None:
+        """Verify observations at a model or final-answer boundary."""
+        self._guard()
+        if self.recheck_evidence is not None:
+            await self.recheck_evidence()
+        self._guard()
+
+    async def _verify_before_model(self) -> None:
+        """Check after provider client preparation and before a call can enter the ledger."""
+        if await self._pause():
+            raise _PausedBeforeModel()
+        await self._verify_workspace()
+        if await self._pause():
+            raise _PausedBeforeModel()
+
+    async def _refresh_workspace(self, stack: AsyncExitStack, stale: WorkspaceEvidenceStale) -> dict:
+        """Claim one new segment under the same run, provider policy, and cumulative limits."""
+        self._guard()
+        if self.refresh_evidence is None or self.store.get(self.run_id).get("pending_handoff"):
+            raise stale
+        if self.automatic_refresh_used:
+            raise WorkspaceEvidenceChanged(
+                "Workspace evidence changed again. The automatic refresh limit was reached.", issue="refresh_limit",
+            ) from None
+        self._check_limits()
+        context = await self.refresh_evidence()
+        await stack.aclose()
+        self._guard()
+        self._check_limits()
+        run = self.store.claim_active_refresh(
+            self.run_id, expected_segment=self.segment_id,
+            expected_revision=self.execution_revision, resume_context=context,
+        )
+        self.segment_id = run["execution_segment_id"]
+        self.execution_revision = run["execution_revision"]
+        self.refreshed_context = context
+        self.automatic_refresh_used = True
+        self.current_cursors.clear()
+        current = self.store.public_metadata(run)
+        return {"type": "work_progress", "run_id": self.run_id, "phase": "workspace_refreshed",
+                "execution_revision": current["execution_revision"],
+                "execution_segments": current["execution_segments"]}
 
     def _finish(self, status: str, reason: str) -> None:
         """Terminate active work without overwriting completed steps or provider accounting."""
@@ -330,16 +384,14 @@ class ProjectExplorer:
         """Run until a final response, explicit goal, cancellation, or unrecoverable failure."""
         ready = False
         paused = False
-        ai = self.ai.with_run(
-            self.run_id, before_call=self._guard, prepare_call=self._prepare_call,
-        )
         run = self.store.get(self.run_id)
         try:
             async with AsyncExitStack() as stack:
                 client = None
                 while True:
                     self._guard()
-                    if await self._pause():
+                    status = self.store.get(self.run_id)["status"]
+                    if status != "ready" and await self._pause():
                         paused = True
                         break
                     pending = self.store.pending_tools(self.run_id)
@@ -366,7 +418,7 @@ class ProjectExplorer:
                             try:
                                 validate_arguments(name, arguments)
                                 self.access.normalize(arguments.get("path", "."))
-                                if (self.resumed and arguments.get("cursor")
+                                if ((self.resumed or self.refreshed_context is not None) and arguments.get("cursor")
                                         and arguments["cursor"] not in self.current_cursors):
                                     raise ProjectReadError("cursor_expired")
                             except ProjectReadError as exc:
@@ -395,42 +447,61 @@ class ProjectExplorer:
                         if paused:
                             break
                         continue
-                    if self.recheck_before_model is not None:
-                        await self.recheck_before_model()
-                        self._guard()
-                        if await self._pause():
-                            paused = True
-                            break
+                    if status == "ready":
+                        await stack.aclose()
+                        try:
+                            await self._verify_workspace()
+                        except WorkspaceEvidenceStale as exc:
+                            yield await self._refresh_workspace(stack, exc)
+                            client = None
+                            continue
+                        answer = self.store.answer(self.run_id)
+                        ready = True
+                        yield {"type": "delta", "text": answer, "run_id": self.run_id}
+                        yield {"type": "done", "run_id": self.run_id}
+                        return
                     yield {"type": "work_progress", "run_id": self.run_id, "phase": "model"}
+                    ai = self.ai.with_run(
+                        self.run_id, before_call=self._guard, prepare_call=self._prepare_call,
+                        verify_input=self._verify_before_model,
+                    )
                     outcome = None
-                    async with aclosing(ai.stream_response(
-                        "", [], profile_id=profile_id,
-                        conversation_id=self.conversation_id,
-                        call_kind="regeneration" if run["kind"] == "regeneration" else "chat",
-                        tools=deepcopy(self.tools),
-                        include=["reasoning.encrypted_content"], store=False,
-                    )) as source:
-                        async for event in source:
-                            if event["type"] == "response":
-                                outcome = event["outcome"]
-                                final_response = (
-                                    outcome.status == "completed" and not outcome.protocol_errors
-                                    and not outcome.function_calls and (outcome.has_text or bool(outcome.refusal.strip()))
-                                )
-                                yield {"type": "work_output", "run_id": self.run_id,
-                                       "call_id": event["call_id"], "response_id": outcome.response_id,
-                                       "text": "" if final_response else outcome.text or outcome.refusal,
-                                       "final_response": final_response}
-                            elif event["type"] == "call_started":
-                                yield {"type": "work_progress", "run_id": self.run_id,
-                                       "phase": "model", "call_id": event["call_id"]}
-                            elif event["type"] == "delta":
-                                yield {"type": "work_output", "run_id": self.run_id,
-                                       "call_id": event["call_id"], "delta": event["text"]}
-                            elif event["type"] == "usage":
-                                yield {**event, "type": "work_usage", "run_id": self.run_id}
-                            elif event["type"] in {"call_context", "reasoning_summary"}:
-                                yield {**event, "run_id": self.run_id}
+                    try:
+                        async with aclosing(ai.stream_response(
+                            "", [], profile_id=profile_id,
+                            conversation_id=self.conversation_id,
+                            call_kind="regeneration" if run["kind"] == "regeneration" else "chat",
+                            tools=deepcopy(self.tools),
+                            include=["reasoning.encrypted_content"], store=False,
+                        )) as source:
+                            async for event in source:
+                                if event["type"] == "response":
+                                    outcome = event["outcome"]
+                                    final_response = (
+                                        outcome.status == "completed" and not outcome.protocol_errors
+                                        and not outcome.function_calls and (outcome.has_text or bool(outcome.refusal.strip()))
+                                    )
+                                    yield {"type": "work_output", "run_id": self.run_id,
+                                           "call_id": event["call_id"], "response_id": outcome.response_id,
+                                           "text": "" if final_response else outcome.text or outcome.refusal,
+                                           "final_response": final_response}
+                                elif event["type"] == "call_started":
+                                    yield {"type": "work_progress", "run_id": self.run_id,
+                                           "phase": "model", "call_id": event["call_id"]}
+                                elif event["type"] == "delta" and self.recheck_evidence is None:
+                                    yield {"type": "work_output", "run_id": self.run_id,
+                                           "call_id": event["call_id"], "delta": event["text"]}
+                                elif event["type"] == "usage":
+                                    yield {**event, "type": "work_usage", "run_id": self.run_id}
+                                elif event["type"] in {"call_context", "reasoning_summary"}:
+                                    yield {**event, "run_id": self.run_id}
+                    except _PausedBeforeModel:
+                        paused = True
+                        break
+                    except WorkspaceEvidenceStale as exc:
+                        yield await self._refresh_workspace(stack, exc)
+                        client = None
+                        continue
                     self._guard()
                     if (outcome is None or outcome.status != "completed"
                             or outcome.protocol_errors):
@@ -445,13 +516,8 @@ class ProjectExplorer:
                     if not outcome.function_calls:
                         if self.store.get(self.run_id)["status"] != "ready":
                             raise ExplorationError("exploration_empty_response", "The exploration ended without a final answer.")
-                        answer = self.store.answer(self.run_id)
-                        yield {"type": "delta", "text": answer, "run_id": self.run_id}
                         yield {"type": "run_usage", "run_id": self.run_id,
                                "usage": self.store.usage(self.run_id, self.ai.call_usage_store)}
-                        yield {"type": "done", "run_id": self.run_id}
-                        ready = True
-                        return
                     if any(
                         call.name not in self.local_tools for call in outcome.function_calls
                     ):

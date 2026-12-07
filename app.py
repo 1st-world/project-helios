@@ -1428,10 +1428,10 @@ def require_resume_local_inputs(
     return prepare_workspace_refresh(workspace, protected, saved, observations)
 
 
-def resume_observations(store: WorkRunStore, run_id: str, saved: dict, *, from_position: int | None = None) -> list[dict]:
+def resume_observations(store: WorkRunStore, run_id: str, saved: dict) -> list[dict]:
     """Combine the refreshed input observations with subsequent results from its execution scope."""
     seed = [{**item, "refresh_seed": True} for item in saved.get("workspace_refresh_observations", [])]
-    position = saved.get("workspace_refresh_position", 0) if from_position is None else from_position
+    position = saved.get("workspace_refresh_position", 0)
     return [*seed, *store.verification_observations(
         run_id, limit=max(0, MAX_RECHECK_PAGES + 1 - len(seed)), from_position=position,
     )]
@@ -1445,16 +1445,71 @@ def portable_resume_inputs(
     original = material["input_messages"]
     if refresh is None:
         return material, [*original, *render_handoff_history(material)], {}
+    inputs, metadata = refreshed_workspace_inputs(material, saved, refresh)
+    return material, inputs, metadata
+
+
+def refreshed_workspace_inputs(base_context: dict, saved: dict, refresh: WorkspaceRefresh) -> tuple[list[dict], dict]:
+    """Swap the overview and retire previous run history while keeping the prepared request."""
+    original = base_context["input_messages"]
     base = PromptBuilder.replace_workspace_overview(
-        original[:material.get("workspace_refresh_base_count", len(original))],
+        original[:base_context.get("workspace_refresh_base_count", len(original))],
         saved["workspace_overview_sha256"], refresh.overview,
     )
-    return material, [*base, refresh.message()], {
+    return [*base, refresh.message()], {
         "workspace_fingerprint": refresh.checkpoint.manifest,
         "workspace_overview_sha256": sha256(refresh.overview.encode("utf-8")).hexdigest(),
         "workspace_refresh_base_count": len(base),
         "workspace_refresh_observations": refresh.observations,
     }
+
+
+def work_workspace_checks(
+    store: WorkRunStore, run_id: str, workspace: WorkspaceService, *, verified: WorkspaceCheckpoint,
+    refresh_allowed: Callable[[dict], bool] | None = None,
+) -> tuple[Callable[[], Awaitable[None]], Callable[[], Awaitable[dict]]]:
+    """Share checks of the authorized evidence for an exclusively owned live execution."""
+    segment_id = store.current_segment(run_id)["id"]
+    manifest = verified.manifest
+
+    async def recheck() -> None:
+        """Recheck completed evidence and remember the latest verified manifest for this segment."""
+        nonlocal manifest, segment_id
+        current = store.current_segment(run_id)["id"]
+        try:
+            saved = store.segment_context(run_id, current)
+            if not saved:
+                raise WorkContextUnavailableError("The saved Workspace input is unavailable.")
+            baseline = manifest if current == segment_id else saved["workspace_fingerprint"]
+            latest = await run_local(
+                require_resume_local_inputs, workspace, {**saved, "workspace_fingerprint": baseline},
+                resume_observations(store, run_id, saved),
+            )
+        except WorkContextUnavailableError as exc:
+            raise WorkspaceEvidenceChanged(str(exc), issue="saved_input_unavailable") from None
+        except AttachmentError as exc:
+            raise ContextChangedError(str(exc)) from exc
+        manifest, segment_id = latest.manifest, current
+
+    async def refresh() -> dict:
+        """Prepare an isolated refresh using the original or latest accepted overview packet."""
+        try:
+            saved = store.segment_context(run_id)
+            if not saved:
+                raise WorkContextUnavailableError("The saved Workspace input is unavailable.")
+            if refresh_allowed is not None and not refresh_allowed(saved):
+                raise WorkspaceEvidenceChanged("The prepared Workspace input cannot be refreshed safely.")
+            refreshed = await run_local(
+                prepare_workspace_refresh, workspace, project_protected_paths(), saved,
+                resume_observations(store, run_id, saved),
+            )
+            base = store.workspace_base_context(run_id, saved.get("workspace_refresh_position", 0))
+            inputs, metadata = refreshed_workspace_inputs(base, saved, refreshed)
+        except WorkContextUnavailableError as exc:
+            raise WorkspaceEvidenceChanged(str(exc), issue="saved_input_unavailable") from None
+        return {**saved, **metadata, "input_messages": inputs}
+
+    return recheck, refresh
 
 
 @router.post("/api/work-runs/{run_id}/pause")
@@ -1629,32 +1684,21 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
             authority()
             return active_saved["instructions"], active_saved["input_messages"]
 
-        async def verify_current_evidence():
-            """Recheck local evidence before another paid step or final answer adoption."""
-            nonlocal verified_workspace
-            position = store.current_segment(run_id)["position"] if refresh else None
-            latest = resume_observations(store, run_id, active_saved, from_position=position)
-            try:
-                verified_workspace = await run_local(
-                    require_resume_local_inputs, workspace,
-                    {**active_saved, "workspace_fingerprint": verified_workspace.manifest}, latest,
-                )
-            except AttachmentError as exc:
-                raise ContextChangedError(str(exc)) from exc
-            authority()
-
         async def events():
             """Stream the claimed continuation and adopt its answer exactly once."""
             claimed = False
             claimed_run = None
             completed = False
             final_delta = None
-            recheck_evidence = saved.get("workspace_authority") is not None
+            explorer = None
             reported_assessment = None
             current_assessment = None
 
             def owns_claim(current):
                 """Keep an old request's cleanup from terminating a newer execution segment."""
+                if explorer is not None:
+                    return (current["execution_segment_id"] == explorer.segment_id
+                            and current["execution_revision"] == explorer.execution_revision)
                 return claimed_run is not None and all(
                     current.get(key) == claimed_run.get(key)
                     for key in ("execution_segment_id", "execution_revision")
@@ -1690,6 +1734,8 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                 if refresh:
                     start['workspace_refreshed'] = True
                 yield f"data: {json.dumps(start)}\n\n"
+                recheck, refresh_live = (work_workspace_checks(store, run_id, workspace, verified=verified_workspace)
+                                         if saved.get("workspace_authority") is not None else (None, None))
                 explorer = ProjectExplorer(
                     request_ai, runtime.work_run_store, run_id, workspace,
                     prepare_input=inputs, check_authority=authority, policy=policy,
@@ -1697,24 +1743,24 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                     visual_tokens=active_saved.get("visual_tokens", 0), limits=limits,
                     protected=project_protected_paths(), resumed=True,
                     on_assessment=assess_input,
-                    recheck_before_model=verify_current_evidence if recheck_evidence else None,
+                    recheck_evidence=recheck, refresh_evidence=refresh_live,
                 )
                 async with aclosing(explorer.stream(profile_id)) as source:
                     async for event in source:
+                        if event["type"] == "done":
+                            completed = True
+                            continue
+                        event["segment_id"] = explorer.segment_id
+                        if event["type"] == "delta":
+                            final_delta = event
+                            continue
                         if current_assessment is not None and current_assessment != reported_assessment:
                             reported_assessment = dict(current_assessment)
                             yield f"data: {json.dumps({'type': 'context_policy', **current_assessment})}\n\n"
                             if current_assessment["warning"]:
                                 yield f"data: {json.dumps({'type': 'context_warning', 'code': 'context_estimate_exceeded', 'message': 'The estimated input exceeds the selected input budget. This request is allowed in warning mode.'})}\n\n"
-                        if event["type"] == "done":
-                            completed = True
-                            continue
                         if event["type"] == "work_output" and "delta" in event:
                             # A model's text is only classified as a tool update or final answer at completion.
-                            continue
-                        event["segment_id"] = explorer.segment_id
-                        if event["type"] == "delta":
-                            final_delta = event
                             continue
                         if event["type"] == "paused":
                             operation.close()
@@ -1727,8 +1773,6 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                 if not completed or final_delta is None:
                     raise RuntimeError("Resumed work ended without a saved boundary.")
                 authority()
-                if recheck_evidence:
-                    await verify_current_evidence()
                 message = runtime.conversation_manager.adopt_run_reply(
                     conversation, run_id, runtime.work_run_store,
                     expected_messages=request_messages,
@@ -1744,7 +1788,8 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                 code = getattr(exc, "code", None) or (
                     "input_policy_blocked" if isinstance(exc, ContextBudgetExceeded) else "authority_changed"
                 )
-                error = exc.detail() if isinstance(exc, ProviderFailure) else {"code": code, "message": str(exc)}
+                error = (exc.detail() if isinstance(exc, (ProviderFailure, WorkspaceEvidenceChanged))
+                         else {"code": code, "message": str(exc)})
                 current = runtime.work_run_store.get(run_id)
                 same_boundary = all(current.get(key) == run.get(key) for key in (
                     "execution_segment_id", "execution_revision", "checkpoint_revision",
@@ -4078,6 +4123,7 @@ async def prepare_chat(
         usage_call_id = None
         profile_data = None
         completed = False
+        final_delta = None
         reported_assessment = None
         reported_memory_source = None
         reported_history_attachments = None
@@ -4111,11 +4157,22 @@ async def prepare_chat(
             nonlocal context_assessment
             context_assessment = assessment
 
+        def authorize_refresh_input(saved: dict) -> bool:
+            """Pin any memory used by the refreshed input before preparing it."""
+            nonlocal memory_submitted
+            if not saved.get("memory_used"):
+                return True
+            if using_original_context or not request_memory.memory_use_is_current(request_memory_policy):
+                return False
+            memory_submitted = True
+            return True
+
         def failure_packet(error: dict) -> str:
             """Attach independent run accounting to an exploration failure without new calls."""
             if run_id is not None:
                 status = "stopped" if error.get("code") in {
-                    "authority_changed", "conversation_changed", "context_recovery_unavailable", "context_preflight_blocked",
+                    "authority_changed", "conversation_changed", "context_recovery_unavailable",
+                    "context_preflight_blocked", "resume_evidence_changed",
                 } else "failed"
                 recorded = stop_run(status, error.get("code", "request_failed"))
                 if recorded:
@@ -4265,6 +4322,10 @@ async def prepare_chat(
                 for notice in policy_events():
                     yield notice
             if run_id is not None:
+                recheck, refresh_live = (work_workspace_checks(
+                    runtime.work_run_store, run_id, live_workspace, verified=resume_workspace,
+                    refresh_allowed=authorize_refresh_input,
+                ) if resume_workspace else (None, None))
                 explorer = ProjectExplorer(
                     request_ai, runtime.work_run_store, run_id, live_workspace,
                     prepare_input=exploration_input,
@@ -4274,6 +4335,7 @@ async def prepare_chat(
                     limits=payload.exploration_limits,
                     protected=project_protected_paths(),
                     on_assessment=exploration_assessment,
+                    recheck_evidence=recheck, refresh_evidence=refresh_live,
                 )
                 source = explorer.stream(profile_id)
             else:
@@ -4284,6 +4346,12 @@ async def prepare_chat(
                 )
             async with aclosing(source) as reply_stream:
                 async for event in reply_stream:
+                    if event["type"] == "done":
+                        completed = True
+                        continue
+                    if run_id is not None and event["type"] == "delta":
+                        final_delta = {**event, "segment_id": explorer.segment_id}
+                        continue
                     for notice in policy_events():
                         yield notice
                     if event["type"] == "delta":
@@ -4294,9 +4362,6 @@ async def prepare_chat(
                         usage_data = event.get("usage")
                         profile_data = event.get("profile")
                         usage_call_id = event.get("call_id")
-                    elif event["type"] == "done":
-                        completed = True
-                        continue
                     elif event["type"] == "paused":
                         operation.close()
                         event["run"] = runtime.work_run_store.public_metadata(
@@ -4349,12 +4414,15 @@ async def prepare_chat(
                     msg_kwargs[name] = usage_data.get(name)
 
             if run_id is not None:
+                if final_delta is None:
+                    raise RuntimeError("Explore ended without a verified final answer.")
                 exploration_authority()
                 saved_message = runtime.conversation_manager.adopt_run_reply(
                     conversation, run_id, runtime.work_run_store,
                     expected_messages=turn_messages,
                     user_attachment_sources=saved_attachment_sources,
                 )
+                yield f"data: {json.dumps(final_delta)}\n\n"
             elif payload.regenerate_message_index is None:
                 if conversation.messages is not turn_messages:
                     raise ContextChangedError(
@@ -4483,10 +4551,12 @@ async def prepare_chat(
             yield failure_packet(error)
         except ExplorationError as exc:
             yield failure_packet({"type": "error", "code": exc.code, "message": str(exc)})
+        except WorkspaceEvidenceChanged as exc:
+            yield failure_packet({"type": "error", **exc.detail()})
         except ContextChangedError as exc:
             error = {
                 "type": "error", "message": str(exc),
-                "code": (
+                "code": getattr(exc, "code", None) or (
                     "context_recovery_unavailable" if data else "conversation_changed"
                 ),
             }
