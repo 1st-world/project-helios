@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import sqlite3
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
@@ -17,6 +18,7 @@ from models.work_tools import WorkToolsSelection
 from models.workspace import WorkspaceBinding
 from services.attachment_errors import AttachmentReferencesUnavailableError
 from services.project_access import signature
+from services.project_proposal import ProjectProposalError
 from services.work_run_store import WorkRunStore
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,7 @@ class ConversationManager:
         self._attachment_counts: Counter[str] = Counter()
         self._references_available = True
         self.on_attachments_released: Callable[[set[str]], None] | None = None
+        self.recover_project_proposals: Callable[[str, list[Message]], None] | None = None
         self._load()
 
     def _path_for(self, conversation_id: str) -> Path:
@@ -327,8 +330,17 @@ class ConversationManager:
         changes = {"messages": messages}
         if conversation.summarized_message_count > message_index:
             changes.update(memory_summary="", summarized_message_count=0)
+        self._recover_proposals_before_branch_change(conversation)
         self._commit_changes(conversation, **changes)
         return conversation
+
+    def _recover_proposals_before_branch_change(self, conversation: Conversation) -> None:
+        """Give interrupted review publication one last check against the intact branch."""
+        if self.recover_project_proposals is not None:
+            try:
+                self.recover_project_proposals(conversation.id, conversation.messages)
+            except sqlite3.Error:
+                logger.warning("Could not recover saved Workspace proposals for conversation %s", conversation.id)
 
     def update_memory_if_version_matches(
         self,
@@ -445,6 +457,7 @@ class ConversationManager:
         # Summaries may have advanced in the background while the reply streamed.
         if conversation.summarized_message_count > user_index:
             changes.update(memory_summary="", summarized_message_count=0)
+        self._recover_proposals_before_branch_change(conversation)
         self._commit_changes(conversation, **changes)
         return message
 
@@ -528,11 +541,18 @@ class ConversationManager:
         # A completed orphan is retained if the later JSON write fails or is interrupted.
         run_store.finish(run_id, "completed")
         if run["kind"] == "regeneration":
-            return self.replace_reply(
+            message = self.replace_reply(
                 conversation, run["user_index"], answer,
                 expected_messages=expected_messages, run_id=run_id,
                 user_attachment_sources=user_attachment_sources,
                 reasoning_summary=summary,
             )
-        return self.add_message(conversation, "assistant", answer, run_id=run_id,
-                                reasoning_summary=summary)
+        else:
+            message = self.add_message(conversation, "assistant", answer, run_id=run_id,
+                                       reasoning_summary=summary)
+        if run.get("snapshot", {}).get("proposal_target"):
+            try:
+                run_store.publish_project_proposal({**run, "status": "completed"}, conversation.messages)
+            except (ProjectProposalError, sqlite3.Error):
+                logger.warning("Could not publish a saved Workspace proposal for run %s", run_id)
+        return message

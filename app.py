@@ -100,6 +100,7 @@ from services.project_exploration import (
 from services.project_overview import (
     build_project_overview, describe_project_policy, validate_project_policy,
 )
+from services.project_proposal import ProjectProposalError, proposal_freshness
 from services.project_reader import ProjectReadLimits
 from services.profile_service import (
     ProfileNotFoundError, ProfileStorageError,
@@ -1909,6 +1910,50 @@ async def work_evidence(
         return runtime.work_run_store.evidence(run_id, response_id, call_id, segment_id=segment_id)
     except WorkContextUnavailableError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/api/conversations/{conversation_id}/work-runs/{run_id}/proposal")
+async def work_proposal(
+    conversation_id: str, run_id: str, request: Request,
+    revision: Annotated[int | None, Query(ge=1, lt=2 ** 63)] = None,
+):
+    """Read one adopted proposal and return the exact review hunks for an explicit revision."""
+    run = require_work_run(conversation_id, run_id)
+    runtime = current_runtime()
+    manager = runtime.conversation_manager
+    store = runtime.work_run_store
+    conversation = manager.get(conversation_id)
+    try:
+        saved = store.project_proposal(run, conversation.messages, revision=revision)
+    except ProjectProposalError as exc:
+        raise HTTPException(status_code=409, detail={"code": exc.code, "message": "The saved proposal could not be verified."}) from None
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Saved proposal not found.")
+    artifact = saved["artifact"]
+    base = artifact["base"]
+    freshness, reason = "historical", "source_changed"
+    if store.proposal_matches_branch(run, conversation.messages):
+        workspace = runtime.conversation_workspaces.for_conversation(conversation)
+        binding = runtime.conversation_workspaces.binding(workspace)
+        freshness, reason = await until_disconnect(
+            request, run_local, proposal_freshness, base, copy(workspace), project_protected_paths(),
+        )
+        if not manager.is_active(conversation):
+            raise HTTPException(status_code=404, detail="Saved proposal not found.")
+        require_work_run(conversation_id, run_id)
+        if not store.proposal_matches_branch(run, conversation.messages):
+            freshness, reason = "historical", "source_changed"
+        elif binding != runtime.conversation_workspaces.binding(workspace):
+            freshness, reason = "stale", "workspace_changed"
+    diff = artifact["diff"]
+    return {
+        "run_id": run_id, "revision": saved["revision"], "created_at": saved["created_at"],
+        "review_sha256": saved["review_sha256"], "path": base["path"],
+        "workspace_name": Path(base["workspace"][0]).name or "Workspace",
+        "status": freshness, "reason": reason,
+        "added_lines": diff["added_lines"], "removed_lines": diff["removed_lines"],
+        **({"hunks": diff["hunks"]} if revision is not None else {}),
+    }
 
 
 def remove_saved_conversation(conversation_id: str, *, reviewed_revision: str | None = None) -> set[str] | None:

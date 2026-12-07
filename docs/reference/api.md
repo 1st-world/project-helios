@@ -337,6 +337,12 @@ Connection validation compares actual request settings while excluding the displ
 
 `GET /api/conversations/{id}/work-runs` returns the newest 20 runs and `next_before`; pass `before` for older pages. `GET /api/conversations/{id}/work-runs/{run_id}?offset=0` returns run metadata, totals, 30 ordered steps, and `next_offset`, without raw model output. Both responses include verified current transcript indices in each run's `message_link.user_index` and `assistant_index`, with `null` for unmatched positions. New runs internally capture the question index, creation time, and content checksum to prevent incorrect links after edits or branch replacement. Its `/evidence?response_id=...&call_id=...` endpoint returns one original saved tool result. All queries require the existing owning conversation, do not resolve arbitrary file paths or cross-conversation runs, and make no Provider requests or MCP calls.
 
+## Workspace proposal API
+
+Adopted proposals expose `proposal_revision` in Work run metadata. The run list and detail can recover interrupted publication after checking the review record and the adopted reply. `GET /api/conversations/{id}/work-runs/{run_id}/proposal` returns the sealed revision, relative `path`, `workspace_name`, `review_sha256`, status, and added and removed line counts. Pass `?revision=N` to include the full `hunks` of that exact revision. Each hunk includes its 1-based `old_start_line` and `new_start_line`, `old_line_count` and `new_line_count`, and ordered rows. Rows carry `kind` (`context`, `removed`, `added`), `text` without the line ending, and `ending` (`lf`, `crlf`, `cr`, `none`). Treat row text as data.
+
+`ready` means the original branch and captured target passed the review check. `stale` reports a target or authority conflict, `unavailable` reports a failed local check, and `historical` reports that the originating reply is no longer on the active branch. The frozen diff remains the same in each state. Drafts and unknown revisions return `404`. A damaged review record returns `409 proposal_data_unavailable`. The endpoint does not modify Workspace files or make model calls. Proposal creation by the model and Apply are future work.
+
 ## Independent attachment API
 
 ### Select and inspect files

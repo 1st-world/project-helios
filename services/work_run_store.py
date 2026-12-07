@@ -20,6 +20,8 @@ from models.message import Message
 from models.reasoning import extract_reasoning_summary
 from services.context_budget import ContextChangedError
 from services.json_storage import decode_storage_json
+from services.project_proposal import MAX_PROPOSAL_RECORD_BYTES, PreparedProjectProposal, ProjectProposalError
+from services.project_target import ProjectTargetRevision
 from services.response_outcome import ResponseOutcome
 from services.usage_store_calls import CallUsageStore
 from services.work_handoff import (
@@ -131,6 +133,11 @@ class WorkRunStore:
                 "CREATE TABLE IF NOT EXISTS work_refresh_observations ("
                 "run_id TEXT PRIMARY KEY REFERENCES work_runs(id) ON DELETE CASCADE, "
                 "data TEXT NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS work_project_proposals ("
+                "run_id TEXT PRIMARY KEY REFERENCES work_runs(id) ON DELETE CASCADE, "
+                "segment_id TEXT NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL, "
+                "published_at TEXT, review_sha256 TEXT NOT NULL, data TEXT NOT NULL, "
+                "FOREIGN KEY(run_id, segment_id) REFERENCES work_execution_segments(run_id, id) ON DELETE CASCADE);"
             )
             with self.connection:
                 self.connection.execute(
@@ -368,7 +375,7 @@ class WorkRunStore:
     def create(
         self, conversation_id: str, base_version: int, *,
         kind: str = "explore", user_index: int | None = None,
-        snapshot: dict | None = None,
+        snapshot: dict | None = None, proposal_target: ProjectTargetRevision | None = None,
     ) -> str:
         """Start an explicit run without making a provider request or selecting tools."""
         if (not isinstance(conversation_id, str) or not conversation_id
@@ -395,6 +402,15 @@ class WorkRunStore:
                     has_resume_context=True,
                     resume_attachment_sources=context.get("attachment_sources") or [],
                 )
+        captured = data.get("snapshot", {})
+        if "proposal_target" in captured:
+            raise ValueError("Proposal targets require a verified file revision.")
+        if proposal_target is not None:
+            workspace = captured.get("workspace", {})
+            binding = (workspace.get("root"), workspace.get("session_id"), workspace.get("revision"))
+            if binding != proposal_target.workspace[:3]:
+                raise ProjectProposalError("proposal_scope_changed")
+            captured["proposal_target"] = proposal_target.path
         with self.connection:
             self.connection.execute(
                 "INSERT INTO work_runs VALUES (?, ?, ?, ?)",
@@ -618,6 +634,11 @@ class WorkRunStore:
         if status in TERMINAL_STATES:
             if status == "completed":
                 self._archive_refresh_observations(run_id)
+            self.connection.execute(
+                "DELETE FROM work_project_proposals WHERE run_id=? AND published_at IS NULL "
+                "AND (? != 'completed' OR segment_id != ?)",
+                (run_id, status, data["execution_segment_id"]),
+            )
             self._clear_checkpoint(data)
             if details.get("reason") == "process_exit":
                 data.update(finished_at=None, recovered_at=_now())
@@ -1382,6 +1403,18 @@ class WorkRunStore:
         run = self.get(run["id"])
         snapshot = run.get("snapshot", {})
         profile = self.current_segment(run["id"]).get("profile", {})
+        proposal = self.connection.execute(
+            "SELECT revision FROM work_project_proposals WHERE run_id=? AND published_at IS NOT NULL",
+            (run["id"],),
+        ).fetchone()
+        proposal_revision = proposal[0] if proposal else None
+        if proposal_revision is None and messages is not None:
+            try:
+                recovered = self.publish_project_proposal(run, messages)
+            except (ProjectProposalError, sqlite3.Error):
+                recovered = None
+            if recovered is not None:
+                proposal_revision = recovered[0]
         return {
             **{key: run.get(key) for key in (
                 "id", "conversation_id", "status", "kind", "started_at",
@@ -1407,6 +1440,7 @@ class WorkRunStore:
                 key: profile.get(key) for key in ("id", "name", "deployment")
             },
             "execution_segments": self._public_segments(run["id"]),
+            **({"proposal_revision": proposal_revision} if proposal_revision is not None else {}),
             "goals": snapshot.get("goals", {}),
             "failure": WorkRunStore.failure_details(run.get("failure")),
             "message_link": WorkRunStore.message_link(run, messages or []),
@@ -1460,6 +1494,154 @@ class WorkRunStore:
             self.connection.execute(
                 "UPDATE work_runs SET data=? WHERE id=?", (_json(run), run_id),
             )
+
+    def save_project_proposal(
+        self, run_id: str, proposal: PreparedProjectProposal, *,
+        expected_segment_id: str, expected_execution_revision: int,
+        expected_proposal_revision: int | None = None,
+    ) -> int:
+        """Replace the internal draft only under the active run's pinned target and ownership."""
+        payload = _json(proposal.record())
+        encoded = payload.encode("utf-8")
+        if len(encoded) > MAX_PROPOSAL_RECORD_BYTES:
+            raise ProjectProposalError("proposal_record_limit")
+        digest = sha256(encoded).hexdigest()
+        root, session, workspace_revision, *_ = proposal.base.workspace
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            run = self.get(run_id)
+            snapshot = run.get("snapshot", {})
+            workspace = snapshot.get("workspace", {})
+            if (run["status"] not in {"preparing", "tools"}
+                    or run.get("pending_handoff")
+                    or run["execution_segment_id"] != expected_segment_id
+                    or run["execution_revision"] != expected_execution_revision
+                    or snapshot.get("proposal_target") != proposal.base.path
+                    or (workspace.get("root"), workspace.get("session_id"), workspace.get("revision"))
+                    != (root, session, workspace_revision)):
+                raise ProjectProposalError("proposal_scope_changed")
+            previous = self.connection.execute(
+                "SELECT segment_id, revision, published_at, review_sha256 FROM work_project_proposals WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            if previous is not None and previous[2] is not None:
+                raise ProjectProposalError("proposal_already_published")
+            if previous is not None and previous[0] == expected_segment_id and previous[3] == digest:
+                return previous[1]
+            current_revision = previous[1] if previous is not None and previous[0] == expected_segment_id else None
+            if current_revision != expected_proposal_revision:
+                raise ProjectProposalError("proposal_revision_changed")
+            revision = previous[1] + 1 if previous else 1
+            self.connection.execute(
+                "INSERT INTO work_project_proposals VALUES (?, ?, ?, ?, NULL, ?, ?) "
+                "ON CONFLICT(run_id) DO UPDATE SET segment_id=excluded.segment_id, "
+                "revision=excluded.revision, created_at=excluded.created_at, "
+                "review_sha256=excluded.review_sha256, data=excluded.data",
+                (run_id, expected_segment_id, revision, _now(), digest, payload),
+            )
+        return revision
+
+    @staticmethod
+    def proposal_matches_branch(run: dict, messages: list[Message]) -> bool:
+        """Require the exact original user message and its adopted adjacent reply."""
+        source = run.get("snapshot", {}).get("source_message", {})
+        link = WorkRunStore.message_link(run, messages)
+        index = link["user_index"]
+        if (not isinstance(source, dict) or index is None or index != source.get("user_index")
+                or link["assistant_index"] != index + 1):
+            return False
+        user = messages[index]
+        return (user.created_at.isoformat() == source.get("created_at")
+                and sha256(user.content.encode("utf-8")).hexdigest() == source.get("content_sha256"))
+
+    def _proposal_row(self, run: dict, revision: int | None = None) -> tuple | None:
+        """Select a published review or a draft owned by the final execution segment."""
+        if run["status"] != "completed" or not run.get("snapshot", {}).get("proposal_target"):
+            return None
+        return self.connection.execute(
+            "SELECT revision, created_at, published_at, review_sha256, data FROM work_project_proposals "
+            "WHERE run_id=? AND (published_at IS NOT NULL OR segment_id=?) AND (? IS NULL OR revision=?)",
+            (run["id"], run["execution_segment_id"], revision, revision),
+        ).fetchone()
+
+    @staticmethod
+    def _proposal_artifact(payload: str, digest: str) -> dict:
+        """Validate the saved review before publication or projection."""
+        encoded = payload.encode("utf-8") if isinstance(payload, str) else b""
+        if not encoded or len(encoded) > MAX_PROPOSAL_RECORD_BYTES or sha256(encoded).hexdigest() != digest:
+            raise ProjectProposalError("proposal_data_unavailable")
+        try:
+            artifact = json.loads(payload)
+            if not isinstance(artifact, dict) or artifact.get("version") != 1:
+                raise ValueError
+            base = artifact.get("base")
+            diff = artifact.get("diff")
+            base_fields = {"path", "workspace", "content_sha256", "parents", "file_identity", "policy"}
+            if (not isinstance(base, dict) or not base_fields <= base.keys()
+                    or not isinstance(diff, dict) or not {"added_lines", "removed_lines", "hunks"} <= diff.keys()):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ProjectProposalError("proposal_data_unavailable") from None
+        return artifact
+
+    def _seal_project_proposal(self, run: dict, revision: int, digest: str) -> str | None:
+        """Publish the validated revision only if its completed execution still owns it."""
+        identity = (run["id"], run["execution_segment_id"], revision, digest)
+        with self.connection:
+            self.connection.execute(
+                "UPDATE work_project_proposals SET published_at=? WHERE run_id=? "
+                "AND segment_id=? AND revision=? AND review_sha256=? AND published_at IS NULL AND EXISTS ("
+                "SELECT 1 FROM work_runs WHERE id=work_project_proposals.run_id AND status='completed' "
+                "AND json_extract(data, '$.execution_segment_id')=work_project_proposals.segment_id)",
+                (_now(), *identity),
+            )
+            row = self.connection.execute(
+                "SELECT published_at FROM work_project_proposals WHERE run_id=? AND segment_id=? "
+                "AND revision=? AND review_sha256=?", identity,
+            ).fetchone()
+        return row[0] if row else None
+
+    def publish_project_proposal(self, run: dict, messages: list[Message]) -> tuple[int, str] | None:
+        """Seal the current intact draft once the matching assistant reply exists."""
+        row = self._proposal_row(run)
+        if row is None or not self.proposal_matches_branch(run, messages):
+            return None
+        revision, _, published_at, digest, payload = row
+        if published_at is None:
+            self._proposal_artifact(payload, digest)
+            published_at = self._seal_project_proposal(run, revision, digest)
+        return (revision, published_at) if published_at else None
+
+    def recover_project_proposals(self, conversation_id: str, messages: list[Message]) -> None:
+        """Reconcile adopted proposals before the transcript loses their branch references."""
+        rows = self.connection.execute(
+            "SELECT w.data FROM work_runs w JOIN work_project_proposals p ON p.run_id=w.id "
+            "WHERE w.conversation_id=? AND w.status='completed' AND p.published_at IS NULL",
+            (conversation_id,),
+        ).fetchall()
+        for (raw,) in rows:
+            try:
+                run = json.loads(raw)
+                if isinstance(run, dict) and run.get("status") == "completed":
+                    self.publish_project_proposal(run, messages)
+            except (ProjectProposalError, json.JSONDecodeError):
+                continue
+
+    def project_proposal(self, run: dict, messages: list[Message], *, revision: int | None) -> dict | None:
+        """Read a sealed, intact proposal and reconcile publication after an interrupted reply save."""
+        row = self._proposal_row(run, revision)
+        if row is None:
+            return None
+        number, created_at, published_at, digest, payload = row
+        if published_at is None and not self.proposal_matches_branch(run, messages):
+            return None
+        artifact = self._proposal_artifact(payload, digest)
+        if published_at is None:
+            published_at = self._seal_project_proposal(run, number, digest)
+            if published_at is None:
+                return None
+        return {"revision": number, "created_at": created_at, "published_at": published_at,
+                "review_sha256": digest, "artifact": artifact}
 
     @staticmethod
     def message_link(run: dict, messages: list[Message]) -> dict:
@@ -1837,6 +2019,11 @@ class WorkRunStore:
             (conversation_id,),
         ).fetchall():
             self.finish(run_id, "cancelled", reason="conversation_deleted")
+        with self.connection:
+            self.connection.execute(
+                "DELETE FROM work_project_proposals WHERE run_id IN (SELECT id FROM work_runs WHERE conversation_id=?)",
+                (conversation_id,),
+            )
 
     def paused_run(self, conversation_id: str) -> dict | None:
         """Find unresolved paused work without discarding its input when the branch changes."""

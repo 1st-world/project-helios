@@ -86,6 +86,7 @@ class AppRuntime:
         resources.callback(self.call_usage_store.close)
         self.work_run_store = WorkRunStore(self.databases[WORK_RUNS])
         resources.callback(self.work_run_store.close)
+        self.conversation_manager.recover_project_proposals = self.work_run_store.recover_project_proposals
         self.conversation_profiles = ConversationProfiles(
             self.conversation_manager, self.profile_service, self.work_run_store,
         )

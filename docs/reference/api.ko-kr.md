@@ -337,6 +337,12 @@ Workspace 체크포인트가 있는 Explore는 최초 실행과 재개한 실행
 
 `GET /api/conversations/{id}/work-runs`는 최신 실행 20개와 `next_before`를 반환하며 `before`로 이전 페이지를 조회합니다. `GET /api/conversations/{id}/work-runs/{run_id}?offset=0`는 모델 원문 없이 실행 정보·집계와 순서가 유지된 단계 30개·`next_offset`을 반환합니다. 두 응답의 실행 정보에는 현재 대화에서 검증된 `message_link.user_index`·`assistant_index`가 포함되며, 연결할 수 없는 위치는 `null`입니다. 새 실행은 질문의 위치·생성 시각·내용 체크섬을 내부에 기록해 질문 수정이나 분기 교체 후 잘못 연결되는 것을 방지합니다. 같은 경로의 `/evidence?response_id=...&call_id=...`는 해당 실행에 저장된 도구 결과 하나를 반환합니다. 모두 존재하는 소유 대화를 확인하고 임의 파일 경로나 다른 대화의 실행을 열지 않습니다. 이 조회는 Provider 요청이나 MCP 실행을 만들지 않습니다.
 
+## Workspace 변경안 API
+
+대화에 채택된 변경안은 실행 메타데이터에 `proposal_revision`을 표시합니다. 실행 목록·상세 조회에서도 검토 기록과 채택된 답변을 확인해 중단된 공개를 복구할 수 있습니다. `GET /api/conversations/{id}/work-runs/{run_id}/proposal`은 고정된 리비전, 상대 경로 `path`, `workspace_name`, `review_sha256`, 상태, 추가·삭제 줄 수를 반환합니다. `?revision=N`을 지정하면 해당 리비전의 전체 `hunks`를 함께 받습니다. 각 변경 구간에는 1부터 시작하는 `old_start_line`과 `new_start_line`, `old_line_count`와 `new_line_count`, 순서대로 정렬한 행이 들어 있습니다. 각 행은 `kind`(`context`, `removed`, `added`), 줄 끝을 뺀 `text`, `ending`(`lf`, `crlf`, `cr`, `none`)을 담습니다. 행의 본문은 데이터로 취급합니다.
+
+`ready`는 원래 대화 분기와 대상이 검토 시점의 검사를 통과했다는 의미입니다. 대상이나 권한에 충돌이 있으면 `stale`, 로컬 검사를 완료할 수 없으면 `unavailable`, 원래 답변이 현재 분기에서 빠졌으면 `historical`을 반환합니다. 어느 상태에서도 저장된 diff는 같습니다. 초안이나 존재하지 않는 리비전은 `404`, 손상된 검토 기록은 `409 proposal_data_unavailable`을 반환합니다. 이 API는 Workspace 파일을 수정하거나 모델을 호출하지 않습니다. 모델의 변경안 생성과 Apply는 후속 작업입니다.
+
 ## 독립 첨부 API
 
 ### 파일 선택과 검사
