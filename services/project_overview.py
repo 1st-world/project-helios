@@ -8,7 +8,7 @@ from contextlib import closing
 from pathlib import Path
 
 from services.project_access import ProjectAccess, ProjectReadError
-from services.project_reader import ProjectReader, ProjectReadLimits
+from services.project_reader import ProjectReader, ProjectReadLimits, has_inaccessible_omissions
 from services.workspace_service import WorkspaceService
 
 OVERVIEW_ENTRIES = 32
@@ -45,7 +45,7 @@ def validate_project_policy(workspace: WorkspaceService, protected: list[Path]) 
 def build_project_overview(
     workspace: WorkspaceService, protected: list[Path], *, require_available: bool = False,
 ) -> str:
-    """Return folder identity and one filtered root page within fixed local resource limits."""
+    """Return a bounded root listing, requiring accessible entries for verification."""
     root = workspace.root
     if root is None:
         if require_available:
@@ -65,6 +65,8 @@ def build_project_overview(
                 root, protected, limits=OVERVIEW_LIMITS, options=workspace.read_options,
             )) as reader:
                 page = reader.call("list_files", {"path": ".", "page_size": OVERVIEW_ENTRIES})
+            if require_available and has_inaccessible_omissions(page):
+                raise ProjectReadError("workspace_overview_unavailable")
             overview.update(
                 entries=page["items"], listing_complete=page["complete"],
                 exclusions=page["omissions"],

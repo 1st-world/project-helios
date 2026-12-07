@@ -2,6 +2,7 @@
 
 import json
 import os
+import stat
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -22,6 +23,11 @@ SCAN_CALL_SECONDS = 30
 def uses_scan_budget(name: str, start_line: int = 1) -> bool:
     """Identify operations that may walk a long prefix before producing results."""
     return name in {"search_filename", "search_text"} or (name == "read_file" and start_line > 1)
+
+
+def has_inaccessible_omissions(page: dict) -> bool:
+    """Identify pages that omitted paths or file contents due to access errors."""
+    return not {"inaccessible_entry", "inaccessible_file"}.isdisjoint(page.get("omissions", {}))
 
 
 @dataclass(frozen=True)
@@ -165,6 +171,8 @@ class ProjectReader:
 
     def _read(self, path: Path, state: _Cursor, start: int, count: int) -> Iterator:
         """Read the requested line range in bounded fragments, including seek progress."""
+        if stat.S_ISDIR(path.lstat().st_mode):
+            raise ProjectReadError("file_required")
         source = ProjectText(self.access, path, self.limits.fragment_bytes)
         state.metadata["file_version"] = source.version
         state.metadata["requested_range"] = {"start_line": start, "line_count": count}

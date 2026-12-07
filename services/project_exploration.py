@@ -263,13 +263,28 @@ class ProjectExplorer:
         if self.store.current_segment(self.run_id).get("state") == "pending":
             return self.store.restore_handoff(self.run_id, reason="user_requested")
         saved = self.store.resume_context(self.run_id) or {}
-        await run_local(require_workspace_authority, self.workspace, self.protected, saved)
+        try:
+            await run_local(require_workspace_authority, self.workspace, self.protected, saved)
+        except ContextChangedError as exc:
+            raise ExplorationError(
+                "authority_changed", "Workspace access could not be verified for pausing. Prepare a new request.",
+                stopped=True,
+            ) from exc
         self._guard()
-        if await run_local(
-            selected_files_fingerprint, self.workspace, saved.get("selected_files", []),
-            max_total_bytes=saved.get("selected_files_max_bytes", 50_000_000),
-        ) != saved.get("selected_files_fingerprint"):
-            raise ContextChangedError("Selected Workspace files changed. Prepare a new request.")
+        try:
+            selected = await run_local(
+                selected_files_fingerprint, self.workspace, saved.get("selected_files", []),
+                max_total_bytes=saved.get("selected_files_max_bytes", 50_000_000),
+            )
+        except ContextChangedError as exc:
+            raise ExplorationError(
+                "authority_changed", "Selected Workspace files could not be verified for pausing. Prepare a new request.",
+                stopped=True,
+            ) from exc
+        if selected != saved.get("selected_files_fingerprint"):
+            raise ExplorationError(
+                "authority_changed", "Selected Workspace files changed. Prepare a new request.", stopped=True,
+            )
         self._guard()
         return self.store.pause(self.run_id, checkpoint={"version": 1})
 

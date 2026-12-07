@@ -76,8 +76,8 @@ from services.work_resume import (
     selected_files_fingerprint, workspace_checkpoint,
 )
 from services.work_resume_evidence import (
-    MAX_RECHECK_PAGES, WorkspaceEvidenceChanged, WorkspaceRefresh,
-    prepare_workspace_refresh, require_workspace_evidence,
+    MAX_RECHECK_PAGES, WorkspaceEvidenceChanged, WorkspaceEvidenceStale, WorkspaceRefresh,
+    prepare_workspace_refresh, require_workspace_authority, require_workspace_evidence,
 )
 from services.work_handoff import render_handoff_history
 from services.work_tool_registry import ResolvedWorkTools, WorkToolSelectionError, resolve_work_tools
@@ -1404,19 +1404,25 @@ def require_resume_local_inputs(
 ) -> WorkspaceCheckpoint | WorkspaceRefresh:
     """Verify input originals and prepare a refresh only before a continuation is claimed."""
     runtime = current_runtime()
-    if selected_files_fingerprint(
-        workspace, saved.get("selected_files", []),
-        max_total_bytes=saved.get("selected_files_max_bytes", runtime.attachment_service.MAX_TOTAL_BYTES),
-    ) != saved.get("selected_files_fingerprint"):
+    protected = project_protected_paths()
+    try:
+        selected = selected_files_fingerprint(
+            workspace, saved.get("selected_files", []),
+            max_total_bytes=saved.get("selected_files_max_bytes", runtime.attachment_service.MAX_TOTAL_BYTES),
+        )
+    except ContextChangedError:
+        # Check whether the Workspace itself is unavailable before invalidating the selected input.
+        require_workspace_authority(workspace, protected, saved, for_resume=True)
+        raise
+    if selected != saved.get("selected_files_fingerprint"):
         raise ContextChangedError("Selected Workspace files changed while paused. Prepare a new request.")
     runtime.attachment_store.validate_originals([
         source["attachment_id"] for source in saved.get("attachment_sources", [])
         if source.get("source") == "upload"
     ])
-    protected = project_protected_paths()
     try:
         return require_workspace_evidence(workspace, protected, saved, observations)
-    except WorkspaceEvidenceChanged:
+    except WorkspaceEvidenceStale:
         if not allow_refresh:
             raise
     return prepare_workspace_refresh(workspace, protected, saved, observations)
@@ -4109,7 +4115,7 @@ async def prepare_chat(
             """Attach independent run accounting to an exploration failure without new calls."""
             if run_id is not None:
                 status = "stopped" if error.get("code") in {
-                    "conversation_changed", "context_recovery_unavailable", "context_preflight_blocked",
+                    "authority_changed", "conversation_changed", "context_recovery_unavailable", "context_preflight_blocked",
                 } else "failed"
                 recorded = stop_run(status, error.get("code", "request_failed"))
                 if recorded:
