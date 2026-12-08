@@ -57,6 +57,7 @@ profiles.json.v*-*.bak
 # Local Validation & Documentation
 # ========================================
 docs/*
+!docs/documentation-guide.md
 !docs/reference/
 !docs/SHARED-provider-records/
 tests/
