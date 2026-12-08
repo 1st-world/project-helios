@@ -22,7 +22,7 @@ from services.storage_references import (
     ATTACHMENTS, CALL_USAGE, CONVERSATIONS, MANIFEST, REFERENCE_READERS, SUMMARY_USAGE, WORK_RUNS,
     Finding, StorageReferences, Transcript,
 )
-from services.work_run_store import WORK_RUN_SCHEMA_VERSION
+from services.work_run_store import OLDER_WORK_RUN_SCHEMAS, WORK_RUN_SCHEMA_VERSION
 
 
 PROBLEMS = {"invalid_data", "unsupported_version", "missing_reference"}
@@ -308,7 +308,7 @@ class StorageScan:
             current, previous = AttachmentStore.SCHEMA_VERSION, {"0.1"}
         elif name == WORK_RUNS and "work_metadata" in tables:
             versions = db.execute("SELECT value FROM work_metadata WHERE key='schema_version' LIMIT 2").fetchall()
-            current, previous = WORK_RUN_SCHEMA_VERSION, {"0.1", "0.2"}
+            current, previous = WORK_RUN_SCHEMA_VERSION, OLDER_WORK_RUN_SCHEMAS
         if current is not None:
             if len(versions) != 1 or not isinstance(versions[0][0], str):
                 return "invalid_data", None

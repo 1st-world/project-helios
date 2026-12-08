@@ -14,12 +14,16 @@ from services.project_access import ProjectReadError
 from services.project_overview import build_project_overview
 from services.project_reader import SCAN_WORK_WINDOWS, ProjectReader, has_inaccessible_omissions, uses_scan_budget
 from services.project_tools import FUNCTION_PREFIX, TOOL_NAMES, validate_arguments
+from services.work_approval import APPROVAL_DENIED, SKIPPED_AFTER_DENIAL
 from services.work_resume import WorkspaceCheckpoint, workspace_checkpoint
 
 
 MAX_RECHECK_PAGES = 32
 RECHECK_SECONDS = 5
-_NON_EVIDENCE_ERRORS = {"cursor_expired", "invalid_cursor", "cursor_capacity", "invalid_arguments", "mcp_argument_limit"}
+_NON_EVIDENCE_ERRORS = {
+    "cursor_expired", "invalid_cursor", "cursor_capacity", "invalid_arguments", "mcp_argument_limit",
+    APPROVAL_DENIED, SKIPPED_AFTER_DENIAL,
+}
 _INCONCLUSIVE_READ_ERRORS = _NON_EVIDENCE_ERRORS | {
     "workspace_changed", "workspace_required", "ignore_policy_unavailable",
     "directory_changed", "file_changed", "file_identity_unavailable", "result_limit",

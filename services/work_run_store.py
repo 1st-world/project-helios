@@ -14,6 +14,7 @@ from hashlib import sha256
 from pathlib import Path
 from threading import RLock
 from time import monotonic
+from typing import Literal
 from uuid import uuid4
 
 from models.message import Message
@@ -22,15 +23,22 @@ from services.context_budget import ContextChangedError
 from services.json_storage import decode_storage_json
 from services.project_proposal import MAX_PROPOSAL_RECORD_BYTES, PreparedProjectProposal, ProjectProposalError
 from services.project_target import ProjectTargetRevision
+from services.project_tools import RESULT_CONTRACT_VERSION
 from services.response_outcome import ResponseOutcome
 from services.usage_store_calls import CallUsageStore
+from services.work_approval import (
+    APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, ApprovalRule, WorkActionIntent, approval_rule,
+)
 from services.work_handoff import (
     WorkHandoffError, build_handoff_material, build_work_history, render_handoff_history,
 )
 
-WORK_RUN_SCHEMA_VERSION = "0.3"
+WORK_RUN_SCHEMA_VERSION = "0.4"
+OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3"}
 ACTIVE_STATES = {"preparing", "model", "tools", "ready"}
 TERMINAL_STATES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
+DORMANT_DEADLINES = {"paused": "pause_expires_at", "waiting_approval": "approval_expires_at"}
+DORMANT_STATES = frozenset(DORMANT_DEADLINES)
 PAUSE_RETENTION = timedelta(hours=24)
 
 
@@ -104,12 +112,12 @@ class WorkRunStore:
                 row = self.connection.execute(
                     "SELECT value FROM work_metadata WHERE key='schema_version'"
                 ).fetchone()
-                if row is None or row[0] not in {"0.1", "0.2", WORK_RUN_SCHEMA_VERSION}:
+                if row is None or row[0] not in OLDER_WORK_RUN_SCHEMAS | {WORK_RUN_SCHEMA_VERSION}:
                     raise ValueError("Unsupported work run schema.")
-                if (row[0] in {"0.2", WORK_RUN_SCHEMA_VERSION}
+                if (row[0] != "0.1"
                         and "work_execution_segments" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if (row[0] == WORK_RUN_SCHEMA_VERSION
+                if (row[0] in {"0.3", WORK_RUN_SCHEMA_VERSION}
                         and "work_segment_contexts" not in existing):
                     raise ValueError("Unsupported work run schema.")
             self.connection.executescript(
@@ -148,7 +156,7 @@ class WorkRunStore:
                 schema_version = self.connection.execute(
                     "SELECT value FROM work_metadata WHERE key='schema_version'",
                 ).fetchone()[0]
-                if schema_version not in {"0.1", "0.2", WORK_RUN_SCHEMA_VERSION}:
+                if schema_version not in OLDER_WORK_RUN_SCHEMAS | {WORK_RUN_SCHEMA_VERSION}:
                     raise ValueError("Unsupported work run schema.")
                 if schema_version == "0.1":
                     self._migrate_execution_segments()
@@ -357,7 +365,7 @@ class WorkRunStore:
             run = json.loads(raw)
             snapshot = run.get("snapshot", {})
             context = snapshot.pop("resume_context", None)
-            if isinstance(context, dict) and run["status"] in ACTIVE_STATES | {"paused"}:
+            if isinstance(context, dict) and run["status"] in ACTIVE_STATES | DORMANT_STATES:
                 self.connection.execute(
                     "INSERT OR IGNORE INTO work_resume_contexts VALUES (?, ?)",
                     (run_id, _json(context)),
@@ -443,8 +451,8 @@ class WorkRunStore:
             raise WorkContextUnavailableError(
                 "Work context belongs to another conversation."
             )
-        if data["status"] == "paused":
-            expires = data.get("pause_expires_at")
+        if deadline_field := DORMANT_DEADLINES.get(data["status"]):
+            expires = data.get(deadline_field)
             try:
                 expired = (
                     not expires or datetime.fromisoformat(expires).tzinfo is None
@@ -454,16 +462,19 @@ class WorkRunStore:
                 expired = True
             if expired:
                 identities = self._run_attachment_ids(data)
-                data.update(status="stopped", reason="pause_expired", finished_at=_now(),
+                previous_status = data["status"]
+                reason = "pause_expired" if previous_status == "paused" else "approval_expired"
+                data.update(status="stopped", reason=reason, finished_at=_now(),
                             pause_requested=False, active_started_at=None)
                 self._clear_checkpoint_metadata(data)
                 with self.connection:
                     changed = self.connection.execute(
                         "UPDATE work_runs SET status='stopped', data=? "
-                        "WHERE id=? AND status='paused'", (_json(data), run_id),
+                        "WHERE id=? AND status=? AND data=?",
+                        (_json(data), run_id, previous_status, row[0]),
                     ).rowcount
                     if changed:
-                        self._clear_checkpoint(data)
+                        self._clear_terminal_payloads(data)
                         self.connection.execute(
                             "UPDATE tool_steps SET status='stopped' WHERE run_id=? "
                             "AND status IN ('pending', 'in_progress')", (run_id,),
@@ -498,7 +509,7 @@ class WorkRunStore:
     @staticmethod
     def _run_attachment_ids(run: dict) -> set[str]:
         """Collect immutable upload owners only while a run can still use its checkpoint."""
-        if run["status"] not in ACTIVE_STATES | {"paused"}:
+        if run["status"] not in ACTIVE_STATES | DORMANT_STATES:
             return set()
         snapshot = run.get("snapshot", {})
         return {
@@ -513,6 +524,8 @@ class WorkRunStore:
         """Remove lightweight continuation metadata before encoding a terminal transition."""
         run.pop("checkpoint", None)
         run.pop("pending_handoff", None)
+        run.pop("pending_approval", None)
+        run.pop("approval_expires_at", None)
         if isinstance(run.get("snapshot"), dict):
             run["snapshot"].pop("resume_context", None)
             run["snapshot"].pop("has_resume_context", None)
@@ -527,6 +540,15 @@ class WorkRunStore:
         self.connection.execute(
             "DELETE FROM work_segment_contexts WHERE run_id=?", (run["id"],),
         )
+
+    def _clear_terminal_payloads(self, run: dict) -> None:
+        """Release private input and obsolete drafts within a terminal transition."""
+        self.connection.execute(
+            "DELETE FROM work_project_proposals WHERE run_id=? AND published_at IS NULL "
+            "AND (? != 'completed' OR segment_id != ?)",
+            (run["id"], run["status"], run.get("execution_segment_id")),
+        )
+        self._clear_checkpoint(run)
 
     def _archive_refresh_observations(self, run_id: str) -> None:
         """Retain only the final evidence scope before private resume input is cleared."""
@@ -592,10 +614,11 @@ class WorkRunStore:
             return any(identity in identities for identities in self._attachment_owners.values())
 
     def next_pause_expiry(self) -> float | None:
-        """Return the earliest dormant checkpoint deadline for the main-loop scheduler."""
+        """Return the earliest pause or approval deadline for the main-loop scheduler."""
         values = []
         for (raw,) in self.connection.execute(
-            "SELECT json_extract(data, '$.pause_expires_at') FROM work_runs WHERE status='paused'",
+            "SELECT json_extract(data, CASE status WHEN 'paused' THEN '$.pause_expires_at' "
+            "ELSE '$.approval_expires_at' END) FROM work_runs WHERE status IN ('paused', 'waiting_approval')",
         ):
             try:
                 value = datetime.fromisoformat(raw)
@@ -608,21 +631,21 @@ class WorkRunStore:
         return min(values) if values else None
 
     def prune_paused(self) -> set[str]:
-        """Expire due checkpoints on the owning thread and report released upload owners."""
+        """Expire due dormant runs on the owning thread and report released upload owners."""
         released = set()
         for (run_id,) in self.connection.execute(
-            "SELECT id FROM work_runs WHERE status='paused'",
+            "SELECT id FROM work_runs WHERE status IN ('paused', 'waiting_approval')",
         ).fetchall():
             with self._attachment_lock:
                 before = self._attachment_owners.get(run_id, set()).copy()
-            if self.get(run_id)["status"] != "paused":
+            if self.get(run_id)["status"] not in DORMANT_STATES:
                 released.update(before)
         return released
 
     def _state(self, run_id: str, status: str, **details: object) -> None:
         """Update run metadata within the caller's transaction."""
         data = self.get(run_id)
-        if status == "paused" or status in TERMINAL_STATES:
+        if status in DORMANT_STATES | TERMINAL_STATES:
             if details.get("reason") == "process_exit":
                 data["active_elapsed_seconds"] = data.get("active_elapsed_seconds", 0.0)
                 data["active_time_incomplete"] = True
@@ -634,12 +657,7 @@ class WorkRunStore:
         if status in TERMINAL_STATES:
             if status == "completed":
                 self._archive_refresh_observations(run_id)
-            self.connection.execute(
-                "DELETE FROM work_project_proposals WHERE run_id=? AND published_at IS NULL "
-                "AND (? != 'completed' OR segment_id != ?)",
-                (run_id, status, data["execution_segment_id"]),
-            )
-            self._clear_checkpoint(data)
+            self._clear_terminal_payloads(data)
             if details.get("reason") == "process_exit":
                 data.update(finished_at=None, recovered_at=_now())
             else:
@@ -1052,6 +1070,128 @@ class WorkRunStore:
                     (run_id, segment_id),
                 )]
 
+    def request_tool_approval(
+        self, run_id: str, response_id: str, call_id: str, intent: WorkActionIntent, *,
+        expected_execution_revision: int, matched_rules: tuple[ApprovalRule, ...] = (),
+    ) -> dict:
+        """Persist the next unclaimed action and suspend execution before any side effect."""
+        if approval_rule(intent.effect, *matched_rules, eligible=True) != "ask":
+            raise ValueError("The verified action does not require an approval decision.")
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            run = self.get(run_id)
+            if (run["status"] != "tools" or run["execution_revision"] != expected_execution_revision
+                    or self.segment_context(run_id) is None
+                    or not self._checkpoint_valid(run_id, "tools")):
+                raise ValueError("This work run cannot wait for tool approval.")
+            call = next(iter(self.pending_tools(run_id)), None)
+            if call is None or (call["response_id"], call["call_id"]) != (response_id, call_id):
+                raise ValueError("Only the next pending action can request approval.")
+            revision = run.get("approval_revision", 0) + 1
+            approval = {
+                "revision": revision, "response_id": response_id, "call_id": call_id,
+                "segment_id": self._segment_id(run), "execution_revision": expected_execution_revision,
+                "fingerprint": intent.fingerprint(call),
+            }
+            self._state(
+                run_id, "waiting_approval", approval_revision=revision, pending_approval=approval,
+                approval_expires_at=(datetime.now(timezone.utc) + PAUSE_RETENTION).isoformat(),
+            )
+        self._active_segments.pop(run_id, None)
+        self._notify_pause_changed()
+        return self.get(run_id)
+
+    def decide_tool_approval(
+        self, run_id: str, conversation_id: str, *, expected_revision: int,
+        decision: Literal["approve", "deny"], current_intent: WorkActionIntent | None = None,
+        matched_rules: tuple[ApprovalRule, ...] = (),
+    ) -> dict:
+        """Resume once, claiming an approved action or closing the denied response batch."""
+        if decision not in {"approve", "deny"} or type(expected_revision) is not int:
+            raise ValueError("Invalid tool approval decision.")
+        run = self.get(run_id, conversation_id)
+        if not self.approval_matches(run) or run["approval_revision"] != expected_revision:
+            raise ValueError("The pending approval changed or expired.")
+        segment_id = self._segment_id(run)
+        if self.segment_context(run_id, segment_id) is None:
+            raise WorkContextUnavailableError("Saved approval continuation is missing.")
+        approval = run["pending_approval"]
+        batch = self.pending_tools(run_id)
+        if (not batch or (batch[0]["response_id"], batch[0]["call_id"])
+                != (approval.get("response_id"), approval.get("call_id"))):
+            raise ValueError("The approved action is no longer next in the response.")
+        call = batch[0]
+        if decision == "approve" and (
+            current_intent is None
+            or approval_rule(current_intent.effect, *matched_rules, eligible=True) == "block"
+            or current_intent.fingerprint(call) != approval.get("fingerprint")
+        ):
+            raise ValueError("The action or its verified target has changed since review.")
+        resumed = {
+            **run, "status": "tools", "active_started_at": _now(),
+            "execution_revision": run["execution_revision"] + 1,
+        }
+        resumed.pop("pending_approval")
+        resumed.pop("approval_expires_at")
+        recorded = {**approval, "decision": decision, "decided_at": _now()}
+        with self.connection:
+            changed = self.connection.execute(
+                "UPDATE work_runs SET status='tools', data=? WHERE id=? AND conversation_id=? "
+                "AND status='waiting_approval' AND json_extract(data, '$.approval_revision')=?",
+                (_json(resumed), run_id, conversation_id, expected_revision),
+            ).rowcount
+            if not changed:
+                raise ValueError("The pending approval was already resolved.")
+            if decision == "approve":
+                self._write_approval_step(run_id, segment_id, call, "in_progress", {
+                    "started": True, "approval": recorded,
+                })
+            else:
+                for pending in batch:
+                    if pending["response_id"] != call["response_id"]:
+                        break
+                    denied = pending["call_id"] == call["call_id"]
+                    self._write_approval_step(run_id, segment_id, pending, "failed", {
+                        "approval": recorded if denied else None,
+                        "output": _json({
+                            "contract_version": RESULT_CONTRACT_VERSION,
+                            "error": {"code": APPROVAL_DENIED if denied else SKIPPED_AFTER_DENIAL},
+                        }),
+                    })
+        self._active_segments[run_id] = monotonic()
+        self._notify_pause_changed()
+        return resumed
+
+    @staticmethod
+    def approval_matches(run: dict) -> bool:
+        """Validate the pending decision's stored ownership and action identity."""
+        approval = run.get("pending_approval")
+        return (
+            run["status"] == "waiting_approval" and isinstance(approval, dict)
+            and type(approval.get("revision")) is int and approval["revision"] > 0
+            and approval["revision"] == run.get("approval_revision")
+            and type(approval.get("execution_revision")) is int and approval["execution_revision"] >= 0
+            and approval.get("segment_id") == run.get("execution_segment_id")
+            and approval.get("execution_revision") == run.get("execution_revision")
+            and all(isinstance(approval.get(key), str) and approval[key]
+                    for key in ("segment_id", "response_id", "call_id"))
+            and isinstance(approval.get("fingerprint"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", approval["fingerprint"]) is not None
+        )
+
+    def _write_approval_step(
+        self, run_id: str, segment_id: str, call: dict, status: str, fields: dict,
+    ) -> None:
+        """Update an unclaimed step within the transaction that resolved its approval."""
+        data = {key: value for key, value in call.items() if key != "response_id"}
+        changed = self.connection.execute(
+            "UPDATE tool_steps SET status=?, data=? WHERE run_id=? AND segment_id=? "
+            "AND response_id=? AND call_id=? AND status='pending'",
+            (status, _json({**data, **fields}), run_id, segment_id, call["response_id"], call["call_id"]),
+        ).rowcount
+        if not changed:
+            raise ValueError("The tool request was already claimed.")
+
     def begin_call(
         self, run_id: str, call_id: str, conversation_id: str | None,
         *, expected_segment_id: str | None = None,
@@ -1177,8 +1317,10 @@ class WorkRunStore:
             return bool(self.connection.execute(
                 "UPDATE tool_steps SET status='in_progress', "
                 "data=json_set(data, '$.started', json('true')) WHERE run_id=? "
-                "AND segment_id=? AND response_id=? AND call_id=? AND status='pending'",
-                (run_id, segment_id, response_id, call_id),
+                "AND segment_id=? AND response_id=? AND call_id=? AND status='pending' "
+                "AND EXISTS (SELECT 1 FROM work_runs WHERE id=tool_steps.run_id AND status='tools' "
+                "AND json_extract(data, '$.execution_revision')=?)",
+                (run_id, segment_id, response_id, call_id, run["execution_revision"]),
             ).rowcount)
 
     def tool_result(
@@ -1188,7 +1330,8 @@ class WorkRunStore:
         """Record the original tool result once, rejecting conflicting retransmissions."""
         if not isinstance(output, str):
             raise ValueError("Tool output must be a string.")
-        segment_id = self._segment_id(self.get(run_id))
+        run = self.get(run_id)
+        segment_id = self._segment_id(run)
         row = self.connection.execute(
             "SELECT status, data FROM tool_steps "
             "WHERE run_id=? AND segment_id=? AND response_id=? AND call_id=?",
@@ -1203,15 +1346,24 @@ class WorkRunStore:
             if row[0] != status or _json(data) != _json(result):
                 raise ValueError("Conflicting tool result.")
             return
-        if (self.get(run_id)["status"] != "tools"
-                or row[0] not in {"pending", "in_progress"}):
+        if run["status"] != "tools" or row[0] not in {"pending", "in_progress"}:
             raise ValueError("The work run no longer accepts tool results.")
         with self.connection:
-            self.connection.execute(
+            changed = self.connection.execute(
                 "UPDATE tool_steps SET status=?, data=? "
-                "WHERE run_id=? AND segment_id=? AND response_id=? AND call_id=?",
-                (status, _json(result), run_id, segment_id, response_id, call_id),
-            )
+                "WHERE run_id=? AND segment_id=? AND response_id=? AND call_id=? AND status=? AND data=? "
+                "AND EXISTS (SELECT 1 FROM work_runs WHERE id=tool_steps.run_id AND status='tools' "
+                "AND json_extract(data, '$.execution_revision')=?)",
+                (status, _json(result), run_id, segment_id, response_id, call_id,
+                 *row, run["execution_revision"]),
+            ).rowcount
+            if not changed:
+                saved = self.connection.execute(
+                    "SELECT status, data FROM tool_steps WHERE run_id=? AND segment_id=? AND response_id=? AND call_id=?",
+                    (run_id, segment_id, response_id, call_id),
+                ).fetchone()
+                if saved != (status, _json(result)):
+                    raise ValueError("The tool result could no longer be recorded.")
 
     def steps(self, run_id: str, *, segment_id: str | None = None) -> list[dict]:
         """Return complete model steps in request order, without a page truncation."""
@@ -1270,14 +1422,16 @@ class WorkRunStore:
             raise WorkContextUnavailableError("Saved work history cannot be replayed completely.") from None
 
     def verification_observations(self, run_id: str, *, limit: int, from_position: int = 0) -> list[dict]:
-        """Read bounded completed evidence from the current Workspace revision onward."""
+        """Read bounded Workspace evidence without counting actions skipped by approval."""
         observations = []
         rows = self.connection.execute(
             "SELECT t.data FROM tool_steps t JOIN work_execution_segments s "
             "ON s.run_id=t.run_id AND s.id=t.segment_id WHERE t.run_id=? AND s.position>=? "
             "AND t.status IN ('completed', 'failed') "
             "AND COALESCE(json_extract(s.data, '$.state'), 'committed')='committed' "
-            "ORDER BY t.rowid LIMIT ?", (run_id, from_position, limit),
+            "AND COALESCE(CASE WHEN json_valid(json_extract(t.data, '$.output')) "
+            "THEN json_extract(json_extract(t.data, '$.output'), '$.error.code') END, '') NOT IN (?, ?) "
+            "ORDER BY t.rowid LIMIT ?", (run_id, from_position, APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, limit),
         )
         for (raw,) in rows:
             tool = json.loads(raw)
@@ -1415,6 +1569,13 @@ class WorkRunStore:
                 recovered = None
             if recovered is not None:
                 proposal_revision = recovered[0]
+        approval = run.get("pending_approval")
+        pending = {}
+        if self.approval_matches(run):
+            pending = {
+                "pending_approval": {key: approval.get(key) for key in ("revision", "response_id", "call_id")},
+                "approval_expires_at": run.get("approval_expires_at"),
+            }
         return {
             **{key: run.get(key) for key in (
                 "id", "conversation_id", "status", "kind", "started_at",
@@ -1425,6 +1586,7 @@ class WorkRunStore:
                 "last_handoff_failure",
             )},
             "checkpoint_revision": run.get("checkpoint_revision", 0),
+            **pending,
             "active_elapsed_seconds": self.active_elapsed(run["id"]),
             "pause_available": (
                 run["status"] in {"preparing", "model", "tools"}
@@ -1968,7 +2130,7 @@ class WorkRunStore:
             self._stop(run_id, status, reason)
         self._index_attachments(self.get(run_id))
         self._notify_attachments(identities)
-        if run["status"] == "paused" or self.get(run_id)["status"] == "paused":
+        if run["status"] in DORMANT_STATES or self.get(run_id)["status"] in DORMANT_STATES:
             self._notify_pause_changed()
 
     def _stop(self, run_id: str, status: str, reason: str | None) -> None:
@@ -2000,7 +2162,7 @@ class WorkRunStore:
     def delete(self, run_id: str) -> None:
         """Delete dormant or terminal content while retaining separate usage rows."""
         run = self.get(run_id)
-        if run["status"] not in TERMINAL_STATES | {"paused"}:
+        if run["status"] not in TERMINAL_STATES | DORMANT_STATES:
             raise ValueError("Active work runs cannot be deleted.")
         identities = self._run_attachment_ids(run)
         with self.connection:
@@ -2009,13 +2171,13 @@ class WorkRunStore:
             self._attachment_owners.pop(run_id, None)
         self._active_segments.pop(run_id, None)
         self._notify_attachments(identities)
-        if run["status"] == "paused":
+        if run["status"] in DORMANT_STATES:
             self._notify_pause_changed()
 
     def forget_conversation(self, conversation_id: str) -> None:
         """Discard dormant checkpoints for a deleted conversation while retaining its history."""
         for (run_id,) in self.connection.execute(
-            "SELECT id FROM work_runs WHERE conversation_id=? AND status='paused'",
+            "SELECT id FROM work_runs WHERE conversation_id=? AND status IN ('paused', 'waiting_approval')",
             (conversation_id,),
         ).fetchall():
             self.finish(run_id, "cancelled", reason="conversation_deleted")
@@ -2027,22 +2189,26 @@ class WorkRunStore:
 
     def paused_run(self, conversation_id: str) -> dict | None:
         """Find unresolved paused work without discarding its input when the branch changes."""
+        return self.dormant_run(conversation_id, status="paused")
+
+    def dormant_run(self, conversation_id: str, *, status: str | None = None) -> dict | None:
+        """Find an unresolved continuation after expiring any due checkpoint."""
         for (run_id,) in self.connection.execute(
-            "SELECT id FROM work_runs WHERE conversation_id=? AND status='paused' "
-            "ORDER BY rowid DESC", (conversation_id,),
+            "SELECT id FROM work_runs WHERE conversation_id=? AND status IN ('paused', 'waiting_approval') "
+            "AND (? IS NULL OR status=?) ORDER BY rowid DESC", (conversation_id, status, status),
         ).fetchall():
             run = self.get(run_id, conversation_id)
-            if run["status"] == "paused":
+            if run["status"] in DORMANT_STATES and (status is None or run["status"] == status):
                 return run
         return None
 
     def unfinished_status(self, conversation_id: str) -> str | None:
         """Read a protection state without loading or expiring a resumable checkpoint."""
-        states = (*sorted(ACTIVE_STATES), "paused")
+        states = sorted(ACTIVE_STATES | DORMANT_STATES)
         placeholders = ", ".join("?" for _ in states)
         row = self.connection.execute(
             f"SELECT status FROM work_runs WHERE conversation_id=? AND status IN ({placeholders}) "
-            "ORDER BY status='paused' DESC LIMIT 1",
+            "ORDER BY status IN ('paused', 'waiting_approval') DESC LIMIT 1",
             (conversation_id, *states),
         ).fetchone()
         return row[0] if row is not None else None

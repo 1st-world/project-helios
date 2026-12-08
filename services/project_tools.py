@@ -13,6 +13,7 @@ from services.project_filename import (
 
 PROTOCOL_VERSION = "2026-07-28"
 SERVER_VERSION = "0.1"
+RESULT_CONTRACT_VERSION = "0.1"
 FUNCTION_PREFIX = "helios_project_"
 TOOL_NAMES = ("list_files", "search_filename", "search_text", "read_file")
 TOOL_PROGRESS_UNITS = {"search_filename": "files", "search_text": "bytes", "read_file": "bytes"}
@@ -53,7 +54,7 @@ COUNTS = {"type": "object", "propertyNames": {"pattern": "^[a-z_]+$"},
 OUTPUT_SCHEMA = {
     "type": "object",
     "properties": {
-        "contract_version": {"const": "0.1"},
+        "contract_version": {"const": RESULT_CONTRACT_VERSION},
         "scope": {"type": "string"},
         "items": {"type": "array", "maxItems": 256,
                   "items": {"oneOf": list(ITEM_SCHEMAS.values())}},

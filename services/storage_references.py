@@ -14,7 +14,7 @@ from typing import TypeGuard
 from models.attachment import ATTACHMENT_SOURCES
 from models.conversation import Conversation
 from services.json_storage import decode_storage_json
-from services.work_run_store import ACTIVE_STATES, TERMINAL_STATES, WorkRunStore
+from services.work_run_store import ACTIVE_STATES, DORMANT_DEADLINES, DORMANT_STATES, TERMINAL_STATES, WorkRunStore
 
 
 CONVERSATIONS = "conversation"
@@ -76,12 +76,13 @@ class Run:
 
 
 @dataclass(frozen=True)
-class PausedRun:
-    """Retain the branch authority of an unexpired paused run."""
+class DormantBranch:
+    """Retain the branch authority of an unexpired work continuation."""
 
     owner: str
     version: int
     source: UserReference
+    status: str
 
 
 @dataclass
@@ -90,7 +91,7 @@ class WorkReferences:
 
     runs: dict[str, Run | None] = field(default_factory=dict)
     calls: dict[str, str] = field(default_factory=dict)
-    paused: list[PausedRun] = field(default_factory=list)
+    dormant: list[DormantBranch] = field(default_factory=list)
     uploads: set[str] = field(default_factory=set)
     findings: set[Finding] = field(default_factory=set)
 
@@ -155,8 +156,8 @@ def _upload_ids(sources: object) -> set[str]:
             if source.source == "upload"}
 
 
-def _source_reference(run: dict, snapshot: dict) -> PausedRun:
-    """Read the branch revision and exact source turn stored by a paused run."""
+def _source_reference(run: dict, snapshot: dict) -> DormantBranch:
+    """Read the branch revision and exact source turn of a dormant run."""
     source = snapshot.get("source_message")
     if (not isinstance(source, dict) or type(source.get("user_index")) is not int
             or source["user_index"] < 0 or not _identifier(source.get("created_at"))
@@ -164,10 +165,12 @@ def _source_reference(run: dict, snapshot: dict) -> PausedRun:
             or len(source["content_sha256"]) != 64
             or any(character not in "0123456789abcdef" for character in source["content_sha256"])
             or type(run.get("base_version")) is not int or run["base_version"] < 0):
-        raise ValueError("Invalid paused source turn.")
-    return PausedRun(run["conversation_id"], run["base_version"], UserReference(
-        source["user_index"], source["created_at"], source["content_sha256"],
-    ))
+        raise ValueError("Invalid dormant source turn.")
+    return DormantBranch(
+        run["conversation_id"], run["base_version"],
+        UserReference(source["user_index"], source["created_at"], source["content_sha256"]),
+        run["status"],
+    )
 
 
 def _resume_input(db: sqlite3.Connection, tables: set[str], run_id: str, snapshot: dict) -> dict | None:
@@ -184,11 +187,12 @@ def _check_continuation(
     result: WorkReferences,
 ) -> None:
     """Check checkpoint ownership while respecting expiration and earlier schemas."""
-    paused = run["status"] == "paused"
-    if paused:
-        expires = datetime.fromisoformat(run["pause_expires_at"])
+    status = run["status"]
+    dormant = status in DORMANT_STATES
+    if deadline_field := DORMANT_DEADLINES.get(run["status"]):
+        expires = datetime.fromisoformat(run[deadline_field])
         if expires.tzinfo is None:
-            raise ValueError("Paused expiration must be timezone-aware.")
+            raise ValueError("A dormant work deadline must be timezone-aware.")
         if expires <= now:
             return
     snapshot = run.get("snapshot", {})
@@ -197,14 +201,26 @@ def _check_continuation(
     separated = snapshot.get("has_resume_context") is True
     indexed = _upload_ids(snapshot.get("resume_attachment_sources", []))
     result.uploads.update(indexed)
-    if paused:
+    if status == "paused":
         boundary = run if segmented else {**run, "execution_revision": 0}
         if not WorkRunStore._checkpoint_matches(boundary):
             raise ValueError("Invalid paused boundary.")
-        result.paused.append(_source_reference(run, snapshot))
+    elif status == "waiting_approval":
+        if not segmented or not WorkRunStore.approval_matches(run):
+            raise ValueError("Invalid approval boundary.")
+        approval = run["pending_approval"]
+        tool = db.execute(
+            "SELECT 1 FROM tool_steps WHERE run_id=? AND segment_id=? "
+            "AND response_id=? AND call_id=? AND status='pending'",
+            (run["id"], approval["segment_id"], approval["response_id"], approval["call_id"]),
+        ).fetchone()
+        if tool is None:
+            raise ValueError("An approval requires its unclaimed tool step.")
+    if dormant:
+        result.dormant.append(_source_reference(run, snapshot))
     if not separated and "resume_context" not in snapshot:
-        if paused:
-            raise ValueError("Paused input is not linked.")
+        if dormant:
+            raise ValueError("Dormant work input is not linked.")
         return
     context = _resume_input(db, tables, run["id"], snapshot)
     if not isinstance(context, dict):
@@ -213,7 +229,7 @@ def _check_continuation(
     result.uploads.update(uploads)
     if separated and indexed != uploads:
         raise ValueError("Stored and indexed upload references differ.")
-    if paused and "work_segment_contexts" in tables:
+    if dormant and "work_segment_contexts" in tables:
         for (raw,) in db.execute(
             "SELECT c.data FROM work_execution_segments s LEFT JOIN work_segment_contexts c "
             "ON c.run_id=s.run_id AND c.segment_id=s.id "
@@ -239,7 +255,7 @@ def read_work(db: sqlite3.Connection | None) -> WorkReferences:
         try:
             run = _document(raw)
             if (not _identifier(identity) or not _identifier(owner) or not isinstance(status, str)
-                    or status not in ACTIVE_STATES | TERMINAL_STATES | {"paused"}
+                    or status not in ACTIVE_STATES | TERMINAL_STATES | DORMANT_STATES
                     or (run.get("id"), run.get("conversation_id"), run.get("status")) != (identity, owner, status)):
                 raise ValueError("Work row identity or state is inconsistent.")
         except (TypeError, ValueError, RecursionError):
@@ -255,7 +271,7 @@ def read_work(db: sqlite3.Connection | None) -> WorkReferences:
             if not segment:
                 result.findings.add(Finding(WORK_RUNS, "missing_reference", "work_segment_missing",
                                             "A work record refers to an execution segment it does not own."))
-        if status in ACTIVE_STATES | {"paused"}:
+        if status in ACTIVE_STATES | DORMANT_STATES:
             try:
                 _check_continuation(db, tables, run, segmented=segmented, now=now, result=result)
             except (TypeError, ValueError, KeyError, RecursionError):
@@ -424,15 +440,16 @@ class StorageReferences:
 
     def check_work(self) -> Iterator[Finding]:
         """Check dormant branches and call links without requiring historical transcripts."""
-        for paused in self.work.paused:
-            conversation = self.conversations.get(paused.owner)
+        for branch in self.work.dormant:
+            prefix = "approval" if branch.status == "waiting_approval" else "paused"
+            conversation = self.conversations.get(branch.owner)
             if conversation is not None:
-                if paused.version != conversation.version or paused.source not in conversation.users:
-                    yield Finding(conversation.path, "review", "paused_source_changed",
-                                  "The current transcript no longer matches a paused work source.")
-            elif self.conversation_files is not None and f"{paused.owner}.json" not in self.conversation_files:
-                yield Finding(WORK_RUNS, "review", "paused_conversation_missing",
-                              "An unexpired paused run has no saved conversation to resume in.")
+                if branch.version != conversation.version or branch.source not in conversation.users:
+                    yield Finding(conversation.path, "review", f"{prefix}_source_changed",
+                                  "The current transcript no longer matches the saved work source.")
+            elif self.conversation_files is not None and f"{branch.owner}.json" not in self.conversation_files:
+                yield Finding(WORK_RUNS, "review", f"{prefix}_conversation_missing",
+                              "An unexpired work continuation has no saved conversation to resume in.")
         if self.usage is None:
             return
         for call_id, run_id in self.work.calls.items():

@@ -159,7 +159,7 @@ class AppRuntime:
                 logger.exception("Could not import historical conversation usage")
 
     async def expire_paused_runs(self) -> None:
-        """Release paused payloads at their exact deadline without periodic polling."""
+        """Release dormant work payloads at their exact deadline without periodic polling."""
         failures = 0
         while True:
             self.pause_deadline_changed.clear()
@@ -169,7 +169,7 @@ class AppRuntime:
                 failures = 0
             except (sqlite3.Error, OSError):
                 failures += 1
-                logger.warning("Paused checkpoint expiry was deferred because storage is unavailable.")
+                logger.warning("Work checkpoint expiry was deferred because storage is unavailable.")
                 deadline = datetime.now(timezone.utc).timestamp() + min(2 ** min(failures, 6), 60)
             if deadline is None:
                 await self.pause_deadline_changed.wait()

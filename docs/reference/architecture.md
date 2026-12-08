@@ -84,6 +84,8 @@ Work storage `0.3` adds the optional `work_project_proposals` table. Each run ke
 
 Only a successfully adopted reply publishes the current segment's intact draft. The run list, run detail, and proposal reads can reconcile interrupted publication if the exact reply is present. Branch edits and reply replacements also attempt recovery before removing previous replies. Failed or cancelled runs discard drafts. Published proposals follow run or conversation deletion and remain available for historical review while their conversation exists. Read-only review checks the persisted Workspace binding and current exact target again.
 
+Work storage `0.4` adds a `waiting_approval` boundary to the ordered tool ledger. The store binds the next action to its run, segment, approval revision, and a digest of the verified target and call input. Approval requires the current segment's saved input. A decision atomically claims the approved step or records the denial and skipped calls in the versioned tool result format. Evidence checks omit those calls. As with Pause, waiting excludes review time, protects the conversation branch, and expires after 24 hours. Expiry clears prepared inputs and unpublished proposals. Deep diagnostics check branch and segment inputs for both dormant states. This is a storage foundation for later approval controls and streaming integration.
+
 Provisional local resource limits are 64 KiB per result, 256 KiB per stdio message, and 2 KiB per text fragment. A listing or a read starting at line 1 allows 1 MiB, 2,048 steps, and 5 seconds of cooperative work. A filename or text search or a read starting after line 1 allows 32 MiB, 65,536 steps, and 30 seconds of cooperative work. Individual filesystem calls can take longer. Results allow up to 256 listing entries, 128 filename or text matches, or 128 read fragments, with a traversal depth of 32 and 16 cursors per session that expire after 5 idle minutes. Active ignore files must be valid UTF-8 within 64 KiB each. Invalid patterns, control characters, unsafe file types, or read failures never become empty policies. Workspace shows root policy status; invalid root rules block Explore before its Provider call. Invalid nested Git policies fail the operation that encounters them. These are not model token limits and do not change attachment limits.
 
 The SDK timeout defaults to 8 seconds for startup and ordinary calls, and 33 seconds for extended calls. The host sets a fallback deadline one second later, giving the SDK time to report the timeout and attempt cancellation. Cancellation, timeouts, protocol failures, and session closure clean up the process tree and discard cursors. Windows startup fails if a Job Object cannot be obtained. Arbitrary commands and external MCP servers are not accepted. See the [Explore API](api.md#progress-and-accounting) for saved failure reasons.
@@ -200,7 +202,7 @@ App versions and storage schema versions are managed independently. During alpha
 | Workspace binding | `"0.1"` | [models/workspace.py](../../models/workspace.py) |
 | Attachment manifest | `"0.2"` | [services/attachment_store.py](../../services/attachment_store.py) |
 | Message attachment references | `"0.1"` | [models/attachment.py](../../models/attachment.py) |
-| Work run database | `"0.3"` | [services/work_run_store.py](../../services/work_run_store.py) |
+| Work run database | `"0.4"` | [services/work_run_store.py](../../services/work_run_store.py) |
 | Message run references | `"0.1"` | [models/message.py](../../models/message.py) |
 | Public reasoning summary | `"0.1"` | [models/reasoning.py](../../models/reasoning.py) |
 
@@ -232,7 +234,7 @@ This MINOR/PATCH distinction is Helios's alpha policy. Alpha releases use the `-
 
 ### Storage and the end of alpha
 
-The run database uses string schema `"0.3"`; optional message run references use the independent string schema `"0.1"`. New message references record `run_schema_version` and `run_id`. Existing conversations without run references remain readable; run support does not batch-rewrite them to backfill those references. Unsupported versions are preserved without overwriting their originals.
+The run database uses string schema `"0.4"`. Optional message run references use the independent string schema `"0.1"` and record `run_schema_version` and `run_id`. Existing conversations without run references remain readable. Unsupported versions are preserved without overwriting their originals.
 
 - The current app version is **`0.6.0-alpha`**. Settings use **string schema `"0.2"`** and profiles retain **`"0.1"`**. These are not JSON decimals: `"0.1"` and `"0.10"` are distinct identifiers.
 - Settings `"0.1"` load without startup writes. The first explicit save preserves their exact bytes in `settings.json.v0.1-<sha256>.bak` before publishing `"0.2"`. The migration record identifies that source and its effective policy; any older migration provenance remains in the backed-up document. Legacy triggers of `0` retain original-history behavior with generation and saved-summary use disabled. Other existing profiles' memory permissions are unchanged.

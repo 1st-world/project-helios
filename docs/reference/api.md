@@ -317,7 +317,7 @@ Resume streams progress, reasoning summaries when supported, and usage as they a
 
 ### Execution segments and model handoff
 
-Work storage format `0.3` binds profiles and policies to execution segments, scopes Provider identifiers to each segment, and retains switched segments' prepared input in a separate private table. Existing `0.1` and `0.2` data migrate while preserving original snapshots, content and usage links. Checkpoints bind the segment to an increasing pause revision, and every execution claim advances its ownership revision so an older request cannot submit into or terminate a newer execution. Earlier checkpoints remain resumable. Conversation message run references retain format `0.1`.
+Work storage format `0.4` supports dormant tool approvals. Data from `0.1` through `0.3` migrate with original snapshots, content, and usage links. The store binds profiles and policies to execution segments, scopes Provider identifiers to each segment, and retains switched segments' prepared input in a private table. Checkpoints tie the segment to an increasing pause revision. Each execution claim advances its ownership revision to invalidate earlier claims. Earlier pauses remain resumable. Conversation message run references use format `0.1`.
 
 A model-handoff projection distinguishes prepared input, completed public messages, original tool results and reference ranges, and unexecuted requests. It excludes all reasoning and normalizes Provider-specific references, including earlier work embedded in prepared input, without rewriting saved source records. Unsupported references and missing results reject preparation rather than silently dropping content. Projection creates no model calls, tool execution, automatic summaries or checkpoint claims.
 

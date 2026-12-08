@@ -44,6 +44,7 @@ const stateNotes = new Map(Object.entries({
   workspace_in_use: 'The Workspace is in use.',
   memory_update_in_progress: 'A memory update is in progress.',
   work_run_paused: 'A work run is paused.',
+  work_run_waiting_approval: 'A work run is waiting for approval.',
   work_run_in_progress: 'A work run is in progress.',
   work_status_unavailable: 'Helios could not verify the work status.',
   in_use: 'Referenced by a conversation or a draft.',

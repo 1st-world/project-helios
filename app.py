@@ -69,7 +69,7 @@ from services.conversation_service import (
 )
 from services.context_policy import ContextPolicy
 from services.work_run_store import (
-    ACTIVE_STATES, WorkContextUnavailableError, WorkRunStore,
+    ACTIVE_STATES, DORMANT_STATES, WorkContextUnavailableError, WorkRunStore,
 )
 from services.work_resume import (
     CONNECTION_FINGERPRINT_VERSION, WorkspaceCheckpoint, connection_fingerprint,
@@ -1250,15 +1250,20 @@ def paused_work_metadata(conversation) -> dict | None:
     }
 
 
-def require_resolved_pause(conversation_id: str) -> None:
-    """Protect a saved pause from new turns, regeneration, recovery, and message edits."""
+def require_resolved_work_wait(conversation_id: str) -> None:
+    """Protect a saved continuation from a competing turn or branch edit."""
     runtime = current_runtime()
-    run = runtime.work_run_store.paused_run(conversation_id)
-    if run is not None:
-        raise HTTPException(status_code=409, detail={
-            "code": "work_run_paused", "run_id": run["id"],
-            "message": "This conversation has a paused run. Resume or discard it before sending another message or editing this branch.",
-        })
+    run = runtime.work_run_store.dormant_run(conversation_id)
+    if run is None:
+        return
+    waiting = run["status"] == "waiting_approval"
+    raise HTTPException(status_code=409, detail={
+        "code": "work_run_waiting_approval" if waiting else "work_run_paused", "run_id": run["id"],
+        "message": (
+            "This conversation has a pending approval. Resolve it or stop the work before starting another turn."
+            if waiting else "This conversation has a paused run. Resume or discard it before sending another message or editing this branch."
+        ),
+    })
 
 
 def work_resume_configuration(
@@ -1535,7 +1540,7 @@ async def stop_work_run(run_id: str, payload: WorkRunControlRequest):
     """Persist explicit Stop intent without releasing an active request's cleanup leases."""
     runtime = current_runtime()
     run = require_work_run(payload.conversation_id, run_id)
-    if run["status"] in ACTIVE_STATES | {"paused"}:
+    if run["status"] in ACTIVE_STATES | DORMANT_STATES:
         runtime.work_run_store.finish(run_id, "cancelled", reason="user_stopped")
     conversation = runtime.conversation_manager.get(payload.conversation_id)
     return {"run": runtime.work_run_store.public_metadata(
@@ -2009,7 +2014,7 @@ async def edit_message(
 ):
     """Edit a user message and return the truncated conversation branch."""
     runtime = current_runtime()
-    require_resolved_pause(conversation_id)
+    require_resolved_work_wait(conversation_id)
     try:
         conversation = runtime.conversation_manager.edit_user_message(
             conversation_id, message_index, payload.content
@@ -2928,9 +2933,9 @@ def conversation_cleanup_blocker(conversation_id: str) -> str | None:
         status = runtime.work_run_store.unfinished_status(conversation_id)
     except sqlite3.Error:
         return "work_status_unavailable"
-    if status is None:
-        return None
-    return "work_run_paused" if status == "paused" else "work_run_in_progress"
+    if status in DORMANT_STATES:
+        return f"work_run_{status}"
+    return "work_run_in_progress" if status is not None else None
 
 
 @router.get("/api/storage/conversations")
@@ -3768,7 +3773,7 @@ async def chat(payload: ChatRequest, request: Request = None):
                     payload.workspace_revision, payload.workspace_session_id, live_workspace,
                 )
                 require_selected_workspace(live_workspace)
-        require_resolved_pause(conversation.id)
+        require_resolved_work_wait(conversation.id)
         operation = runtime.context_recovery.begin(
             conversation.id, ticket=ticket,
             operation_id=operation_id,
