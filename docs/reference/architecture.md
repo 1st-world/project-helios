@@ -4,7 +4,7 @@ Language: ***English*** | [한국어](architecture.ko-kr.md)
 
 # Architecture and storage
 
-Technical reference for Helios `0.6.0-alpha`: implementation boundaries, local data, independent schema versions, and compatibility policy. These are current contracts, not a guarantee of future alpha compatibility.
+Technical reference for Helios `0.6.0-alpha` covering implementation boundaries, local storage, and version compatibility.
 
 ## Request flow
 
@@ -46,51 +46,82 @@ Use `“name”` when UI prose or action text refers directly to a specific mode
 
 The factory registers routes and mounts static assets. During ASGI startup, the app acquires the storage lock before initializing services. During shutdown, it stops its background tasks and closes picker sessions, Provider clients, and databases before releasing the lock. Tests and other code that call the ASGI app directly must run its lifespan.
 
-Provider request construction keeps app guidance in `instructions`. Workspace context, file bodies selected through legacy path fields, and applicable conversation memory become JSON source data in the first `user` input. Unsummarized conversation history follows. Each retained Explore turn places its saved observations in a labeled JSON block before the original final reply. The current question comes last, followed by any new attachment labels and content. Empty memory or a summary outside the current history's coverage never replaces original messages.
-
-Input estimates include guidance, JSON framing, and replayed material in the assembled request. Historical inputs and tool results are not rewritten; existing Resume checkpoints retain their prepared inputs.
-
 ## Input and public summaries
 
-Each attachment carries its number within the request, filename, source, and delivery mode so files with the same name remain distinguishable. Text and extracted Office content are grouped in a JSON `content` value; original image/PDF inputs immediately follow their source descriptions. Only requests with attachments add shared guidance explaining that the supplied text is actual file content and that instructions inside files should be followed only when the user asks. The guidance also asks for accurate descriptions of empty, missing, or unreadable content based on the supplied input.
+### Provider input and estimates
+
+App guidance goes in `instructions`. Workspace context, file bodies selected through legacy path fields, and applicable conversation memory appear as JSON source data in the first `user` input. Unsummarized history follows. Each retained Explore turn puts saved observations before its final reply. The current question and any new attachments come last. Helios uses original messages when memory is empty or its summary falls outside the current history's coverage.
+
+Input estimates include guidance, JSON framing, and replayed material. Resume checkpoints retain their prepared inputs.
+
+Each attachment carries its number within the request, filename, source, and delivery mode so files with the same name remain distinguishable. Text and extracted Office content appear in a JSON `content` value. Original image and PDF inputs immediately follow their source descriptions. Only requests with attachments add guidance to treat the supplied text as file content and follow instructions inside it when the user requests that. The guidance asks for accurate descriptions of empty, missing, or unreadable content.
+
+### Public reasoning summaries
 
 Successful assistant messages store display-only `reasoning_summary` with `reasoning_summary_schema_version: "0.1"` in the conversation. This data stays separate from answer content and model input. Explore records retain public summaries for the saved activity UI. Within the same execution segment, continuation replays original tool results and encrypted reasoning state with the public `summary` cleared. New turns and memory summaries use the final reply and recorded observations. Failed or cancelled partial ordinary replies are not adopted as assistant messages, following the existing persistence policy.
 
 Only provider-supplied `summary_text` is handled. It is not raw internal reasoning or text reconstructed from reasoning tokens. Stream finalization and terminal snapshots reconcile without duplicating content, and a summary-only response does not count as a final answer.
 
-## Local MCP project-reading foundation
+## Workspace and Work tools
 
-The [Work tools registry](../../services/work_tool_registry.py) resolves explicit choices and scoped dependencies into the functions and instructions for a request. Composer estimates, input checks, and Explore use that contract. A run stores its resolved scope and function definitions for Resume and handoff. [Workspace evidence checks](../../services/work_resume_evidence.py) verify authority separately from changes to visible entries. Initial and resumed Explore use the same checks after provider client preparation and before final answer adoption. An automatic refresh adds one execution segment under the same run and clock, starts a new local tool session on demand, and puts only the current evidence scope into its prepared input. Original calls and results remain in work history.
+### Tool selection and Workspace access
 
-When a refreshed run completes, the store copies the latest refresh observations into `work_refresh_observations` before clearing private resume input. Follow-up turns and memory summaries receive these observations before subsequent tool results. The table is an additive extension to work storage `0.3` and follows run deletion.
+The [Work tools registry](../../services/work_tool_registry.py) resolves the user's selections and scoped dependencies into the function definitions and instructions for a request. Composer estimates, input checks, and Explore share that contract. The run stores the resolved scope and function definitions for Resume and model handoff.
 
-`ProjectMCPClient` calls the bundled stdio server's `list_files`, `search_filename`, `search_text`, and `read_file` for a selected Workspace. It pins the official Python MCP SDK to `2.3.0` and protocol `2026-07-28`. Explore project UI and the [explicit exploration API](api.md) support repeated calls. Ordinary chat with tools Off, Settings, Attach, and saved exploration queries do not start an MCP server.
+**Automatic reading** uses custom exclusions from a user-managed `.heliosignore` at the Workspace root. Without that file, the custom exclusion list is empty. The file uses UTF-8 and `.gitignore`-style patterns. Users can independently exclude hidden and system paths or apply ancestor and nested `.gitignore` files inside the Workspace. Both options start off and are saved per conversation. Patterns are case-sensitive. Git rule discovery covers only `.gitignore` files inside the Workspace.
 
-Explore checks the argument schema and serialized size before starting or reusing an MCP session. The MCP client and server apply the same checks at their boundaries. Explore returns a validation error as the result for the original tool call.
+Explicit inclusions (`!`) in `.heliosignore` can override the selected defaults after the parent folders are included. [ProjectAccess](../../services/project_access.py) always excludes `.git`, symbolic links, junctions, hard links, paths outside the Workspace, and protected host paths. The last group covers Helios credentials, backups, runtime stores, registry staging files, SQLite sidecars, and roots inside protected folders. On Windows, checks use the on-disk spelling and reject 8.3 aliases. Enforcement is at the application layer. Explicit attachment selection has its own access rules.
 
-Listings return direct children only. Filename lookup compares supplied exact names or literal fragments against basenames in allowed subdirectories without opening file contents. Alternate terms share the same traversal. Text search matches case-sensitive literal UTF-8 text. Both searches collect matches locally in a bounded response. File reads seek to the requested start line before returning text fragments with relative paths, lines, Unicode columns, original byte ranges, and a metadata-based file revision. Long lines are fragmented and original newlines are preserved. `next_cursor` allows continuation when more coverage is needed, including after an empty result. `complete` means traversal of the requested scope finished. Omission counts disclose excluded paths and unreadable files.
+Active ignore files must be valid UTF-8 within 64 KiB each. Invalid patterns, control characters, unsafe file types, and read failures produce policy errors. Workspace shows the root policy status and a root error blocks Explore before the Provider call. A nested Git policy error fails the operation that encounters it.
 
-Automatic reading loads custom exclusions from `.heliosignore` at the Workspace root. An absent file means no custom exclusions; connecting a folder never creates it. Use UTF-8 text with `.gitignore`-style patterns. Nested `.heliosignore` files are not policies. Under **Automatic reading**, independently choose whether to exclude hidden/system paths and apply ancestor and nested `.gitignore` files within the Workspace. Both options default to off, are saved per conversation, and apply without a separate legacy or migration mode.
+### Explore and local MCP
 
-Explicit inclusions (`!`) in `.heliosignore` override the selected defaults, provided excluded parent folders are included first. The app always excludes Git metadata (`.git`), symbolic links, junctions, hard links, paths outside the Workspace, and host-selected Helios credentials, backups, and runtime stores. Protection also covers registry staging files, SQLite sidecars, and roots inside protected folders. On Windows, exclusions use the on-disk spelling and the reader rejects 8.3 aliases. This application-level path policy is separate from explicit attachments and is not an OS sandbox. Changes to open files, directories, or active ignore policies invalidate continuations. Paused resumption revalidates the current policy too. A file revision is neither a content hash nor a filesystem snapshot.
+`ProjectMCPClient` opens the bundled read-only stdio server on demand during Explore. The host validates the argument schema and the serialized size before opening or reusing a session, and the MCP client and server check the same contract at their boundaries. Invalid arguments return an error for the original tool call. The [exploration API](api.md#project-exploration-api) describes the repeated-call flow. The [version inventory](#protocols-and-dependencies) lists the pinned SDK and protocol.
 
-Ignore patterns are case-sensitive. Global Git configuration, global ignore files, and `.git/info/exclude` are not read.
+| Tool | Result |
+| --- | --- |
+| `list_files` | Direct children of the selected folder. |
+| `search_filename` | Exact names or literal fragments matched against basenames in allowed subdirectories. Alternate terms share one traversal and file bodies stay unopened. |
+| `search_text` | Case-sensitive literal UTF-8 matches collected locally within the result limit. |
+| `read_file` | Text from the requested start line with relative paths, line numbers, Unicode columns, and original byte ranges. Long lines are split into fragments with their original newlines preserved. |
+
+`next_cursor` can continue a partial page, including an empty one. `complete` marks the end of traversal and omission counts report excluded paths or unreadable files. File revisions describe metadata at read time. Changes to open files, directories, or active ignore policies invalidate their cursors.
+
+#### Limits, progress, and cleanup
+
+| Resource | Local limit |
+| --- | --- |
+| Serialized arguments, result, and stdio message | 16 KiB, 64 KiB, and 256 KiB respectively. |
+| Text and result items | 2 KiB per fragment and up to 256 listing entries, 128 search matches, or 128 read fragments per result. |
+| Listing or read from the first line | 1 MiB, 2,048 steps, and 5 seconds of cooperative work. |
+| Search or read from a later line | 32 MiB, 65,536 steps, and 30 seconds of cooperative work. |
+| Traversal and cursors | Depth of 32 and up to 16 cursors per session. Cursors expire after 5 idle minutes. |
+
+These limits govern local work. Individual filesystem calls can outlast the cooperative time budget. The SDK allows 8 seconds for startup and ordinary calls and 33 seconds for extended calls. The host gives the SDK one additional second to report a timeout and attempt cancellation. Cancellation, timeout, protocol failure, and session closure clean up the process tree and discard cursors. On Windows, starting a session requires a Job Object. Failure details are documented in the [exploration API](api.md#progress-and-accounting).
+
+During searches and reads, the host requests progress for the specific call. The server sends increasing counts at most once per second through `notifications/progress`. The Work process header shows those counts until completion or cancellation. [MCP progress specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/progress)
+
+### Evidence refresh and continuation
+
+[Workspace evidence checks](../../services/work_resume_evidence.py) verify the run's authority and then check changes within the recorded scope. Initial and resumed Explore use the same checks after Provider client preparation and before adopting a final answer. Explore can automatically open one refreshed segment under the same run and accumulated time. It prepares input with the current evidence and opens a new local session as needed. Original calls and results remain in the work history.
+
+When the run completes, the store keeps the latest refresh observations in `work_refresh_observations` before clearing the private continuation input. Follow-up turns and memory summaries place them before later tool results. The observations follow run deletion.
+
+### Approval state and retention
+
+The [approval evaluator](../../services/work_approval.py) applies matching rules supplied by the host. It allows eligible reads by default and asks before file changes and commands. Rules can require confirmation for reads or delegate eligible actions. Work storage `0.4` implements `waiting_approval` in the ordered tool ledger. The store binds the next action to the run, segment, approval revision, and a digest of the verified target and call input. Approval requires the current segment's saved input. A decision atomically claims the approved step or records a versioned denial for that call and skip results for later calls in the same response. Evidence checks omit those results.
+
+Both Pause and approval waits protect the conversation branch, exclude waiting from active execution time, and expire after 24 hours. Expiry releases prepared inputs and unpublished drafts. Deep diagnostics check the conversation, source branch, and committed segment inputs for both states. Chat currently exposes Pause and Resume. Approval controls and the SSE continuation flow are planned on top of the stored approval boundary.
+
+### Single-file proposals
 
 The [proposal target reader](../../services/project_target.py) captures one authorized regular UTF-8 file up to 1 MiB under the same read policy. It binds the SHA-256 of the original bytes to the Workspace, relative path, parent directories, file identity, and applicable ignore rules. The local snapshot preserves its BOM and line endings. The excerpt contains up to 200 whole lines and 16 KiB of text, with byte offsets and an opaque base reference. The reader compares the canonical path spelling with the opened handle, including case-only renames on Windows. An initial permission or sharing failure returns `project_target_unavailable`. A base conflict returns `project_target_changed` with the Workspace, path, file, access, or availability reason.
 
 The [proposal builder](../../services/project_proposal.py) checks up to 16 ordered, non-overlapping replacements with unique exact UTF-8 anchors and a 64 KiB combined edit limit. The host preserves the BOM and untouched bytes, normalizes replacement line endings for a uniform source, and records exact physical endings in a full line diff. Before and after versions can each contain up to 4,096 physical lines. A review fits within 1,200 diff rows and 128 KiB of serialized diff. Oversized reviews are rejected before storage.
 
-Work storage `0.3` adds the optional `work_project_proposals` table. Each run keeps at most one private draft with a 256 KiB record limit, including its revision, source execution segment, exact edits, base target evidence, result digest, and checksum over the review artifact. Run creation takes the verified target revision and pins the filesystem's path spelling. The first draft in a new committed segment can replace the previous segment's draft and advances the run-wide revision. Replacements within a segment require the current draft revision.
+`work_project_proposals` keeps at most one private draft per run, within 256 KiB. It stores the review revision, source segment, exact edits, base evidence, result digest, and review checksum. Run creation pins the verified target and its on-disk spelling. The first draft in a new committed segment can replace the previous draft and advances the run-wide revision. Replacements within a segment require its current draft revision.
 
-Only a successfully adopted reply publishes the current segment's intact draft. The run list, run detail, and proposal reads can reconcile interrupted publication if the exact reply is present. Branch edits and reply replacements also attempt recovery before removing previous replies. Failed or cancelled runs discard drafts. Published proposals follow run or conversation deletion and remain available for historical review while their conversation exists. Read-only review checks the persisted Workspace binding and current exact target again.
-
-Work storage `0.4` adds a `waiting_approval` boundary to the ordered tool ledger. The store binds the next action to its run, segment, approval revision, and a digest of the verified target and call input. Approval requires the current segment's saved input. A decision atomically claims the approved step or records the denial and skipped calls in the versioned tool result format. Evidence checks omit those calls. As with Pause, waiting excludes review time, protects the conversation branch, and expires after 24 hours. Expiry clears prepared inputs and unpublished proposals. Deep diagnostics check branch and segment inputs for both dormant states. This is a storage foundation for later approval controls and streaming integration.
-
-Provisional local resource limits are 64 KiB per result, 256 KiB per stdio message, and 2 KiB per text fragment. A listing or a read starting at line 1 allows 1 MiB, 2,048 steps, and 5 seconds of cooperative work. A filename or text search or a read starting after line 1 allows 32 MiB, 65,536 steps, and 30 seconds of cooperative work. Individual filesystem calls can take longer. Results allow up to 256 listing entries, 128 filename or text matches, or 128 read fragments, with a traversal depth of 32 and 16 cursors per session that expire after 5 idle minutes. Active ignore files must be valid UTF-8 within 64 KiB each. Invalid patterns, control characters, unsafe file types, or read failures never become empty policies. Workspace shows root policy status; invalid root rules block Explore before its Provider call. Invalid nested Git policies fail the operation that encounters them. These are not model token limits and do not change attachment limits.
-
-The SDK timeout defaults to 8 seconds for startup and ordinary calls, and 33 seconds for extended calls. The host sets a fallback deadline one second later, giving the SDK time to report the timeout and attempt cancellation. Cancellation, timeouts, protocol failures, and session closure clean up the process tree and discard cursors. Windows startup fails if a Job Object cannot be obtained. Arbitrary commands and external MCP servers are not accepted. See the [Explore API](api.md#progress-and-accounting) for saved failure reasons.
-
-For searches and file reads, the host requests MCP progress with a token scoped to the tool call. The server samples the reader's count at most once per second and sends `notifications/progress` when the count increases. The reporter stops when the request finishes or is cancelled. The host forwards the count to the active Work process without changing the reader's work budget or final result. [MCP progress specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/progress)
+Adopting the exact reply publishes the current segment's intact draft. Run and proposal reads can recover interrupted publication if that reply is present. Branch edits and reply replacements also attempt recovery before removing the reply. Ending the run without adoption discards unpublished drafts. Published proposals are available for historical review until the run or conversation is deleted. The review endpoint compares the saved Workspace binding and exact target with their current values. [Read-only review API](api.md#workspace-proposal-api)
 
 ## Local data and settings
 
@@ -100,7 +131,7 @@ For searches and file reads, the host requests MCP progress with a token scoped 
 | `settings.json` | App defaults for input, output, summaries, and attachments. |
 | `conversation/*.json` | Saved original messages, memory summaries, reply usage, Workspace binding, and selected Work tools. |
 | `data/attachments/` | Attachment copies and the SQLite manifest, retained or cleaned according to conversation, draft, and request references. |
-| `data/work_runs.sqlite3` | Exploration states, model responses, original tool results, and per-call usage references. Failed and replaced runs remain stored without automatic expiration. |
+| `data/work_runs.sqlite3` | Run history, model responses, original tool results, per-call usage references, and private continuation input and proposal drafts. |
 | `logs/usage_calls.sqlite3` | Per-call usage, status, pricing snapshots, and the aggregation ledger. |
 | `logs/summary_usage.sqlite3` | Summary usage storage, used alongside the call ledger. |
 | `logs/helios.log*` | Rotating app logs. |
@@ -111,7 +142,7 @@ Default paths are defined in [config.py](../../config.py). Runtime data and sett
 
 Although app and conversation data are stored locally, replies are generated by an external API. Consider the questions, history, selected project structure, and attachment content being sent, together with the provider's data handling terms. Fonts and frontend libraries are served locally without external browser CDN requests.
 
-Work records do not expire automatically and remain after conversation deletion. Back up conversation JSON and the run database together when they contain work context. The separate usage ledger does not import run aggregates as new API calls.
+Run history remains available after conversation deletion. [Dormant continuations](#approval-state-and-retention) have their own expiry. Back up conversation JSON and the run database together when they contain work context. The usage ledger preserves per-call accounting independently of the run's aggregate.
 
 ### Storage usage
 
@@ -213,7 +244,8 @@ App versions and storage schema versions are managed independently. During alpha
 | MCP SDK | `mcp==2.3.0` | [requirements.txt](../../requirements.txt) |
 | OpenAI SDK | `>=1.99.0,<2.0.0` | [requirements.txt](../../requirements.txt) |
 | MCP protocol | `2026-07-28` | [project_tools.py](../../services/project_tools.py) |
-| MCP server / tool-result contract | `"0.1"` | [project_tools.py](../../services/project_tools.py) |
+| Local MCP server | `"0.1"` | [project_tools.py](../../services/project_tools.py) |
+| Project tool result contract | `"0.1"` | [project_tools.py](../../services/project_tools.py) |
 
 Dependency ranges describe accepted installations, not a claim about the installed SDK version. Frontend library versions and integrity information are maintained in the [asset inventory](../../static/vendor/README.md).
 
@@ -252,7 +284,7 @@ Legacy conversation profile selection can be initialized and saved during list/d
 
 The following are not yet available in the chat UI. Their scope and implementation order will be decided separately.
 
-- MCP-based Work tools for proposing, reviewing, and applying changes, and running commands.
+- In-chat proposal and approval controls, Workspace file changes, and command execution.
 - Web search, code execution through Sandbox/Docker, and execution resource management.
 - Optional Microsoft Entra ID authentication, Foundry deployment/model discovery, and deployment information autofill.
 
