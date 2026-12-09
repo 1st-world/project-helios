@@ -16,6 +16,7 @@ const compatibilityReasons = new Set(['exploration_protocol_error', 'exploration
 export const WORK_ACTION_LABELS = {
   'work-settings': 'Review limits & targets', 'prepare-request': 'Prepare new request',
   'resume-run': 'Resume', 'stop-run': 'Discard run',
+  'approve-read': 'Approve read', 'deny-read': 'Deny read',
   connections: 'Connection settings', usage: 'Review usage', limits: 'Review input budget',
   attachments: 'Review attachments', workspace: 'Review workspace'
 };
@@ -30,6 +31,16 @@ export function describeWorkRun(run = {}) {
     : run.pause_requested || run.pauseRequested
       ? state('Pause requested', 'neutral', 'The current step will finish before this run pauses. Usage and active time continue until the pause is saved.')
     : state('In progress', 'neutral');
+  if (run.status === 'waiting_approval') {
+    const revision = run.pending_approval?.revision;
+    const details = Number.isFinite(Date.parse(run.approval_expires_at))
+      ? [`Review by ${formatTimestamp(run.approval_expires_at)}.`] : [];
+    const canDecide = run.action && Number.isSafeInteger(revision) && revision > 0;
+    return neutral('Read approval required', 'shield',
+      canDecide ? 'Approve this read once or deny it to skip the rest of this batch. Work can continue with the decision.'
+        : 'The pending read details are unavailable. Reopen this conversation to review them.',
+      canDecide ? ['approve-read', 'deny-read', 'stop-run'] : ['stop-run'], details);
+  }
   if (run.status === 'paused') {
     const details = ['Resume starts the next step and may make further paid model calls. Recorded calls, cost and active time remain cumulative; paused time is excluded.'];
     if (run.last_handoff_failure) {
@@ -50,6 +61,10 @@ export function describeWorkRun(run = {}) {
   }
   if (code === 'pause_expired') return neutral('Resume window expired', 'hourglass',
     'This paused run expired without resuming. Saved work and usage are retained. Prepare a new request to continue working.', ['prepare-request']);
+  if (code === 'approval_expired') return neutral('Read approval expired', 'hourglass',
+    'The pending read was not run. Completed work and recorded usage are still available.', ['prepare-request']);
+  if (code === 'approval_action_changed') return state('Read target changed', 'warning',
+    'The reviewed action changed before it could run. Saved activity and usage are still available.', ['prepare-request']);
   if (run.status === 'unavailable' || !['failed', 'stopped', 'cancelled', 'interrupted'].includes(run.status)) {
     return state('Saved state unavailable', 'warning', 'The saved outcome could not be confirmed. Review recorded usage before starting another request.', ['usage']);
   }
@@ -100,6 +115,6 @@ export function describeWorkRun(run = {}) {
 
 export function workStepStatus(status) {
   const labels = { completed: 'Completed', failed: 'Failed', stopped: 'Stopped', cancelled: 'Cancelled', interrupted: 'Interrupted',
-    in_progress: 'In progress', pending: 'Pending', superseded: 'Not executed' };
+    in_progress: 'In progress', pending: 'Pending', superseded: 'Not executed', approval_denied: 'Denied', skipped_after_denial: 'Skipped after denial' };
   return Object.hasOwn(labels, status) ? labels[status] : 'Status unavailable';
 }

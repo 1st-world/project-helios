@@ -28,18 +28,21 @@ const exploration = createWorkRuns({
   getWorkspace: workspace.getWorkspaceInfo,
   chooseWorkspace: workspace.chooseWorkspace,
   getLimits: () => workToolSettings.limits(),
+  getReadApproval: () => workToolSettings.readApproval(),
   onSelectionChange: () => contextUsage.refresh({ force: true }),
   onAction(action, context) {
     if (action === 'work-settings') return workToolSettings.open({ focusLimits: true });
     if (action === 'prepare-request') return chat.prepareExploration(context);
     if (action === 'resume-run') return chat.resumeWorkRun(context);
     if (action === 'stop-run') return chat.stopWorkRun(context);
+    if (action === 'approve-read' || action === 'deny-read') return chat.decideWorkApproval(context, action === 'approve-read' ? 'approve' : 'deny');
     if (action === 'workspace') return workspace.chooseWorkspace();
     if (action === 'attachments') return document.querySelector('#load-file').click();
     return profiles.openSettings({ connections: 'connections', usage: 'usage', limits: 'context' }[action]);
   },
   renderContent: (render, options) => chat.renderUsageContent(render, options),
-  onPausedChange: (id, run) => chat.setPausedRun(id, run)
+  onPausedChange: (id, run) => chat.setPausedRun(id, run),
+  onApprovalChange: (id, run) => chat.setApprovalRun(id, run)
 });
 const chat = createChat({
   exploration,
@@ -55,6 +58,7 @@ const chat = createChat({
   reuseAttachment: workspace.openFileDialog,
   getWorkspaceContext: workspace.getWorkspaceContext,
   selectWorkspace: workspace.selectConversation,
+  chooseWorkspace: workspace.chooseWorkspace,
   startWorkspaceDraft: workspace.startDraft,
   adoptWorkspace: workspace.adoptConversation,
   clearFocusFiles: workspace.clearFocusFiles,

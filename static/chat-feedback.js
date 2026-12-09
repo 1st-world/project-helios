@@ -70,6 +70,7 @@ function recoveryActions(code) {
   if (code === 'provider_content_filtered') return ['question', 'usage', 'connections'];
   if (['provider_response_incomplete', 'provider_response_empty'].includes(code)) return ['question', 'usage'];
   if (code === 'context_preflight_blocked') return ['question', 'limits'];
+  if (code === 'approval_unavailable') return ['workspace'];
   if (code.startsWith('attachment_')) return ['attachments', 'connections'];
   if (code === 'context_recovery_unavailable') return ['question', 'usage'];
   return [];
@@ -98,6 +99,11 @@ export function describeRequestError(payload, fallback = 'Request failed.', stat
     : code === 'context_recovery_unavailable' ? 'One-time recovery unavailable'
     : code === 'conversation_request_in_progress' ? 'Conversation request in progress'
     : code === 'work_run_paused' ? 'Conversation paused'
+    : code === 'work_run_waiting_approval' ? 'Conversation waiting for approval'
+    : code === 'approval_unavailable' ? 'Read approval unavailable'
+    : code === 'approval_conflict' ? 'Read approval changed'
+    : code === 'approval_action_changed' ? 'Review the updated read'
+    : code === 'approval_context_changed' ? 'Read approval context changed'
     : code === 'conversation_profile_changed' ? 'Model selection changed'
     : code === 'conversation_profile_unavailable' ? 'Model profile unavailable'
     : code === 'conversation_profile_save_failed' ? 'Model selection not saved'
@@ -142,7 +148,7 @@ export function describeRequestError(payload, fallback = 'Request failed.', stat
   const statusAlreadyShown = status === `HTTP ${detail?.http_status}` && details.includes(`Provider HTTP status: ${detail?.http_status}`);
   if (status && !statusAlreadyShown) details.push(status);
   return { title, message: message || localTool?.[1] || fallback, details: details.filter(Boolean),
-    ...(blocked || code === 'work_run_paused' || code.startsWith('handoff_') ? { tone: 'warning' } : {}),
+    ...(blocked || ['work_run_paused', 'work_run_waiting_approval'].includes(code) || code.startsWith('handoff_') || code.startsWith('approval_') ? { tone: 'warning' } : {}),
     actions: localToolFailure ? ['workspace', 'usage'] : recoveryActions(code),
     ...(code === 'provider_context_length_exceeded' && detail.recovery?.available === true ? { recovery: detail.recovery } : {}) };
 }

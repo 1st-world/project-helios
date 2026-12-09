@@ -13,6 +13,7 @@ import { describeWorkRun, workStepStatus, WORK_ACTION_LABELS } from './work-run-
 const toolLabels = { helios_project_list_files: 'List files', helios_project_search_filename: 'Search filenames', helios_project_search_text: 'Search text', helios_project_read_file: 'Read file' };
 const toolIcons = { helios_project_list_files: 'folder', helios_project_search_filename: 'file-search', helios_project_search_text: 'search', helios_project_read_file: 'file-text' };
 const activeStates = new Set(['preparing', 'model', 'tools', 'ready']);
+const dormantStates = new Set(['paused', 'waiting_approval']);
 const workScopeLabels = new Map([['workspace', 'Current workspace'], ['working_copy', 'Working copy only']]);
 
 function node(tag, text, className) {
@@ -22,7 +23,18 @@ function node(tag, text, className) {
   return element;
 }
 
-export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () => ({}), onAction = () => {}, renderContent = render => render(), onPausedChange = () => {}, onSelectionChange = () => {} }) {
+function approvalRevision(run) {
+  return run?.status === 'waiting_approval' ? run.pending_approval?.revision : undefined;
+}
+
+function approvalAction(run, previous) {
+  const revision = approvalRevision(run);
+  if (!Number.isSafeInteger(revision) || revision < 1) return undefined;
+  if (Object.hasOwn(run, 'action')) return run.action;
+  return run.id === previous?.id && revision === approvalRevision(previous) ? previous.action : undefined;
+}
+
+export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () => ({}), getReadApproval = () => 'automatic', onAction = () => {}, renderContent = render => render(), onPausedChange = () => {}, onApprovalChange = () => {}, onSelectionChange = () => {} }) {
   const choice = $('#explore-project');
   const tools = $('#work-tools');
   const switches = new Map([...tools.querySelectorAll('input[data-work-tool]')].map(input => {
@@ -45,6 +57,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
   let busy = false;
   let composerLocked = false;
   let pageLoading = false;
+  let approvalRefreshPending = false;
   let nextBefore = null;
   let historyController = null;
   let evidenceController = null;
@@ -125,6 +138,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     if (!workspace.root || workspace.revision == null || !workspace.sessionId) throw new Error('Choose a Workspace to use Explore project.');
     const goals = getLimits();
     if (Object.keys(goals).length) selected.exploration_limits = goals;
+    if (getReadApproval() === 'ask') selected.project_read_approval = 'ask';
     return selected;
   }
 
@@ -312,6 +326,32 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     return target.role === 'user' ? target : messageTargets.find(message => message.role === 'user' && message.index === target.index - 1) || null;
   }
 
+  function renderApprovalDetails(run) {
+    const { name, arguments: args = {} } = run.action;
+    const details = node('dl', null, 'work-approval-details');
+    const add = (label, value) => {
+      if (value == null || value === '') return;
+      const item = node('div');
+      item.append(node('dt', label), node('dd', value));
+      details.append(item);
+    };
+    add('Action', toolLabels[name]);
+    add('Workspace', run.workspace_name);
+    add('Target', args.path && args.path !== '.' ? args.path : 'Workspace root');
+    if (name === 'helios_project_read_file') {
+      const start = args.start_line ?? 1;
+      const count = args.line_count ?? 200;
+      add('Requested lines', `${start}–${start + count - 1}`);
+    }
+    add('Search text', args.query);
+    if (args.filename) {
+      add('Filenames', [args.filename, ...(args.alternatives || [])].join('\n'));
+      add('Match', args.match || 'exact');
+    }
+    if (name !== 'helios_project_read_file') add('Page size', args.page_size ?? (name === 'helios_project_list_files' ? 100 : 20));
+    return details;
+  }
+
   function renderOutcome(card) {
     card.hasAnswer = card.run.adopted === true && linkedMessage(card)?.classList.contains('assistant');
     const outcome = describeWorkRun({ ...card.run, adopted: card.hasAnswer });
@@ -352,14 +392,18 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     card.resultMetadata.setUsageVisibility(historyVisibility);
     const source = sourceMessage(card);
     const actions = outcome.actions.filter(action => !['prepare-request', 'resume-run'].includes(action) || source);
-    const signature = JSON.stringify([outcome, card.phase, actions, source?.index, source?.created_at, source?.content]);
+    const waiting = card.run.status === 'waiting_approval';
+    const signature = JSON.stringify([outcome, card.phase, actions, source?.index, source?.created_at, source?.content,
+      waiting && card.run.pending_approval?.revision, waiting && card.run.action]);
     if (signature === card.outcomeSignature) return;
     const section = card.outcome || node('section', null, 'exploration-run-outcome status-callout');
+    const focusedAction = section.contains(document.activeElement) && document.activeElement.dataset.workAction;
     section.dataset.tone = outcome.tone;
     const heading = node('h4', card.phase || outcome.label, 'status-callout-title');
     setStatusIcon(heading, outcome.iconTone ?? outcome.tone, outcome.icon);
-    section.replaceChildren(node('p', 'App work result', 'exploration-outcome-source status-callout-source'), heading,
+    section.replaceChildren(node('p', waiting ? 'Work tools' : 'App work result', 'exploration-outcome-source status-callout-source'), heading,
       node('p', outcome.message || 'Work is in progress. A final answer has not been saved yet.', 'status-callout-message'));
+    if (waiting && card.run.action) section.append(renderApprovalDetails(card.run));
     if (outcome.details.length) section.append(node('p', outcome.details.join('\n'), 'exploration-outcome-details status-callout-details'));
     const controls = node('div', null, 'exploration-outcome-actions status-callout-actions');
     card.controls = actions.map(action => {
@@ -373,6 +417,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
         finally { control.disabled = busy; }
       });
       control.dataset.mutatesConversation = '';
+      control.dataset.workAction = action;
       control.disabled = busy;
       controls.append(control);
       return control;
@@ -384,12 +429,13 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     card.outcome = section;
     card.outcomeSignature = signature;
     if (section.parentElement !== card.outcomeHost) card.outcomeHost.append(section);
+    if (focusedAction) card.controls.find(control => control.dataset.workAction === focusedAction)?.focus({ preventScroll: true });
   }
 
   function updateCard(card) {
     const hadTools = card.presentingWork;
     card.hasTools ||= card.run.has_tool_activity === true || (card.run.has_tool_activity == null && !card.live);
-    const process = card.hasTools || card.run.execution_segments?.length > 1;
+    const process = card.hasTools || card.run.has_approval_activity || card.run.status === 'waiting_approval' || card.run.execution_segments?.length > 1;
     card.summaryView.setWork(process);
     card.steps.hidden = !process;
     if (!process) {
@@ -424,12 +470,13 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
         && (position == null || previous.position == null || position === previous.position + 1);
       // Anchor each status at its first call within the consecutive tool steps.
       if (!sameTool) byStatus.clear();
-      if (!byStatus.has(step.status)) {
+      const status = step.approval_outcome || step.status;
+      if (!byStatus.has(status)) {
         const group = [];
-        byStatus.set(step.status, group);
+        byStatus.set(status, group);
         groups.push(group);
       }
-      byStatus.get(step.status).push(view);
+      byStatus.get(status).push(view);
       previous = view;
     }
 
@@ -439,7 +486,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       const [leader] = group;
       if (leader.step.kind === 'tool') {
         const grouped = group.length > 1;
-        const status = workStepStatus(leader.step.status);
+        const status = workStepStatus(leader.step.approval_outcome || leader.step.status);
         const headingStatus = grouped ? `${group.length} ${status}` : status;
         if (leader.status.textContent !== headingStatus) leader.status.textContent = headingStatus;
         const results = [];
@@ -477,7 +524,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     card.empty?.remove();
     card.empty = null;
     const key = stepKey(step, position);
-    const signature = JSON.stringify([step.name, step.status, step.record, step.result_available, step.reasoning_summary, step.intermediate_text]);
+    const signature = JSON.stringify([step.name, step.status, step.approval_outcome, step.record, step.result_available, step.reasoning_summary, step.intermediate_text]);
     card.stepData.set(key, step);
     let view = card.stepViews.get(key);
     if (!card.stepsDirty) {
@@ -522,11 +569,11 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       renderModelContent(view, step);
       renderCallFooter(view, step, card.run);
       updateStepBody(view);
-    } else if (step.result_available && !view.resultButton) {
+    } else if (step.result_available && !step.approval_outcome && !view.resultButton) {
       const open = button('Open saved result', () => openEvidence(card.run.id, card.stepData.get(key), open));
       view.resultButton = open;
       view.body.append(open);
-    } else if (!step.result_available) {
+    } else if (!step.result_available || step.approval_outcome) {
       view.resultButton?.remove();
       view.resultButton = null;
     }
@@ -685,9 +732,14 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     try {
       const data = await json(`${base()}/${encodeURIComponent(card.run.id)}?offset=${offset}`, historyController?.signal, 'Work process');
       if (version !== generation || card.activityToken !== token || revision !== (card.activityRevision || 0)) return;
+      const approvalChanged = approvalRevision(card.run) !== approvalRevision(data.run);
+      // An in-flight history page may still contain the previous approval.
+      if (approvalChanged) runStateRevision++;
       renderPage(() => {
         loading?.remove();
-        card.run = { ...card.run, ...data.run, usage: data.usage };
+        card.run = { ...card.run, ...data.run, usage: data.usage,
+          pending_approval: data.run.pending_approval, action: approvalAction(data.run, card.run) };
+        if (approvalChanged && card.run.status === 'waiting_approval') onApprovalChange(conversationId, card.run);
         updateCard(card);
         card.sourceIdentity = null;
         placeCards();
@@ -712,6 +764,10 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       });
       card.nextOffset = data.next_offset;
       card.loaded = true;
+      if (approvalChanged) {
+        if (pageLoading) approvalRefreshPending = true;
+        else loadPage();
+      }
     } catch (error) {
       if (error.name !== 'AbortError' && version === generation && card.activityToken === token && revision === (card.activityRevision || 0)) {
         renderPage(() => {
@@ -738,11 +794,13 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     if (cards.has(run.id)) {
       const card = cards.get(run.id);
       if (targets) card.targets = targets;
-      if (run.status !== card.run.status || run.usage?.expected_calls !== card.run.usage?.expected_calls) {
+      if (run.status !== card.run.status || approvalRevision(run) !== approvalRevision(card.run)
+        || run.usage?.expected_calls !== card.run.usage?.expected_calls) {
         card.activityRevision = (card.activityRevision || 0) + 1;
         card.loaded = false;
       }
       card.run = !live && !activeStates.has(card.run.status) && activeStates.has(run.status)
+        && !(dormantStates.has(card.run.status) && run.execution_revision > card.run.execution_revision)
         ? { ...card.run, ...run, status: card.run.status, adopted: card.run.adopted, reason: card.run.reason, failure: card.run.failure }
         : { ...(live ? card.run : {}), ...run, cancellationRequested: activeStates.has(run.status) && card.run.cancellationRequested,
           pauseRequested: activeStates.has(run.status) && (run.pause_requested || !live && card.run.pauseRequested) };
@@ -796,14 +854,29 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       if (version !== generation) return;
       renderPage(() => {
         status?.remove();
+        const currentPage = stateRevision === runStateRevision;
+        const pending = data.approval_run;
         [...data.runs].reverse().forEach(run => {
           const card = cards.get(run.id);
-          if (run.status === 'paused' && card?.live && activeStates.has(card.run.status)
+          if (run.id === pending?.id) return;
+          if ((dormantStates.has(run.status) || dormantStates.has(card?.run.status)) && !currentPage) return;
+          if (dormantStates.has(run.status) && card?.live && activeStates.has(card.run.status)
               && revisions.get(run.id) !== (card.activityRevision || 0)) return;
-          addCard(run);
+          addCard({ ...run, action: approvalAction(run, card?.run) });
         });
-        if (stateRevision === runStateRevision && Object.hasOwn(data, 'paused_run')) {
+        if (currentPage && Object.hasOwn(data, 'paused_run')) {
           onPausedChange(conversationId, data.paused_run);
+        }
+        if (currentPage && Object.hasOwn(data, 'approval_run')) {
+          if (pending) addCard(pending);
+          onApprovalChange(conversationId, pending);
+          if (before == null) {
+            for (const card of cards.values()) {
+              if (card.run.status !== 'waiting_approval' || card.run.id === pending?.id) continue;
+              card.loaded = false;
+              loadActivity(card);
+            }
+          }
         }
         if (before != null || !historyPaged) nextBefore = data.next_before;
         if (before != null) historyPaged = true;
@@ -827,11 +900,14 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       if (version === generation) {
         pageLoading = false;
         clearTimeout(refreshTimer);
-        if ([...cards.values()].some(card => activeStates.has(card.run.status))) refreshTimer = setTimeout(() => loadPage(), 1500);
+        if (approvalRefreshPending) {
+          approvalRefreshPending = false;
+          loadPage();
+        } else if ([...cards.values()].some(card => activeStates.has(card.run.status))) refreshTimer = setTimeout(() => loadPage(), 1500);
         else {
-          const deadlines = [...cards.values()].filter(card => card.run.status === 'paused')
-            .map(card => Date.parse(card.run.pause_expires_at)).filter(value => value > Date.now());
-          if (deadlines.length) refreshTimer = setTimeout(() => loadPage(), Math.min(...deadlines) - Date.now());
+          const deadlines = [...cards.values()].filter(card => dormantStates.has(card.run.status))
+            .map(card => Date.parse(card.run.pause_expires_at || card.run.approval_expires_at)).filter(Number.isFinite);
+          if (deadlines.length) refreshTimer = setTimeout(() => loadPage(), Math.max(1500, Math.min(...deadlines) - Date.now()));
         }
       }
     }
@@ -863,9 +939,10 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     focusedControl = null;
   }
 
-  function show(id, messages = [], pausedRun = null) {
+  function show(id, messages = [], pausedRun = null, approvalRun = null) {
     const sameConversation = id && id === conversationId;
     generation++;
+    approvalRefreshPending = false;
     clearTimeout(refreshTimer);
     historyController?.abort();
     historyController = new AbortController();
@@ -903,6 +980,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     conversationId = id;
     messageTargets = messages;
     if (pausedRun?.status === 'paused') addCard(pausedRun);
+    if (approvalRun?.status === 'waiting_approval') addCard(approvalRun);
     cards.forEach(card => {
       card.run.adopted = messages.some(message => message.role === 'assistant' && message.run_id === card.run.id);
       updateCard(card);
@@ -917,12 +995,13 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
 
   function updateProgress(event, targets) {
     if (!event.run_id) return;
-    if (['start', 'paused', 'error', 'done'].includes(event.type)) runStateRevision++;
+    if (['start', 'paused', 'approval_required', 'error', 'done'].includes(event.type)) runStateRevision++;
     if (event.type === 'start') {
       onPausedChange(event.conversation_id, null);
+      onApprovalChange(event.conversation_id, null);
       if (conversationId !== event.conversation_id) show(event.conversation_id);
       const previous = cards.get(event.run_id);
-      if (previous?.run.status === 'paused') {
+      if (dormantStates.has(previous?.run.status)) {
         previous.progressView?.destroy();
         previous.progressView = null;
         previous.summaryView.finish(true);
@@ -930,6 +1009,12 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       addCard({ ...(previous ? {} : { has_tool_activity: false, goals: {}, profile: {} }), ...event.run, id: event.run_id,
         status: 'preparing', pause_requested: false }, true, targets);
       attach();
+    }
+    if (event.type === 'approval_required' && event.run?.status === 'waiting_approval') {
+      addCard(event.run, false, targets);
+      onApprovalChange(conversationId, event.run);
+      loadPage();
+      return;
     }
     const card = cards.get(event.run_id);
     if (!card) return;
@@ -1028,7 +1113,9 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     }
     if (event.type === 'error' || event.type === 'done') {
       if (event.type === 'done') beginAnswer(card);
-      Object.assign(card.run, event.run || {});
+      if (event.run) Object.assign(card.run, event.run, {
+        pending_approval: event.run.pending_approval, action: approvalAction(event.run, card.run)
+      });
       if (event.response_metadata?.execution_segments) card.run.execution_segments = event.response_metadata.execution_segments;
       card.run.status = event.run_status || (event.type === 'done' ? 'completed' : 'failed');
       card.run.adopted = event.type === 'done';
@@ -1045,6 +1132,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       card.phase = null;
       card.live = false;
       if (card.run.status === 'paused') onPausedChange(conversationId, card.run);
+      onApprovalChange(conversationId, card.run.status === 'waiting_approval' ? card.run : null);
       if (event.type === 'error') {
         for (const step of card.stepData.values()) {
           if (step.kind !== 'model') continue;
@@ -1087,6 +1175,9 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
 
   document.addEventListener('timezone-change', () => cards.forEach(updateCard));
   document.addEventListener('workspace-change', event => restoreSelection(event.detail.workTools));
+  window.addEventListener('focus', () => {
+    if ([...cards.values()].some(card => card.run.status === 'waiting_approval')) loadPage();
+  });
   evidence.addEventListener('close', () => {
     if (evidence.open) return;
     evidenceController?.abort();
@@ -1106,6 +1197,12 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       });
     },
     progress(event, targets) { renderContent(() => updateProgress(event, targets)); },
+    focusApproval(runId) {
+      const approve = cards.get(runId)?.controls?.find(control => control.dataset.workAction === 'approve-read');
+      if (!approve || approve.disabled) return false;
+      approve.focus();
+      return true;
+    },
     describeSelection: () => choice.checked ? 'Explore project is selected for this response.' : 'Work tools are off for this response.',
     setGenerating(value) { busy = value; updateChoice(); },
     setComposerLocked(value) {

@@ -16,7 +16,7 @@ import { createConversationNotice } from './conversation-notice.js';
 import { createMemoryUpdates } from './memory-updates.js';
 import { describeResume, resumeBoundary, resumeSelection } from './work-resume.js';
 
-export function createChat({ getActiveProfileId, getModelSelection = () => ({}), onPausedModelChange = () => {}, prepareRequestProfile = async () => ({ profile_id: getActiveProfileId() }), selectModel, startModelDraft, adoptModel, refreshModelSelection, getAttachmentSelection, reuseAttachment, getWorkspaceContext = () => ({}), selectWorkspace, startWorkspaceDraft, adoptWorkspace, clearFocusFiles, onGeneratingChange, onConversationChange, onMemoryUpdated = () => {}, onInputContextEvent = () => {}, onDraftChange = () => {}, openSettings, exploration }) {
+export function createChat({ getActiveProfileId, getModelSelection = () => ({}), onPausedModelChange = () => {}, prepareRequestProfile = async () => ({ profile_id: getActiveProfileId() }), selectModel, startModelDraft, adoptModel, refreshModelSelection, getAttachmentSelection, reuseAttachment, getWorkspaceContext = () => ({}), selectWorkspace, chooseWorkspace, startWorkspaceDraft, adoptWorkspace, clearFocusFiles, onGeneratingChange, onConversationChange, onMemoryUpdated = () => {}, onInputContextEvent = () => {}, onDraftChange = () => {}, openSettings, exploration }) {
   const state = {
     conversationId: null,
     conversationVersion: null,
@@ -26,6 +26,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     generating: false,
     stopping: false,
     pausedRun: null,
+    approvalRun: null,
     resumePreparing: false,
     showConversationUsage: true,
     showResponseUsage: true,
@@ -138,9 +139,13 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     if (!value && wasNearBottom) scrollDown(false);
   }
 
+  function hasSavedWait() {
+    return Boolean(state.pausedRun || state.approvalRun);
+  }
+
   function updateComposerState() {
-    const locked = Boolean(state.pausedRun) && !state.generating;
-    const modelLocked = state.generating || state.conversationLoading || state.resumePreparing;
+    const locked = hasSavedWait() && !state.generating;
+    const modelLocked = state.generating || state.conversationLoading || state.resumePreparing || Boolean(state.approvalRun);
     const optionsLocked = locked || modelLocked;
     const selection = getModelSelection();
     $('#composer-inputs').dataset.locked = String(locked);
@@ -149,7 +154,11 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     exploration?.setComposerLocked(optionsLocked);
     prompt.disabled = locked || state.conversationLoading;
     $('#composer-pause-notice').hidden = !locked;
-    if (locked) setStatusMessage($('#composer-pause-notice'), `Paused on ${nameInText(state.pausedRun.profile?.name || state.pausedRun.profile?.deployment, 'the saved model')}. Choose a model to resume, or discard this run before sending another message.`, 'paused');
+    if (locked) {
+      const message = state.approvalRun ? 'Review the pending read next to Work process to continue.'
+        : `Paused on ${nameInText(state.pausedRun.profile?.name || state.pausedRun.profile?.deployment, 'the saved model')}. Choose a model to resume, or discard this run before sending another message.`;
+      setStatusMessage($('#composer-pause-notice'), message, state.approvalRun ? 'info' : 'paused');
+    }
     document.querySelectorAll('#model-picker, #work-tools').forEach(details => {
       const disabled = details.id === 'model-picker' ? modelLocked : optionsLocked;
       const summary = details.querySelector('summary');
@@ -157,7 +166,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       summary.tabIndex = disabled ? -1 : 0;
       if (disabled) details.open = false;
     });
-    const action = state.generating ? 'stop' : locked ? 'resume' : 'send';
+    const action = state.generating ? 'stop' : locked && state.pausedRun ? 'resume' : 'send';
     const labels = { send: 'Send message', stop: 'Stop response', resume: describeResume(state.pausedRun || {}, selection).label };
     const icons = { send: 'arrow-up', stop: 'square', resume: 'play' };
     if (send.dataset.action !== action) {
@@ -167,7 +176,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     }
     send.setAttribute('aria-label', labels[action]);
     send.title = labels[action];
-    send.disabled = state.stopping || state.resumePreparing || (!state.generating && state.conversationLoading)
+    send.disabled = state.stopping || state.resumePreparing || (!state.generating && (state.conversationLoading || Boolean(state.approvalRun)))
       || action === 'resume' && (!pausedSource() || state.pausedRun.resume_available === false || !selection.ready || selection.saving || selection.available === false || !selection.profile?.is_configured);
     if (action === 'resume' && send.disabled) send.title = state.resumePreparing || selection.saving ? 'Verifying the model selection...'
       : !selection.ready || selection.available === false || !selection.profile?.is_configured ? 'Choose an available, configured model before resuming.'
@@ -189,6 +198,12 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     if (id !== state.conversationId) return;
     state.pausedRun = run?.status === 'paused' ? run : null;
     onPausedModelChange(state.pausedRun);
+    updateComposerState();
+  }
+
+  function setApprovalRun(id, run) {
+    if (id !== state.conversationId) return;
+    state.approvalRun = run?.status === 'waiting_approval' ? run : null;
     updateComposerState();
   }
 
@@ -249,7 +264,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       }
       const controls = document.createElement('div');
       controls.className = 'chat-request-notice-actions status-callout-actions';
-      const labels = { question: 'Review question', attachments: 'Review attachments', model: 'Review model', connections: 'Connection settings', usage: 'Review usage', limits: 'Review input budget', output: 'Review output limits' };
+      const labels = { question: 'Review question', attachments: 'Review attachments', workspace: 'Review workspace', model: 'Review model', connections: 'Connection settings', usage: 'Review usage', limits: 'Review input budget', output: 'Review output limits' };
       actions.forEach(action => {
         if (!labels[action]) return;
         const button = document.createElement('button');
@@ -261,6 +276,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         button.onclick = () => {
           if (state.generating) return;
           if (action === 'attachments') $('#load-file').click();
+          else if (action === 'workspace') chooseWorkspace?.();
           else if (action === 'model') {
             if ($('#model-trigger').getAttribute('aria-disabled') === 'true') return;
             $('#model-picker').open = true;
@@ -370,7 +386,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     const textEl = el.querySelector('.message-text');
     const attachments = role === 'user' ? createMessageAttachments({
       onReuse: reuseAttachment,
-      isLocked: () => state.generating || state.conversationLoading || state.resumePreparing || Boolean(state.pausedRun)
+      isLocked: () => state.generating || state.conversationLoading || state.resumePreparing || hasSavedWait()
     }) : null;
     if (attachments) {
       messageAttachments.set(el, attachments);
@@ -421,7 +437,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       edit.type = 'button';
       edit.dataset.mutatesConversation = '';
       edit.dataset.requiresResolvedWork = '';
-      edit.disabled = state.generating || Boolean(state.pausedRun);
+      edit.disabled = state.generating || hasSavedWait();
       edit.innerHTML = '<i data-lucide="pencil"></i>';
       edit.setAttribute('title', 'Edit message');
       edit.setAttribute('aria-label', 'Edit message');
@@ -434,7 +450,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       regenerate.type = 'button';
       regenerate.dataset.mutatesConversation = '';
       regenerate.dataset.requiresResolvedWork = '';
-      regenerate.disabled = state.generating || Boolean(state.pausedRun);
+      regenerate.disabled = state.generating || hasSavedWait();
       regenerate.innerHTML = '<i data-lucide="rotate-cw"></i>';
       regenerate.setAttribute('title', 'Regenerate response');
       regenerate.setAttribute('aria-label', 'Regenerate response');
@@ -561,6 +577,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     state.conversationLoading = false;
     selectModel?.(data.id, data);
     setPausedRun(data.id, data.paused_run);
+    setApprovalRun(data.id, data.approval_run);
     selectWorkspace?.(data.id, { ...data.workspace, available: data.workspace_available,
       work_tools: data.work_tools, effective_work_tools: data.effective_work_tools }, { preserveSelection: preserveScroll });
     const summaryStates = new Map();
@@ -592,7 +609,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       if (summary && summaryStates.has(summaryKey)) summary.el.open = summaryStates.get(summaryKey);
       return { ...message, index, element: view.el };
     });
-    exploration?.show(data.id, messageTargets, data.paused_run);
+    exploration?.show(data.id, messageTargets, data.paused_run, data.approval_run);
     updateComposerState();
     renderRequestFeedback();
     updateConversationUsage();
@@ -615,6 +632,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     selectConversationNotices(null);
     startModelDraft?.();
     setPausedRun(null, null);
+    setApprovalRun(null, null);
     onConversationChange(null);
     state.requestFeedback.delete(null);
     clearFocusFiles();
@@ -660,7 +678,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   function editUserMessage(messageIndex, currentContent, message, editButton) {
-    if (state.generating || state.pausedRun || !state.conversationId) return;
+    if (state.generating || hasSavedWait() || !state.conversationId) return;
     if (messageEditor) {
       messageEditor.input.focus();
       return;
@@ -713,7 +731,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     form.onsubmit = async event => {
       event.preventDefault();
       const content = input.value.trim();
-      if (editor.saving || state.generating || state.pausedRun || !content || content === currentContent.trim()) return;
+      if (editor.saving || state.generating || hasSavedWait() || !content || content === currentContent.trim()) return;
       if (state.conversationId !== conversationId || !form.isConnected) return;
       editor.saving = true;
       input.disabled = save.disabled = cancel.disabled = true;
@@ -766,7 +784,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     } catch (error) {
       if (error.name === 'AbortError') throw error;
     }
-    return { ...describeRequestError(payload, 'Request failed.', status), code: payload?.detail?.code,
+    return { ...describeRequestError(payload, 'Request failed.', status), code: payload?.detail?.code, approvalRun: payload?.detail?.approval_run,
       workTools: payload?.detail?.work_tools && {
         ...payload.detail.work_tools, effective: payload.detail.effective_work_tools,
       } };
@@ -774,10 +792,10 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
   async function sendMessage(options = {}) {
     if (messageEditor) return toast('Save or cancel your message edit before sending.', 'info');
-    if (state.pausedRun && !options.resumeRun) return toast('Resume or discard the paused run before sending another message.', 'info');
+    if (hasSavedWait() && !options.resumeRun) return toast(waitMessage(), 'info');
     if (state.conversationLoading) return toast('Wait for the conversation to finish loading.', 'info');
     const text = options.prompt ?? prompt.value.trim();
-    if (!text || state.generating) return;
+    if ((!text && !options.approvalDecision) || state.generating) return;
     chat.querySelectorAll('[data-transient-response]').forEach(message => {
       disposeMessageDisclosures(message);
       message.remove();
@@ -896,7 +914,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       if (requestViewVersion !== state.conversationLoadVersion) throw new DOMException('Conversation changed during preparation.', 'AbortError');
       requestSubmitted = true;
       receiptUncertain = Boolean(clientMessageId);
-      const response = await fetch(options.resumeRun ? `/api/work-runs/${encodeURIComponent(options.resumeRun.id)}/resume` : '/api/chat', {
+      const continuation = options.approvalDecision ? 'approval' : 'resume';
+      const response = await fetch(options.resumeRun ? `/api/work-runs/${encodeURIComponent(options.resumeRun.id)}/${continuation}` : '/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(options.resumeRun ? {
@@ -925,6 +944,9 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         receiptUncertain = false;
         const feedback = await readResponseError(response);
         if (feedback.workTools && requestViewVersion === state.conversationLoadVersion) exploration?.restoreSelection(feedback.workTools);
+        if (feedback.approvalRun && requestViewVersion === state.conversationLoadVersion) {
+          exploration?.progress({ type: 'approval_required', run_id: feedback.approvalRun.id, run: feedback.approvalRun });
+        }
         if (feedback.code?.startsWith('conversation_profile_') || feedback.code?.startsWith('handoff_')) await refreshModelSelection?.(requestConversationId);
         throw Object.assign(new Error(feedback.message), { feedback });
       }
@@ -1054,7 +1076,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
             if (event.created_at || event.response_metadata) assistant.setMeta({ created_at: event.created_at, response_metadata: event.response_metadata });
             onFinish();
           }
-          if (event.type === 'paused') {
+          if (event.type === 'paused' || event.type === 'approval_required') {
             responseCompleted = true;
             send.disabled = true;
             pauseResponse.disabled = true;
@@ -1097,7 +1119,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         if ((error.workRun || workRunId) && exploration) {
           disposeMessageDisclosures(assistant.el);
           assistant.el.remove();
-          if (error.feedback && !error.workRun) {
+          if (error.feedback && (!error.workRun || error.workRun.status === 'waiting_approval')) {
             addRequestFeedback(requestFeedback, error.feedback.tone || 'warning', error.feedback);
             toast(error.feedback.title, error.feedback.tone || 'warning');
           } else {
@@ -1257,13 +1279,33 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       regenerateMessageIndex: regenerating ? source.index : undefined, previousReplyCreatedAt });
   }
 
+  function waitMessage() {
+    return state.approvalRun ? 'Review the pending read or discard this run before sending another message.'
+      : 'Resume or discard the paused run before sending another message.';
+  }
+
+  async function decideWorkApproval({ conversationId, run, source }, decision) {
+    const revision = run.pending_approval?.revision;
+    if (state.generating || state.conversationLoading || messageEditor || state.conversationId !== conversationId
+      || state.approvalRun?.id !== run.id || state.approvalRun.pending_approval?.revision !== revision
+      || !Number.isSafeInteger(revision) || revision < 1) return;
+    await sendMessage({ prompt: source?.content || '', appendUser: false, preserveDraft: true, approvalDecision: decision,
+      resumeRun: run, resumeTarget: { decision, expected_approval_revision: revision }, resumeUserIndex: source?.index,
+      sourceCreatedAt: source?.created_at, expectedConversationVersion: state.conversationVersion });
+    if (state.conversationId === conversationId && document.activeElement === document.body
+      && !exploration?.focusApproval(run.id) && !prompt.disabled) prompt.focus({ preventScroll: true });
+  }
+
   async function stopWorkRun({ conversationId, run }) {
-    if (state.generating || run.status !== 'paused' || state.conversationId !== conversationId) return;
+    const waiting = run.status === 'waiting_approval';
+    const isCurrent = () => !state.generating && !state.conversationLoading && state.conversationId === conversationId
+      && (waiting ? state.approvalRun : state.pausedRun)?.id === run.id;
+    if (!isCurrent()) return;
     const viewVersion = state.conversationLoadVersion;
-    if (!await showActionDialog({ title: 'Discard this paused run?',
-      description: 'Remove this run’s resume checkpoint and unlock the composer. Saved work and reported usage stay available. This run cannot be resumed after discarding.',
-      confirmLabel: 'Discard run', danger: true }) || state.generating || state.conversationId !== conversationId
-      || viewVersion !== state.conversationLoadVersion) return;
+    if (!await showActionDialog({ title: waiting ? 'Discard this run?' : 'Discard this paused run?',
+      description: waiting ? 'End this run and unlock the composer. The pending read is cancelled. Saved work and reported usage stay available.'
+        : 'Remove this run’s resume checkpoint and unlock the composer. Saved work and reported usage stay available. This run cannot be resumed after discarding.',
+      confirmLabel: 'Discard run', danger: true }) || !isCurrent() || viewVersion !== state.conversationLoadVersion) return;
     try {
       const response = await fetch(`/api/work-runs/${encodeURIComponent(run.id)}/stop`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1277,7 +1319,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   async function prepareExploration({ conversationId, source }) {
-    if (state.pausedRun) return toast('Resume or discard the paused run before preparing another request.', 'info');
+    if (hasSavedWait()) return toast(waitMessage(), 'info');
     if (state.generating || messageEditor) return toast('Finish the current response or message edit before preparing a new request.', 'info');
     const viewVersion = state.conversationLoadVersion;
     const isCurrent = () => {
@@ -1301,7 +1343,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   async function regenerateResponse({ userIndex, content, hasFollowing }) {
-    if (state.generating || state.pausedRun || !state.conversationId || messageEditor) return;
+    if (state.generating || hasSavedWait() || !state.conversationId || messageEditor) return;
     const conversationId = state.conversationId;
     const version = state.conversationVersion;
     if (!await showActionDialog({ title: 'Regenerate response?',
@@ -1322,7 +1364,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   async function recoverResponse(recovery) {
-    if (state.generating || state.pausedRun || messageEditor || recovery.used || !state.conversationId) return;
+    if (state.generating || hasSavedWait() || messageEditor || recovery.used || !state.conversationId) return;
     const conversationId = state.conversationId;
     const version = state.conversationVersion;
     const calls = Number.isSafeInteger(recovery.summary_call_limit) ? recovery.summary_call_limit : 'the configured number of';
@@ -1373,7 +1415,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     };
   }
 
-  return { init, newChat, forgetRemovedConversations, prepareExploration, resumeWorkRun, stopWorkRun, setPausedRun, updateComposerState, setUsageVisibility, setResponseUsageVisibility, renderUsageContent, usageFooter, isGenerating: () => state.generating, getPausedRun: () => state.pausedRun,
+  return { init, newChat, forgetRemovedConversations, prepareExploration, resumeWorkRun, decideWorkApproval, stopWorkRun, setPausedRun, setApprovalRun, updateComposerState, setUsageVisibility, setResponseUsageVisibility, renderUsageContent, usageFooter, isGenerating: () => state.generating, getPausedRun: () => state.pausedRun,
     setWorkspaceVersion(id, version, binding) {
       if (id !== state.conversationId || !Number.isSafeInteger(version)) return;
       state.conversationVersion = version;

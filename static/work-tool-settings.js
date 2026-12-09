@@ -1,4 +1,4 @@
-/* Own applied work-tool limits, modal drafts, guarded dismissal, and read-scope guidance. */
+/* Own applied work-tool settings, modal drafts, and guarded dismissal. */
 
 import { $, setStatusMessage, toast } from './ui.js';
 import { showActionDialog } from './dialogs.js';
@@ -14,14 +14,17 @@ const fields = [
 export function createWorkToolSettings({ getWorkspace, isGenerating }) {
   const dialog = $('#work-tools-settings-dialog');
   const form = $('#work-tools-settings-form');
+  const approval = $('#work-tools-read-approval');
   const validation = createFieldValidation(form, updateValidity);
   initializeHelpPopovers(dialog);
   let applied = {};
+  let readApproval = 'automatic';
   let baseline = [];
 
   function updateState() {
     const busy = isGenerating();
     for (const [id] of fields) $(`#${id}`).disabled = busy;
+    approval.disabled = busy;
     $('#apply-work-tools-settings').disabled = busy;
     const status = $('#work-tools-settings-status');
     const message = busy ? 'Settings are read-only while a response is being generated.' : '';
@@ -31,6 +34,7 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
 
   function restoreDraft() {
     validation.reset();
+    approval.value = readApproval;
     baseline = fields.map(([id, key]) => {
       const input = $(`#${id}`);
       input.value = applied[key] == null ? '' : String(applied[key]);
@@ -56,13 +60,13 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
   }
 
   function beforeDialogClose() {
-    const changed = fields.some(([id], index) => {
+    const changed = approval.value !== readApproval || fields.some(([id], index) => {
       const input = $(`#${id}`);
       return input.validity.badInput || input.value !== baseline[index];
     });
     if (!changed) return true;
     return showActionDialog({ title: 'Discard Work tools changes?',
-      description: 'Your unapplied limits and targets will be lost. Applied settings and tool selections will stay unchanged.',
+      description: 'Discard your unapplied changes to Work tools settings?',
       confirmLabel: 'Discard changes', cancelLabel: 'Keep editing', danger: true });
   }
 
@@ -80,6 +84,7 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
     if (isGenerating() || !validation.showErrors()) return;
     applied = Object.fromEntries(fields.map(([id, key]) => [key, $(`#${id}`).valueAsNumber])
       .filter(([, value]) => Number.isFinite(value)));
+    readApproval = approval.value;
     dialog.close();
     toast('Work tools settings applied.', 'success');
   };
@@ -91,5 +96,5 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
   });
   restoreDraft();
   updateState();
-  return { limits: () => ({ ...applied }), beforeDialogClose, updateState, open };
+  return { limits: () => ({ ...applied }), readApproval: () => readApproval, beforeDialogClose, updateState, open };
 }

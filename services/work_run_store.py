@@ -1614,6 +1614,7 @@ class WorkRunStore:
             if recovered is not None:
                 proposal_revision = recovered[0]
         approval = run.get("pending_approval")
+        approval_revision = run.get("approval_revision")
         pending = {}
         if self.approval_matches(run):
             pending = {
@@ -1642,6 +1643,7 @@ class WorkRunStore:
             ),
             "workspace_name": _workspace_name(run),
             "has_tool_activity": self.has_tool_activity(run["id"]),
+            "has_approval_activity": type(approval_revision) is int and approval_revision > 0,
             "profile": {
                 key: profile.get(key) for key in ("id", "name", "deployment")
             },
@@ -1906,19 +1908,25 @@ class WorkRunStore:
         }
         steps = []
         for kind, call_id, status, response_id, segment_id in rows[:limit]:
-            name, available = None, False
+            name, available, approval_outcome = None, False, None
             if kind == "tool":
-                name, available = self.connection.execute(
+                name, available, code = self.connection.execute(
                     "SELECT json_extract(data, '$.name'), "
-                    "json_type(data, '$.output')='text' FROM tool_steps "
+                    "json_type(data, '$.output')='text', "
+                    "CASE WHEN status='failed' AND json_valid(json_extract(data, '$.output')) "
+                    "THEN json_extract(json_extract(data, '$.output'), '$.error.code') END "
+                    "FROM tool_steps "
                     "WHERE run_id=? AND segment_id=? AND response_id=? AND call_id=?",
                     (run_id, segment_id, response_id, call_id),
                 ).fetchone()
+                if code in {APPROVAL_DENIED, SKIPPED_AFTER_DENIAL}:
+                    approval_outcome = code
             steps.append({
                 "kind": kind, "call_id": call_id, "status": status,
                 "response_id": response_id, "segment_id": segment_id,
                 "name": name if name in names else None,
                 "result_available": bool(available),
+                **({"approval_outcome": approval_outcome} if approval_outcome else {}),
             })
             if kind == "model":
                 parts = self._call_reasoning_summary(run_id, call_id, status)

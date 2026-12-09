@@ -240,6 +240,8 @@ For an eligible read that needs approval, the SSE response ends with `approval_r
 
 `POST /api/work-runs/{run_id}/approval` accepts `conversation_id`, `expected_conversation_version`, `expected_approval_revision`, and `decision` set to `"approve"` or `"deny"`. It opens a new SSE stream for the same run and segment. Approval claims the reviewed read once. Denial preserves completed results and records `approval_denied` for the current call and `skipped_after_denial` for later calls in the same response. Pending calls are handled in order, and a further approval can terminate the continuation stream with another `approval_required` event.
 
+Run metadata includes `has_approval_activity` once a read approval has been requested. Work activity exposes `approval_outcome` as `"approval_denied"` or `"skipped_after_denial"` for the affected steps.
+
 A stale, consumed, or expired decision reports `approval_conflict` as HTTP `409` before streaming or as an SSE error if the pending state changes before the stream claims it. If the Workspace metadata changed and existing evidence can still be verified, the approve request returns HTTP `409` (`approval_action_changed`) with an updated `detail.approval_run` and the original deadline. A later change detected before the tool runs emits an SSE `approval_action_changed` error.
 
 The following preflight errors preserve the `waiting_approval` state and its deadline if the same approval is still pending.

@@ -240,6 +240,8 @@ SSE의 `start`와 `done`은 `run_id`, `work_progress`는 단계와 도구 호출
 
 `POST /api/work-runs/{run_id}/approval`은 `conversation_id`, `expected_conversation_version`, `expected_approval_revision`, `decision`을 받습니다. `decision`은 `"approve"` 또는 `"deny"`이며, 같은 실행 구간을 새 SSE 스트림으로 이어갑니다. 승인한 읽기는 한 번만 실행권을 받습니다. 거절하면 완료한 결과를 보존하고, 해당 호출에는 `approval_denied`, 같은 응답의 후속 호출에는 `skipped_after_denial`을 기록합니다. 호출은 순서대로 처리하며 후속 승인이 필요하면 새 스트림도 `approval_required`로 끝날 수 있습니다.
 
+읽기 승인을 요청한 실행은 메타데이터의 `has_approval_activity`를 통해 확인할 수 있습니다. 거절하거나 건너뛴 단계는 작업 기록의 `approval_outcome`에 `"approval_denied"` 또는 `"skipped_after_denial"`을 반환합니다.
+
 오래됐거나 이미 접수됐거나 만료된 결정은 HTTP `409` (`approval_conflict`)를 반환합니다. 스트림을 연 뒤 결정을 접수하기 전에 대기 상태가 달라지면 같은 코드를 SSE 오류로 보냅니다. Workspace 메타데이터가 달라졌고 이전 근거를 여전히 검증할 수 있으면 승인 요청은 HTTP `409` (`approval_action_changed`)와 새 `detail.approval_run`을 반환하며, 원래 만료 기한을 유지합니다. 실행 직전에 변경을 발견하면 SSE `approval_action_changed` 오류를 보냅니다.
 
 다음 검증 오류는 동일한 승인이 계속 대기 중일 때 `waiting_approval` 상태와 만료 기한을 보존합니다.

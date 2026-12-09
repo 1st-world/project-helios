@@ -997,6 +997,26 @@ body.sidebar-collapsed:not(.mobile-layout) .workspace-card:not(:disabled):hover 
   overflow-wrap: anywhere;
 }
 
+.exploration-run-outcome > .work-approval-details {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.exploration-run-outcome > .work-approval-details > div {
+  display: grid;
+  grid-template-columns: minmax(6em, 1fr) minmax(0, 4fr);
+  gap: 0 12px;
+}
+.exploration-run-outcome > .work-approval-details dt {
+  color: var(--text-muted);
+}
+.exploration-run-outcome > .work-approval-details dd {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
 .chat-request-notices {
   display: grid;
   margin: 0 0 27px;
@@ -2923,11 +2943,11 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
   font-size: var(--font-size-description);
   line-height: var(--line-height-description);
 }
-.work-tools-settings .work-tools-setting input {
+.work-tools-settings .work-tools-setting :is(input, select) {
   min-width: 0;
   line-height: var(--line-height-input);
 }
-.work-tools-settings .work-tools-setting input:disabled {
+.work-tools-settings .work-tools-setting :is(input, select):disabled {
   color: var(--text-muted);
   cursor: not-allowed;
 }
