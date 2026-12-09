@@ -34,7 +34,7 @@ function approvalAction(run, previous) {
   return run.id === previous?.id && revision === approvalRevision(previous) ? previous.action : undefined;
 }
 
-export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () => ({}), getReadApproval = () => 'automatic', onAction = () => {}, renderContent = render => render(), onPausedChange = () => {}, onApprovalChange = () => {}, onSelectionChange = () => {} }) {
+export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () => ({}), getReadApproval = () => 'automatic', proposalReview, onAction = () => {}, renderContent = render => render(), onPausedChange = () => {}, onApprovalChange = () => {}, onSelectionChange = () => {} }) {
   const choice = $('#explore-project');
   const tools = $('#work-tools');
   const switches = new Map([...tools.querySelectorAll('input[data-work-tool]')].map(input => {
@@ -276,6 +276,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
         destination.insertBefore(card.details, destination.firstChild);
         if (hadFocus) focused.focus({ preventScroll: true });
       }
+      placeProposalReview(card, destination);
       if (card.progressView && !card.presentingWork && card.details.hidden) {
         card.summaryView.setProgress(null);
         const footer = [...destination.children].find(element => element.classList.contains('message-footer')) || null;
@@ -296,6 +297,23 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       historyHint.remove();
     }
     attach();
+  }
+
+  function placeProposalReview(card, destination) {
+    const revision = card.run.proposal_revision;
+    if (!proposalReview || card.run.status !== 'completed' || !Number.isSafeInteger(revision) || revision < 1) {
+      card.proposalButton?.remove();
+      return;
+    }
+    card.proposalButton ||= button('Review proposal', () => {
+      if (!card.proposalButton.isConnected || cards.get(card.run.id) !== card || !conversationId) return;
+      return proposalReview.open(conversationId, card.run.id, card.run.proposal_revision, card.proposalButton);
+    });
+    card.proposalButton.classList.add('work-proposal-trigger');
+    if (card.proposalButton.parentElement !== destination) {
+      const footer = [...destination.children].find(element => element.classList.contains('message-footer')) || null;
+      destination.insertBefore(card.proposalButton, footer);
+    }
   }
 
   function ensureResult(card) {
@@ -915,7 +933,8 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
 
   function prepareRender() {
     const focused = document.activeElement;
-    focusedControl = [...cards.values()].some(card => focused && (card.details.contains(focused) || card.result?.contains(focused))) ? focused : null;
+    focusedControl = [...cards.values()].some(card => focused && (card.details.contains(focused)
+      || card.proposalButton === focused || card.result?.contains(focused))) ? focused : null;
     const viewport = $('#chat').getBoundingClientRect();
     const visible = [...cards.values()].find(card => {
       const bounds = (card.result || card.details).getBoundingClientRect();
@@ -947,6 +966,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     historyController?.abort();
     historyController = new AbortController();
     if (!sameConversation) {
+      proposalReview?.selectConversation(id);
       evidenceController?.abort();
       clearEvidence();
       if (evidence.open) evidence.close();
@@ -955,6 +975,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
         card.stepViews.forEach(view => { view.metadata?.destroy(); view.stepController.destroy(); });
         card.resultMetadata?.destroy();
         card.disclosure.destroy();
+        card.proposalButton?.remove();
         card.result?.remove();
       });
       cards.clear();

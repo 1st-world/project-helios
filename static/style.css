@@ -1055,6 +1055,14 @@ body.sidebar-collapsed:not(.mobile-layout) .workspace-card:not(:disabled):hover 
   margin-bottom: 0;
 }
 
+.message-body > .work-proposal-trigger {
+  align-self: flex-start;
+  height: auto;
+  min-height: 28px;
+  margin: 8px 0;
+  padding: 6px 10px;
+}
+
 .work-result .avatar {
   color: var(--text-sub);
 }
@@ -3198,6 +3206,146 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
   line-height: var(--line-height-description);
 }
 
+.work-proposal-dialog {
+  width: min(760px, calc(100vw - 32px));
+  max-height: var(--dialog-height-max);
+  padding-inline: 0;
+  overflow: clip;
+  overflow-wrap: anywhere;
+}
+.work-proposal-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.work-proposal-dialog > .dialog-heading {
+  flex: none;
+  margin-inline: var(--dialog-padding);
+}
+.work-proposal-dialog .work-proposal-body {
+  position: relative;
+  min-height: 0;
+  padding-inline: var(--dialog-padding);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.work-proposal-dialog .work-proposal-body:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: -2px;
+}
+.work-proposal-dialog .work-proposal-content {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+.work-proposal-dialog .proposal-review-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  margin: 0;
+  gap: 8px 16px;
+  font-size: var(--font-size-description);
+  line-height: var(--line-height-description);
+}
+.work-proposal-dialog .proposal-review-fields > div {
+  display: grid;
+  grid-template-columns: 6em minmax(0, 1fr);
+  gap: 8px;
+}
+.work-proposal-dialog .proposal-review-fields dt {
+  color: var(--text-muted);
+}
+.work-proposal-dialog .proposal-review-fields dd,
+.work-proposal-dialog .proposal-review-totals {
+  margin: 0;
+}
+.work-proposal-dialog .proposal-review-path {
+  display: block;
+  max-block-size: 3lh;
+  overflow: hidden;
+  white-space: pre-wrap;
+}
+.work-proposal-dialog .proposal-review-totals {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.work-proposal-dialog .proposal-review-feedback:not([hidden]) {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+}
+.work-proposal-dialog .proposal-review-feedback p {
+  margin: 0;
+}
+.work-proposal-dialog .proposal-review-added {
+  color: var(--success-text);
+}
+.work-proposal-dialog .proposal-review-removed {
+  color: var(--danger-text);
+}
+
+.work-diff {
+  min-width: 0;
+  overflow: clip;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-surface);
+}
+.work-diff table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-meta);
+}
+.work-diff :is(th, td) {
+  padding: 4px 6px;
+  text-align: left;
+  vertical-align: top;
+}
+.work-diff th {
+  font-weight: var(--font-weight-heading);
+}
+.work-diff .work-diff-hunk {
+  border-block: 1px solid var(--border);
+  background: var(--bg-element);
+  color: var(--text-sub);
+  font-family: var(--font-mono);
+}
+.work-diff :is(.work-diff-number, .work-diff-marker) {
+  width: 1%;
+  color: var(--text-muted);
+}
+.work-diff .work-diff-number {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+.work-diff .work-diff-ending {
+  width: 1%;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.work-diff .work-diff-text code {
+  color: var(--text-main);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-code-inline);
+  line-height: var(--line-height-code-block);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.work-diff tr[data-change="added"] {
+  background: var(--success-subtle);
+}
+.work-diff tr[data-change="added"] .work-diff-marker {
+  color: var(--success-text);
+}
+.work-diff tr[data-change="removed"] {
+  background: var(--danger-subtle);
+}
+.work-diff tr[data-change="removed"] .work-diff-marker {
+  color: var(--danger-text);
+}
+
 .preferences-dialog {
   --settings-content-spacing: 16px;
 
@@ -5105,12 +5253,14 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
 }
 .preferences-dialog .quiet-btn,
 .preferences-dialog .default-profile-badge,
+.work-proposal-dialog .quiet-btn,
 .storage-cleanup-dialog .quiet-btn,
 .storage-recovery-dialog .quiet-btn {
   height: 28px;
   font-size: var(--font-size-control);
 }
 .preferences-dialog .quiet-btn > svg,
+.work-proposal-dialog .quiet-btn > svg,
 .storage-cleanup-dialog .quiet-btn > svg,
 .storage-recovery-dialog .quiet-btn > svg {
   flex: none;
@@ -6158,7 +6308,9 @@ button svg,
   .work-tools-settings,
   .work-tools-settings::backdrop,
   .exploration-evidence,
-  .exploration-evidence::backdrop {
+  .exploration-evidence::backdrop,
+  .work-proposal-dialog,
+  .work-proposal-dialog::backdrop {
     animation: none;
   }
   .message-actions,
