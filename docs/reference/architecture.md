@@ -118,7 +118,9 @@ When the run completes, the store saves the latest refresh observations in `work
 
 The [approval evaluator](../../services/work_approval.py) applies host-supplied rules to each action, allowing eligible reads by default and requiring confirmation for file changes and commands unless rules override them. Work storage `"0.4"` implements `waiting_approval` in the ordered tool ledger and binds the next action to the run, segment, approval revision, and a digest of the verified target and call input. Approval requires the current segment's saved input, and a decision atomically claims the approved step or records a versioned denial for that call together with skip results for later calls in the same response. Evidence checks omit those results.
 
-Both Pause and approval waits protect the conversation branch, exclude waiting time from active execution time, and expire after 24 hours, releasing prepared inputs and unpublished drafts on expiry. Deep diagnostics check the conversation, source branch, and committed segment inputs for both states. Chat currently exposes Pause and **Resume**, while approval controls and the SSE continuation flow build on top of this stored approval boundary.
+Both Pause and approval waits protect the conversation branch, exclude waiting time from active execution time, and expire after 24 hours, releasing prepared inputs and unpublished drafts on expiry. Deep diagnostics check the conversation, source branch, and committed segment inputs for both states.
+
+Explore can require confirmation for reads allowed by the active Workspace policy. The [runner](../../services/project_exploration.py) binds a pending read to the verified Workspace metadata without opening the target for content. It closes MCP before publishing the wait. The decision reuses the pinned model and prepared input, and the runner revalidates the target before dispatch. Strict reads use fresh queries after reopening MCP and stop on changed evidence to keep refreshed content behind approval. The [read approvals API](api.md#read-approvals) describes the lifecycle and conflict responses.
 
 ### Proposals and edits
 

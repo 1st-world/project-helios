@@ -226,11 +226,31 @@ Cancellation or disconnect stops work while holding the Workspace lease until lo
 | `POST /api/work-runs/{run_id}/resume` | `conversation_id`, `expected_conversation_version` | Resumes the same `run_id` over SSE using an atomic checkpoint claim and conversation request slot. Returns HTTP `409` if not `paused`. |
 | `POST /api/work-runs/{run_id}/stop` | `conversation_id` | Persists `cancelled` (`user_stopped`) on active or dormant runs without overwriting completed results. |
 
-New `/api/chat` sends or message edits in a conversation with a dormant run return HTTP `409` (`work_run_paused` or `work_run_waiting_approval`) while preserving the checkpoint, and conversation/history responses expose `paused_run` independently of pagination.
+New sends, regeneration, and message edits in a conversation with a dormant run return HTTP `409` (`work_run_paused` or `work_run_waiting_approval`) while preserving the checkpoint. Conversation and work history responses expose `paused_run` and `approval_run` independently of pagination.
 
 - **Authority and scoped evidence checks**: Pause validates authority and explicit Workspace files before saving (failing with `authority_changed`). Before resuming, the server verifies folder identity and ignore rules alongside bounded metadata, checks explicit Workspace files and uploads by SHA-256, and rechecks saved observations within original scopes (legacy checkpoints without scoped ranges still require full manifest match). During initial or resumed Explore with a checkpoint, the server also rechecks before each model call and before adopting a final answer.
 - **Automatic and Resume refresh**: When evidence has changed, Resume (or an active run, at most once automatically) can prepare a current overview and first pages of previously observed scopes in a new `refresh` segment (emitting `workspace_refreshed: true` on estimates/Resume `start`, or `work_progress` with `phase: "workspace_refreshed"` mid-run), preserving cumulative limits while excluding superseded output, reasoning, results, and cursors (`cursor_expired` in a new MCP session).
 - **Evidence conflicts and authority errors**: Inconclusive checks (including `inaccessible_entry` / `inaccessible_file` omissions), unavailable saved input (`evidence_issue: "saved_input_unavailable"`), or post-refresh edits (`evidence_issue: "refresh_limit"`) return HTTP `409` (`resume_evidence_changed`) while preserving the checkpoint. Refreshed inputs exceeding an active blocking budget return HTTP `413` (`resume_refresh_input_blocked`) with `detail.assessment` and preserve the checkpoint. Verified authority mismatches (such as changed ignore rules) return HTTP `409` (`resume_context_changed`) and stop the paused run.
+
+### Read approvals
+
+`POST /api/chat` accepts `project_read_approval: "ask"` with `explore_project` selected. The policy applies to the new run. The default `"automatic"` runs eligible reads immediately. If the server cannot verify a Workspace checkpoint, it reports `approval_unavailable` as HTTP `409` before streaming or as an SSE error during streamed preparation.
+
+For an eligible read that needs approval, the SSE response ends with `approval_required` after releasing the Workspace lease and closing any local tool session. The event includes `run_id`, `segment_id`, and the same run data returned as `approval_run` by the conversation and work history APIs. This data includes the pending approval revision, `approval_expires_at`, and an `action` with the registered function name and its arguments.
+
+`POST /api/work-runs/{run_id}/approval` accepts `conversation_id`, `expected_conversation_version`, `expected_approval_revision`, and `decision` set to `"approve"` or `"deny"`. It opens a new SSE stream for the same run and segment. Approval claims the reviewed read once. Denial preserves completed results and records `approval_denied` for the current call and `skipped_after_denial` for later calls in the same response. Pending calls are handled in order, and a further approval can terminate the continuation stream with another `approval_required` event.
+
+A stale, consumed, or expired decision reports `approval_conflict` as HTTP `409` before streaming or as an SSE error if the pending state changes before the stream claims it. If the Workspace metadata changed and existing evidence can still be verified, the approve request returns HTTP `409` (`approval_action_changed`) with an updated `detail.approval_run` and the original deadline. A later change detected before the tool runs emits an SSE `approval_action_changed` error.
+
+The following preflight errors preserve the `waiting_approval` state and its deadline if the same approval is still pending.
+
+| Response | Cause |
+| --- | --- |
+| HTTP `409` (`approval_context_changed`) | The conversation, Workspace authority, or explicitly selected Workspace files changed. This also covers an unavailable or changed model connection or a memory policy that no longer allows the saved input. |
+| HTTP `409` (`resume_evidence_changed`) | Earlier Workspace evidence changed or could not be verified. |
+| HTTP `410` (`attachment_source_missing` or `attachment_source_damaged`) | A required upload original is missing or damaged. |
+
+If an exploration limit prevents dispatch of the pending read, the stream emits an `error` with the relevant limit code and `run_status: "stopped"`. The conversation becomes available for a new turn. Strict read approval returns `cursor_expired` for cursor-based calls and requires a fresh query or explicit line range. Automatic evidence refresh applies to runs with automatic reads, including the **Resume** estimate.
 
 ### Execution segments and model handoff
 

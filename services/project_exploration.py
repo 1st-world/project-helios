@@ -6,6 +6,7 @@ The caller owns input consent, conversation adoption, and the Workspace lease.
 import asyncio
 import json
 import logging
+import stat
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, aclosing
 from copy import deepcopy
@@ -18,10 +19,12 @@ from services.context_policy import ContextPolicy
 from services.local_work import run_local
 from services.project_access import ProjectAccess, ProjectReadError
 from services.project_tools import (
-    FUNCTION_PREFIX, TOOL_NAMES, TOOL_PROGRESS_UNITS, tool_definitions, validate_arguments,
+    FUNCTION_PREFIX, RESULT_CONTRACT_VERSION, TOOL_NAMES, TOOL_PROGRESS_UNITS,
+    tool_definitions, validate_arguments,
 )
+from services.work_approval import WorkActionIntent, approval_rule, project_reads_require_approval
 from services.work_run_store import ACTIVE_STATES, WorkRunStore
-from services.work_resume import selected_files_fingerprint
+from services.work_resume import WorkspaceCheckpoint, selected_files_fingerprint
 from services.work_resume_evidence import WorkspaceEvidenceChanged, WorkspaceEvidenceStale, require_workspace_authority
 
 logger = logging.getLogger(__name__)
@@ -44,8 +47,8 @@ EXPLORATION_INSTRUCTIONS = (
     "File revisions are metadata IDs, not hashes or snapshots."
 )
 RESUMED_INSTRUCTIONS = (
-    "\n\nExplicit Resume started a new local tool session. "
-    "Saved results are historical; old cursors are expired. "
+    "\n\nA continuation opens a new local tool session as needed. "
+    "Saved results are historical, and old cursors are expired. "
     "Restart unfinished listings, searches or reads without cursors and reuse completed evidence instead of repeating reads unnecessarily."
 )
 MCP_FAILURE_MESSAGES = {
@@ -140,6 +143,31 @@ def project_references(name: str, arguments: dict, payload: dict) -> list[dict]:
     return result
 
 
+def project_read_intent(
+    workspace, protected: list, saved: dict, call: dict, *, verified: WorkspaceCheckpoint | None = None,
+) -> WorkActionIntent:
+    """Bind an eligible read to verified Workspace metadata without reading its contents."""
+    name = call["name"].removeprefix(FUNCTION_PREFIX)
+    arguments = call["parsed_arguments"]
+    if name not in TOOL_NAMES or call["name"] != FUNCTION_PREFIX + name:
+        raise ProjectReadError("invalid_arguments")
+    validate_arguments(name, arguments)
+    if workspace.root is None:
+        raise ProjectReadError("workspace_required")
+    access = ProjectAccess(workspace.root, protected, options=workspace.read_options)
+    try:
+        target = access.resolve(arguments.get("path", "."))
+        mode = target.lstat().st_mode
+    except OSError:
+        raise ProjectReadError("file_access_error") from None
+    if name == "read_file" and not stat.S_ISREG(mode):
+        raise ProjectReadError("file_required")
+    if name != "read_file" and not stat.S_ISDIR(mode) and (name == "list_files" or not stat.S_ISREG(mode)):
+        raise ProjectReadError("directory_required")
+    checkpoint = verified or require_workspace_authority(workspace, protected, saved, for_resume=True)
+    return WorkActionIntent("workspace", checkpoint.authority, "read", checkpoint.manifest)
+
+
 class ProjectExplorer:
     """Execute model-selected reads serially and leave only a ready final answer for adoption."""
 
@@ -163,6 +191,8 @@ class ProjectExplorer:
         self.conversation_id = run["conversation_id"]
         self.segment_id = store.current_segment(run_id)["id"]
         self.execution_revision = run["execution_revision"]
+        self.read_rules = ("ask",) if project_reads_require_approval(run) else ()
+        self.ask_reads = approval_rule("read", *self.read_rules, eligible=True) == "ask"
         self.workspace = workspace
         self.root, self.revision = workspace.root, workspace.revision
         self.session_id = workspace.session_id
@@ -380,10 +410,21 @@ class ProjectExplorer:
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def stream(self, profile_id: str | None = None):
+    async def _review_read(self, call: dict) -> WorkActionIntent:
+        """Verify the selected path and current Workspace for an approval decision."""
+        saved = self.store.segment_context(self.run_id)
+        if not saved:
+            raise ContextChangedError("The saved Workspace input is unavailable for read approval.")
+        intent = await run_local(project_read_intent, self.workspace, self.protected, saved, call)
+        self._guard()
+        return intent
+
+    async def stream(
+        self, profile_id: str | None = None, *, approved_read: tuple[dict, WorkActionIntent] | None = None,
+    ):
         """Run until a final response, explicit goal, cancellation, or unrecoverable failure."""
         ready = False
-        paused = False
+        boundary = None
         run = self.store.get(self.run_id)
         try:
             async with AsyncExitStack() as stack:
@@ -392,20 +433,48 @@ class ProjectExplorer:
                     self._guard()
                     status = self.store.get(self.run_id)["status"]
                     if status != "ready" and await self._pause():
-                        paused = True
+                        boundary = "paused"
                         break
                     pending = self.store.pending_tools(self.run_id)
+                    if approved_read is not None:
+                        pending.insert(0, approved_read[0])
                     if pending:
                         for call in pending:
                             self._guard()
                             if await self._pause():
-                                paused = True
+                                boundary = "paused"
                                 break
                             self._check_limits()
                             name = self.local_tools.get(call["name"])
                             if name is None:
                                 raise ExplorationError("exploration_unknown_tool", "The model requested a tool that is not authorized for this run.")
-                            if not self.store.begin_tool(self.run_id, call["response_id"], call["call_id"]):
+                            approved_intent = approved_read[1] if approved_read is not None else None
+                            approved_read = None
+                            arguments = call["parsed_arguments"]
+                            result_error = None
+                            try:
+                                validate_arguments(name, arguments)
+                                self.access.normalize(arguments.get("path", "."))
+                                reopened = self.resumed or self.refreshed_context is not None
+                                if arguments.get("cursor") and (
+                                    self.ask_reads or (reopened and arguments["cursor"] not in self.current_cursors)
+                                ):
+                                    raise ProjectReadError("cursor_expired")
+                                if approved_intent is None and self.ask_reads:
+                                    intent = await self._review_read(call)
+                                    self._check_limits()
+                                    self.store.request_tool_approval(
+                                        self.run_id, call["response_id"], call["call_id"], intent,
+                                        expected_execution_revision=self.execution_revision,
+                                        matched_rules=self.read_rules,
+                                    )
+                                    boundary = "approval_required"
+                                    break
+                            except ProjectReadError as exc:
+                                result_error = exc.code
+                            if approved_intent is None and not self.store.begin_tool(
+                                self.run_id, call["response_id"], call["call_id"],
+                            ):
                                 raise ExplorationError("exploration_tool_claim", "This tool request is no longer executable.")
                             tool_event = {
                                 "type": "work_progress", "run_id": self.run_id,
@@ -414,20 +483,24 @@ class ProjectExplorer:
                             }
                             yield {**tool_event, "phase": "tool"}
                             self._guard()
-                            arguments = call["parsed_arguments"]
-                            try:
-                                validate_arguments(name, arguments)
-                                self.access.normalize(arguments.get("path", "."))
-                                if ((self.resumed or self.refreshed_context is not None) and arguments.get("cursor")
-                                        and arguments["cursor"] not in self.current_cursors):
-                                    raise ProjectReadError("cursor_expired")
-                            except ProjectReadError as exc:
-                                payload = {"contract_version": "0.1", "error": {"code": exc.code}}
+                            if result_error is not None:
+                                payload = {"contract_version": RESULT_CONTRACT_VERSION, "error": {"code": result_error}}
                                 text = json.dumps(payload, ensure_ascii=False)
                             else:
                                 if client is None:
                                     client = await stack.enter_async_context(self._client())
                                 self._guard()
+                                if approved_intent is not None:
+                                    try:
+                                        current_intent = await self._review_read(call)
+                                    except ProjectReadError as exc:
+                                        raise ExplorationError(
+                                            "approval_action_changed", "The approved read target changed before execution.", stopped=True,
+                                        ) from exc
+                                    if approved_intent != current_intent:
+                                        raise ExplorationError(
+                                            "approval_action_changed", "The approved read target changed before execution.", stopped=True,
+                                        )
                                 self._check_limits()
                                 async with aclosing(self._tool_updates(client, name, arguments)) as updates:
                                     async for update in updates:
@@ -444,7 +517,7 @@ class ProjectExplorer:
                                 references=project_references(name, arguments, payload),
                             )
                             yield {**tool_event, "phase": "tool_completed", "failed": "error" in payload}
-                        if paused:
+                        if boundary:
                             break
                         continue
                     if status == "ready":
@@ -496,7 +569,7 @@ class ProjectExplorer:
                                 elif event["type"] in {"call_context", "reasoning_summary"}:
                                     yield {**event, "run_id": self.run_id}
                     except _PausedBeforeModel:
-                        paused = True
+                        boundary = "paused"
                         break
                     except WorkspaceEvidenceStale as exc:
                         yield await self._refresh_workspace(stack, exc)
@@ -522,8 +595,8 @@ class ProjectExplorer:
                         call.name not in self.local_tools for call in outcome.function_calls
                     ):
                         raise ExplorationError("exploration_unknown_tool", "The model requested a tool that is not authorized for this run.")
-            if paused:
-                yield {"type": "paused", "run_id": self.run_id,
+            if boundary:
+                yield {"type": boundary, "run_id": self.run_id,
                        "run": self.store.public_metadata(self.store.get(self.run_id)),
                        "usage": self.store.usage(self.run_id, self.ai.call_usage_store)}
         except ExplorationError as exc:

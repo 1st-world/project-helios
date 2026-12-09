@@ -226,11 +226,31 @@ SSE의 `start`와 `done`은 `run_id`, `work_progress`는 단계와 도구 호출
 | `POST /api/work-runs/{run_id}/resume` | `conversation_id`, `expected_conversation_version` | 원자적 체크포인트 소유권과 대화 요청 슬롯을 확인해 같은 `run_id`를 SSE로 이어갑니다. `paused` 상태가 아니면 HTTP `409`를 반환합니다. |
 | `POST /api/work-runs/{run_id}/stop` | `conversation_id` | 활성 또는 대기 상태 실행에 `cancelled` (`user_stopped`)를 기록하며 완료된 결과를 덮어쓰지 않습니다. |
 
-대기 중인 실행이 있는 대화의 새 `/api/chat` 요청이나 메시지 편집은 체크포인트를 보존한 채 HTTP `409` (`work_run_paused` 또는 `work_run_waiting_approval`)로 거절하며, 대화 및 실행 이력 응답은 페이지네이션과 무관하게 `paused_run`을 반환합니다.
+대기 중인 실행이 있는 대화에서 새 전송, 재생성, 메시지 편집은 체크포인트를 보존한 채 HTTP `409` (`work_run_paused` 또는 `work_run_waiting_approval`)로 거절합니다. 대화와 실행 이력 응답은 페이지네이션과 무관하게 `paused_run`과 `approval_run`을 반환합니다.
 
 - **권한과 범위별 근거 검사**: 일시 중지는 권한과 명시적 Workspace 파일을 먼저 확인하고(실패 시 `authority_changed`), 재개 전에는 폴더 식별자와 제외 규칙을 제한된 메타데이터 목록과 별도로 검증하며 명시적 Workspace 파일과 업로드를 SHA-256으로 확인하고 기존 조회 범위 안에서 관찰 결과를 재검사합니다(범위 기록이 없는 구 체크포인트는 전체 목록 일치 필요). 체크포인트가 있는 Explore는 실행 중 매 모델 호출 전과 최종 답변 채택 전에도 다시 검사합니다.
 - **자동 갱신 및 재개 갱신**: 근거가 달라졌으면 재개(또는 활성 실행당 최대 1회 자동) 시 새 `refresh` 구간에서 현재 개요와 기존 조회 범위의 첫 페이지를 준비해 이어갈 수 있습니다(미리 보기와 재개 `start`의 `workspace_refreshed: true`, 실행 중 `work_progress`의 `phase: "workspace_refreshed"`). 누적 한도를 유지하며 교체된 구간의 출력, 추론, 결과, 커서(`cursor_expired`)는 제외합니다.
 - **근거 충돌과 권한 오류**: 접근 불가 누락(`inaccessible_entry`, `inaccessible_file`) 등으로 검증을 마칠 수 없거나 저장 입력 사용 불가(`evidence_issue: "saved_input_unavailable"`), 자동 갱신 후 재변경(`evidence_issue: "refresh_limit"`) 시 체크포인트를 보존한 채 HTTP `409` (`resume_evidence_changed`)를 반환합니다. 갱신 입력이 차단 예산을 넘으면 `detail.assessment`와 함께 HTTP `413` (`resume_refresh_input_blocked`)을 반환하며 체크포인트를 유지합니다. 제외 규칙 변경 등 검증된 권한 불일치는 HTTP `409` (`resume_context_changed`)를 반환하고 일시 중지 실행을 종료합니다.
+
+### 읽기 승인
+
+`POST /api/chat`은 `explore_project`를 선택한 요청에 `project_read_approval: "ask"`를 받습니다. 이 정책은 새 실행에 적용됩니다. 기본값 `"automatic"`은 허용된 읽기를 즉시 실행합니다. Workspace 체크포인트를 검증할 수 없으면 스트리밍 전에 HTTP `409` (`approval_unavailable`)를 반환하며, 스트리밍으로 준비 상황을 보내는 중에는 SSE 오류를 보냅니다.
+
+승인이 필요한 읽기에 도달하면 Workspace 점유를 해제하고 로컬 도구 세션을 닫은 뒤 SSE를 `approval_required`로 종료합니다. 이 이벤트에는 `run_id`, `segment_id`, 대화 및 실행 이력 API의 `approval_run`과 같은 실행 데이터가 포함됩니다. 실행 데이터에는 대기 중인 승인 리비전, `approval_expires_at`, 등록된 함수 이름과 인자를 담은 `action`이 들어 있습니다.
+
+`POST /api/work-runs/{run_id}/approval`은 `conversation_id`, `expected_conversation_version`, `expected_approval_revision`, `decision`을 받습니다. `decision`은 `"approve"` 또는 `"deny"`이며, 같은 실행 구간을 새 SSE 스트림으로 이어갑니다. 승인한 읽기는 한 번만 실행권을 받습니다. 거절하면 완료한 결과를 보존하고, 해당 호출에는 `approval_denied`, 같은 응답의 후속 호출에는 `skipped_after_denial`을 기록합니다. 호출은 순서대로 처리하며 후속 승인이 필요하면 새 스트림도 `approval_required`로 끝날 수 있습니다.
+
+오래됐거나 이미 접수됐거나 만료된 결정은 HTTP `409` (`approval_conflict`)를 반환합니다. 스트림을 연 뒤 결정을 접수하기 전에 대기 상태가 달라지면 같은 코드를 SSE 오류로 보냅니다. Workspace 메타데이터가 달라졌고 이전 근거를 여전히 검증할 수 있으면 승인 요청은 HTTP `409` (`approval_action_changed`)와 새 `detail.approval_run`을 반환하며, 원래 만료 기한을 유지합니다. 실행 직전에 변경을 발견하면 SSE `approval_action_changed` 오류를 보냅니다.
+
+다음 검증 오류는 동일한 승인이 계속 대기 중일 때 `waiting_approval` 상태와 만료 기한을 보존합니다.
+
+| 응답 | 원인 |
+| --- | --- |
+| HTTP `409` (`approval_context_changed`) | 대화, Workspace 권한 또는 명시적으로 선택한 Workspace 파일이 바뀌었습니다. 모델 연결을 사용할 수 없거나 설정이 바뀐 경우와 현재 메모리 정책이 저장 입력을 허용하지 않는 경우도 포함합니다. |
+| HTTP `409` (`resume_evidence_changed`) | 이전 Workspace 근거가 바뀌었거나 검증할 수 없습니다. |
+| HTTP `410` (`attachment_source_missing` 또는 `attachment_source_damaged`) | 필요한 업로드 원본이 없거나 손상되었습니다. |
+
+탐색 한도에 도달해 대기 중인 읽기를 실행할 수 없으면 스트림은 해당 한도 코드와 `run_status: "stopped"`를 담은 `error`를 보냅니다. 해당 대화에서는 새 메시지를 보낼 수 있습니다. 읽기 승인 모드에서 커서를 사용한 호출은 `cursor_expired`를 반환하며 새 조회 또는 명시적인 줄 범위가 필요합니다. 자동 근거 갱신은 재개 미리 보기를 포함해 읽기를 자동 승인하는 실행에 적용됩니다.
 
 ### 실행 구간과 모델 인계
 

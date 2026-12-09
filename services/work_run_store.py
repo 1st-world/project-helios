@@ -1162,6 +1162,50 @@ class WorkRunStore:
         self._notify_pause_changed()
         return resumed
 
+    def stop_pending_approval(self, expected_run: dict, *, reason: str) -> None:
+        """Close only the reviewed approval and persist its failure in the same transaction."""
+        run_id = expected_run["id"]
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            run = self.get(run_id, expected_run["conversation_id"])
+            if run != expected_run or not self.approval_matches(run):
+                raise ValueError("The pending approval changed or expired.")
+            identities = self._run_attachment_ids(run)
+            self._stop(run_id, "stopped", reason, failure={"code": reason})
+        self._index_attachments(self.get(run_id))
+        self._notify_attachments(identities)
+        self._notify_pause_changed()
+
+    def pending_approval_call(self, run: dict) -> dict | None:
+        """Return only the unclaimed call identified by the current approval boundary."""
+        if not self.approval_matches(run):
+            return None
+        approval = run["pending_approval"]
+        call = next(iter(self.pending_tools(run["id"])), None)
+        if call and (call["response_id"], call["call_id"]) == (approval["response_id"], approval["call_id"]):
+            return call
+        return None
+
+    def renew_tool_approval(self, run: dict, call: dict, intent: WorkActionIntent) -> None:
+        """Replace a stale review under the same execution, preserving the original deadline."""
+        current = self.get(run["id"], run["conversation_id"])
+        if current != run or self.pending_approval_call(current) != call:
+            raise ValueError("The pending approval changed or expired.")
+        approval = current["pending_approval"]
+        revision = approval["revision"] + 1
+        updated = {
+            **current, "approval_revision": revision,
+            "pending_approval": {**approval, "revision": revision, "fingerprint": intent.fingerprint(call)},
+        }
+        with self.connection:
+            changed = self.connection.execute(
+                "UPDATE work_runs SET data=? WHERE id=? AND status='waiting_approval' "
+                "AND json_extract(data, '$.approval_revision')=?",
+                (_json(updated), run["id"], approval["revision"]),
+            ).rowcount
+            if not changed:
+                raise ValueError("The pending approval changed or expired.")
+
     @staticmethod
     def approval_matches(run: dict) -> bool:
         """Validate the pending decision's stored ownership and action identity."""
@@ -2133,7 +2177,9 @@ class WorkRunStore:
         if run["status"] in DORMANT_STATES or self.get(run_id)["status"] in DORMANT_STATES:
             self._notify_pause_changed()
 
-    def _stop(self, run_id: str, status: str, reason: str | None) -> None:
+    def _stop(
+        self, run_id: str, status: str, reason: str | None, *, failure: dict | None = None,
+    ) -> None:
         """Close pending steps in the surrounding run-state transaction."""
         run = self.get(run_id)
         if (status != "completed" and run.get("pending_handoff")
@@ -2148,7 +2194,8 @@ class WorkRunStore:
             segment = self.current_segment(run_id)
             segment.update(state="aborted", finished_at=_now(), reason=reason)
             self._save_segment(run_id, segment)
-        self._state(run_id, status, reason=reason)
+        details = {"failure": self.failure_details(failure)} if failure is not None else {}
+        self._state(run_id, status, reason=reason, **details)
         self.connection.execute(
             "UPDATE model_steps SET status=? WHERE run_id=? AND status='in_progress'",
             (status, run_id),

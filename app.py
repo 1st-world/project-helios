@@ -68,6 +68,7 @@ from services.conversation_service import (
     ConversationUnavailableError,
 )
 from services.context_policy import ContextPolicy
+from services.work_approval import project_reads_require_approval
 from services.work_run_store import (
     ACTIVE_STATES, DORMANT_STATES, WorkContextUnavailableError, WorkRunStore,
 )
@@ -95,7 +96,7 @@ from services.prompt_builder import PromptBuilder
 from services.project_access import ProjectReadError
 from services.project_exploration import (
     RESUMED_INSTRUCTIONS, ExplorationError,
-    ExplorationLimits, ProjectExplorer, check_exploration_limits,
+    ExplorationLimits, ProjectExplorer, check_exploration_limits, project_read_intent,
 )
 from services.project_overview import (
     build_project_overview, describe_project_policy, validate_project_policy,
@@ -602,6 +603,7 @@ class ChatRequest(ContextRequestOptions):
     workspace_structure: WorkspaceStructureRequest | None = None
     explore_project: bool = Field(default=False, strict=True)
     work_tools: WorkToolChoices | None = None
+    project_read_approval: Literal["automatic", "ask"] = "automatic"
     expected_work_tools_revision: int | None = Field(default=None, ge=0, strict=True)
     exploration_limits: ExplorationLimits | None = None
     profile_id: str | None = Field(default=None, min_length=1, strict=True)
@@ -633,6 +635,8 @@ class ChatRequest(ContextRequestOptions):
             raise ValueError("Project exploration requires the current Workspace revision and session, and cannot reuse a recovery receipt.")
         if self.exploration_limits is not None and EXPLORE_PROJECT not in self.requested_work_tools:
             raise ValueError("Exploration limits require explicit project exploration.")
+        if self.project_read_approval == "ask" and EXPLORE_PROJECT not in self.requested_work_tools:
+            raise ValueError("Read approval requires explicit project exploration.")
         if self.expected_work_tools_revision is not None and (
             self.workspace_revision is None or self.workspace_session_id is None
             or self.recovery_id is not None
@@ -692,6 +696,15 @@ class WorkRunResumeRequest(WorkRunControlRequest):
                 or (self.target_profile_id is None and any(value is not None for value in guards))):
             raise ValueError("A target model requires selection, checkpoint, and execution revisions together.")
         return self
+
+
+class WorkRunApprovalRequest(WorkRunControlRequest):
+    """Resolve one displayed action within its original conversation branch."""
+
+    expected_conversation_version: int = Field(ge=0, strict=True)
+    expected_approval_revision: int = Field(gt=0, strict=True)
+    decision: Literal["approve", "deny"]
+    report_input_context: bool = Field(default=False, strict=True)
 
 
 class AttachmentSelectionRequest(ContextRequestOptions):
@@ -1155,6 +1168,7 @@ async def get_conversation(conversation_id: str):
     data.update(selection)
     data["effective_work_tools"] = effective_saved_work_tools(conversation.work_tools)
     data["paused_run"] = paused_work_metadata(conversation)
+    data["approval_run"] = approval_work_metadata(conversation)
     for message in data["messages"]:
         if message["role"] != "assistant" or not message.get("run_id"):
             continue
@@ -1248,6 +1262,41 @@ def paused_work_metadata(conversation) -> dict | None:
         **runtime.work_run_store.public_metadata(run, messages=conversation.messages),
         "usage": runtime.work_run_store.usage(run["id"], runtime.call_usage_store),
     }
+
+
+def approval_work_metadata(conversation, run: dict | None = None) -> dict | None:
+    """Expose the pending action independently of paged history and opaque model state."""
+    runtime = current_runtime()
+    store = runtime.work_run_store
+    if run is None:
+        run = store.dormant_run(conversation.id, status="waiting_approval")
+    if run is None or (call := store.pending_approval_call(run)) is None:
+        return None
+    public = store.public_metadata(run, messages=conversation.messages)
+    if public["status"] != "waiting_approval":
+        return None
+    return {
+        **public, "action": {"name": call["name"], "arguments": call["parsed_arguments"]},
+        "usage": store.usage(run["id"], runtime.call_usage_store),
+    }
+
+
+def close_work_boundary(operation, conversation, event: dict) -> None:
+    """Release the active leases before publishing a saved continuation."""
+    operation.close()
+    runtime = current_runtime()
+    store = runtime.work_run_store
+    run = store.get(event["run_id"], conversation.id)
+    if event["type"] == "approval_required":
+        pending = approval_work_metadata(conversation, run)
+        if pending is not None:
+            event["run"] = pending
+            return
+        event.update(
+            type="error", code="approval_conflict", run_status=run["status"],
+            message="The pending approval changed or expired. Reload the run.",
+        )
+    event["run"] = store.public_metadata(run, messages=conversation.messages)
 
 
 def require_resolved_work_wait(conversation_id: str) -> None:
@@ -1550,21 +1599,47 @@ async def stop_work_run(run_id: str, payload: WorkRunControlRequest):
 
 @router.post("/api/work-runs/{run_id}/resume")
 async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: Request = None):
+    """Resume a saved pause with an optional, explicitly selected model handoff."""
+    return await continue_work_run(run_id, payload, request)
+
+
+@router.post("/api/work-runs/{run_id}/approval")
+async def resolve_work_approval(run_id: str, payload: WorkRunApprovalRequest, request: Request):
+    """Accept a decision for a pending read and stream the original execution."""
+    return await continue_work_run(run_id, payload, request)
+
+
+async def continue_work_run(
+    run_id: str, payload: WorkRunResumeRequest | WorkRunApprovalRequest, request: Request | None,
+):
     """Validate an explicit continuation before claiming any new tool or Provider work."""
     runtime = current_runtime()
     run = None
     operation = None
+    approval = payload if isinstance(payload, WorkRunApprovalRequest) else None
+    approved_read = None
     try:
         run = require_work_run(payload.conversation_id, run_id)
         conversation = runtime.conversation_manager.get(payload.conversation_id)
-        if run["status"] != "paused":
+        store = runtime.work_run_store
+        strict_reads = project_reads_require_approval(run)
+        approval_call = None
+        if approval is not None:
+            approval_call = store.pending_approval_call(run)
+            if (approval_call is None or run["approval_revision"] != approval.expected_approval_revision
+                    or not strict_reads):
+                raise HTTPException(status_code=409, detail={
+                    "code": "approval_conflict", "message": "The pending approval changed or expired. Reload the run.",
+                })
+        elif run["status"] != "paused":
             raise HTTPException(status_code=409, detail="This run has no paused checkpoint to resume.")
         if payload.expected_conversation_version != conversation.version:
             raise ContextChangedError("Conversation changed. Reload before resuming saved work.")
         workspace = runtime.conversation_workspaces.for_conversation(conversation)
         saved = require_resume_authority(run, conversation, workspace)
         active_tools = saved_work_tools(run)
-        store = runtime.work_run_store
+        if approval_call is not None and approval_call["name"] not in {tool["name"] for tool in active_tools.functions}:
+            raise ContextChangedError("The pending read is outside the saved Work tools scope.")
         original_segment = store.current_segment(run_id)
         active_saved = store.segment_context(run_id, original_segment["id"])
         if not active_saved:
@@ -1580,19 +1655,38 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
         observations = resume_observations(store, run_id, active_saved)
         preparation = await until_disconnect(
             request, run_local, require_resume_local_inputs, workspace, active_saved, observations,
-            allow_refresh=True,
+            allow_refresh=not strict_reads,
         )
         refresh = preparation if isinstance(preparation, WorkspaceRefresh) else None
         verified_workspace = refresh.checkpoint if refresh else preparation
         require_resume_authority(run, conversation, workspace, saved)
+        if approval is not None and approval.decision == "approve":
+            try:
+                intent = await until_disconnect(
+                    request, run_local, project_read_intent, workspace, project_protected_paths(), active_saved, approval_call,
+                    verified=verified_workspace,
+                )
+                if intent.fingerprint(approval_call) != run["pending_approval"]["fingerprint"]:
+                    store.renew_tool_approval(run, approval_call, intent)
+                    raise HTTPException(status_code=409, detail={
+                        "code": "approval_action_changed",
+                        "message": "The Workspace changed. Review the current action before approving again.",
+                        "approval_run": approval_work_metadata(conversation),
+                    })
+            except (ProjectReadError, ValueError) as exc:
+                raise HTTPException(status_code=409, detail={
+                    "code": "approval_conflict", "message": "The pending action is no longer available for this decision.",
+                }) from exc
+            approved_read = (approval_call, intent)
         request_messages = conversation.messages
         original_profile = original_segment["profile"]
-        profile_id = payload.target_profile_id or original_profile["id"]
+        target_profile_id = payload.target_profile_id if approval is None else None
+        profile_id = target_profile_id or original_profile["id"]
         switching = profile_id != original_profile["id"]
 
         def target_selection():
             """Validate model intent only until claim, keeping later preferences independent."""
-            if payload.target_profile_id is None:
+            if target_profile_id is None:
                 return
             latest = runtime.work_run_store.get(run_id, conversation.id)
             if (latest["status"] != "paused"
@@ -1609,8 +1703,8 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
         profile = runtime.profile_service.get_profile(profile_id)
         if profile is None or not profile.is_configured:
             raise HTTPException(status_code=409, detail={
-                "code": "handoff_target_unavailable",
-                "message": "The selected model connection is unavailable. The paused work is retained.",
+                "code": "approval_context_changed" if approval is not None else "handoff_target_unavailable",
+                "message": "The model connection is unavailable. The saved work is retained.",
             })
         profile = replace(profile, name=profile.name if switching else original_profile["name"])
         request_memory = runtime.memory_service
@@ -1631,8 +1725,8 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
             or any(not snapshot.policy["use_saved_summaries"] for snapshot in source_memory_policies.values())
         ):
             raise HTTPException(status_code=409, detail={
-                "code": "handoff_memory_policy",
-                "message": "Saved work uses conversation memory that the current policy does not allow. The paused work is retained.",
+                "code": "approval_context_changed" if approval is not None else "handoff_memory_policy",
+                "message": "Saved work uses conversation memory that the current policy does not allow. The saved work is retained.",
             })
         policy = (resolve_context_policy(profile_id, profile_data=profile) if switching
                   else ContextPolicy(**original_segment["context_policy"]))
@@ -1719,7 +1813,19 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                 authority()
                 target_selection()
                 try:
-                    if material is not None:
+                    if approval is not None:
+                        if approved_read is not None:
+                            try:
+                                check_exploration_limits(store, run_id, runtime.call_usage_store, limits)
+                            except ExplorationError as exc:
+                                store.stop_pending_approval(run, reason=exc.code)
+                                raise
+                        claimed_run = store.decide_tool_approval(
+                            run_id, conversation.id, expected_revision=approval.expected_approval_revision,
+                            decision=approval.decision, current_intent=approved_read[1] if approved_read else None,
+                            matched_rules=("ask",),
+                        )
+                    elif material is not None:
                         check_exploration_limits(runtime.work_run_store, run_id, runtime.call_usage_store, limits)
                         claimed_run = runtime.work_run_store.claim_handoff(
                             run_id, material=material,
@@ -1733,7 +1839,8 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                         claimed_run = runtime.work_run_store.claim_resume(run_id, expected_run=run)
                 except ValueError:
                     raise ExplorationError(
-                        "handoff_conflict", "The paused boundary changed before it could be claimed. Reload before resuming.",
+                        "approval_conflict" if approval is not None else "handoff_conflict",
+                        "The saved boundary changed before it could be claimed. Reload before continuing.",
                     ) from None
                 claimed = True
                 start = {'type': 'start', 'conversation_id': conversation.id, 'run_id': run_id, 'user_index': run['snapshot']['source_message']['user_index'], 'pause_available': True, 'active_elapsed_seconds': store.active_elapsed(run_id), 'run': store.public_metadata(claimed_run, messages=conversation.messages)}
@@ -1749,9 +1856,9 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                     visual_tokens=active_saved.get("visual_tokens", 0), limits=limits,
                     protected=project_protected_paths(), resumed=True,
                     on_assessment=assess_input,
-                    recheck_evidence=recheck, refresh_evidence=refresh_live,
+                    recheck_evidence=recheck, refresh_evidence=None if strict_reads else refresh_live,
                 )
-                async with aclosing(explorer.stream(profile_id)) as source:
+                async with aclosing(explorer.stream(profile_id, approved_read=approved_read)) as source:
                     async for event in source:
                         if event["type"] == "done":
                             completed = True
@@ -1768,13 +1875,11 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                         if event["type"] == "work_output" and "delta" in event:
                             # A model's text is only classified as a tool update or final answer at completion.
                             continue
-                        if event["type"] == "paused":
-                            operation.close()
-                            event["run"] = runtime.work_run_store.public_metadata(
-                                runtime.work_run_store.get(run_id), messages=conversation.messages,
-                            )
+                        at_boundary = event["type"] in {"paused", "approval_required"}
+                        if at_boundary:
+                            close_work_boundary(operation, conversation, event)
                         yield f"data: {json.dumps(event)}\n\n"
-                        if event["type"] == "paused":
+                        if at_boundary:
                             return
                 if not completed or final_delta is None:
                     raise RuntimeError("Resumed work ended without a saved boundary.")
@@ -1804,7 +1909,8 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
                         or (not claimed and same_boundary
                             and isinstance(exc, ContextChangedError) and current["status"] == "paused")):
                     runtime.work_run_store.finish(run_id, "stopped" if isinstance(exc, (ContextChangedError, ContextBudgetExceeded)) else "failed", reason=code)
-                runtime.work_run_store.record_failure(run_id, error)
+                if approval is None or (claimed and owns_claim(current)):
+                    runtime.work_run_store.record_failure(run_id, error)
                 yield f"data: {json.dumps({'type': 'error', **error, 'run_id': run_id, 'run_status': runtime.work_run_store.get(run_id)['status'], 'run_usage': runtime.work_run_store.usage(run_id, runtime.call_usage_store), 'run': runtime.work_run_store.public_metadata(runtime.work_run_store.get(run_id), messages=conversation.messages)})}\n\n"
             except HTTPException as exc:
                 detail = exc.detail if isinstance(exc.detail, dict) else {
@@ -1846,6 +1952,10 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
             if same_pause:
                 message += " The run is still paused. Discard it to start from the current Workspace."
             raise HTTPException(status_code=409, detail={"code": exc.code, "message": message}) from None
+        if approval is not None:
+            raise HTTPException(status_code=getattr(exc, "status", getattr(exc, "status_code", 409)), detail={
+                "code": getattr(exc, "code", None) or "approval_context_changed", "message": str(exc),
+            }) from None
         if (same_pause and isinstance(exc, (ContextChangedError, AttachmentError))
                 and (conversation.version != run["base_version"]
                      or payload.expected_conversation_version == conversation.version)):
@@ -1879,6 +1989,7 @@ async def work_history(conversation_id: str, before: int | None = None):
         run["adopted"] = run["id"] in adopted
         run["usage"] = runtime.work_run_store.usage(run["id"], runtime.call_usage_store)
     page["paused_run"] = paused_work_metadata(conversation)
+    page["approval_run"] = approval_work_metadata(conversation)
     return page
 
 
@@ -3276,7 +3387,7 @@ async def estimate_resume_context(run: dict, conversation, workspace, profile: C
             raise WorkContextUnavailableError("The current model's saved input is unavailable.")
         preparation = await until_disconnect(
             request, run_local, require_resume_local_inputs, workspace, base,
-            resume_observations(store, run_id, base), allow_refresh=True,
+            resume_observations(store, run_id, base), allow_refresh=not project_reads_require_approval(run),
         )
         refresh = preparation if isinstance(preparation, WorkspaceRefresh) else None
         switching = segment["profile"]["id"] != profile.id
@@ -3880,6 +3991,11 @@ async def prepare_chat(
         except ContextChangedError:
             resume_workspace = None
             logger.info("Pause is unavailable because the Workspace checkpoint could not be verified.")
+        if payload.project_read_approval == "ask" and resume_workspace is None:
+            raise HTTPException(status_code=409, detail={
+                "code": "approval_unavailable",
+                "message": "The Workspace could not be verified for read approval. Review the Workspace and try again.",
+            })
     validate_selection_entries(
         payload.workspace_files + payload.attachment_files + (payload.attachment_sources or [])
         + ([payload.workspace_file] if payload.workspace_file else []),
@@ -4316,6 +4432,7 @@ async def prepare_chat(
                         "memory_policy": request_memory_policy.policy,
                         "tools": exploration_tools,
                         "work_tool_scope": active_tools.metadata(),
+                        "project_read_approval": payload.project_read_approval,
                         "resource_limits": asdict(ProjectReadLimits()),
                         "goals": (payload.exploration_limits or ExplorationLimits()).model_dump(),
                         **({"resume_context": {
@@ -4385,7 +4502,8 @@ async def prepare_chat(
                     limits=payload.exploration_limits,
                     protected=project_protected_paths(),
                     on_assessment=exploration_assessment,
-                    recheck_evidence=recheck, refresh_evidence=refresh_live,
+                    recheck_evidence=recheck,
+                    refresh_evidence=None if payload.project_read_approval == "ask" else refresh_live,
                 )
                 source = explorer.stream(profile_id)
             else:
@@ -4412,15 +4530,13 @@ async def prepare_chat(
                         usage_data = event.get("usage")
                         profile_data = event.get("profile")
                         usage_call_id = event.get("call_id")
-                    elif event["type"] == "paused":
-                        operation.close()
-                        event["run"] = runtime.work_run_store.public_metadata(
-                            runtime.work_run_store.get(run_id), messages=conversation.messages,
-                        )
+                    at_boundary = event["type"] in {"paused", "approval_required"}
+                    if at_boundary:
+                        close_work_boundary(operation, conversation, event)
                     if run_id is not None:
                         event["segment_id"] = explorer.segment_id
                     yield f"data: {json.dumps(event)}\n\n"
-                    if event["type"] == "paused":
+                    if at_boundary:
                         return
 
             if not completed:

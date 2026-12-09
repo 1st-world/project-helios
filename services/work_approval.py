@@ -38,3 +38,8 @@ def approval_rule(effect: ActionEffect, *matched_rules: ApprovalRule, eligible: 
     if effect == "read" or "allow" in matched_rules:
         return "allow"
     return "ask"
+
+
+def project_reads_require_approval(run: dict) -> bool:
+    """Read the run's pinned policy, including automatic reads for legacy runs."""
+    return run.get("snapshot", {}).get("project_read_approval") == "ask"
