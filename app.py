@@ -93,6 +93,7 @@ from services.memory_service import (
 from services.local_work import check_local_cancelled, run_local
 from services.model_context import reply_input_capacity
 from services.prompt_builder import PromptBuilder
+from services.project_write import reconcile_interrupted_project_writes
 from services.project_access import ProjectReadError
 from services.project_exploration import (
     RESUMED_INSTRUCTIONS, ExplorationError,
@@ -317,6 +318,16 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
                 if maintenance is not None:
                     runtime.conversation_workspaces.restore_drafts(maintenance.take_drafts())
                 application.state.runtime = runtime
+
+                def workspace_for_write_recovery(conversation_id):
+                    """Use the conversation's saved Workspace access for recovery reads."""
+                    conversation = runtime.conversation_manager.get(conversation_id)
+                    return runtime.conversation_workspaces.for_conversation(conversation) if conversation else None
+
+                with bind_runtime(runtime):
+                    write_recovery = asyncio.create_task(reconcile_interrupted_project_writes(
+                        runtime.work_run_store.write_journal, workspace_for_write_recovery, project_protected_paths(),
+                    ))
                 cleanup = asyncio.create_task(runtime.attachment_cleanup.run())
                 expiry = asyncio.create_task(runtime.expire_paused_runs())
                 logger.info("Helios started")
@@ -326,7 +337,8 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
                     del application.state.runtime
                     cleanup.cancel()
                     expiry.cancel()
-                    await asyncio.gather(cleanup, expiry, return_exceptions=True)
+                    write_recovery.cancel()
+                    await asyncio.gather(cleanup, expiry, write_recovery, return_exceptions=True)
         if maintenance is not None and maintenance.pending is not None:
             maintenance.mark_drained(runtime.conversation_workspaces.snapshot_drafts())
         logger.info("Helios stopped")

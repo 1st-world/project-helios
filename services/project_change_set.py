@@ -43,7 +43,7 @@ def _tuple_tree(value: object) -> object:
     return tuple(map(_tuple_tree, value)) if isinstance(value, list) else value
 
 
-def _read_base(data: dict) -> ProjectTargetRevision:
+def read_project_target_revision(data: object) -> ProjectTargetRevision:
     """Recover typed target evidence without consulting the current filesystem."""
     if not isinstance(data, dict) or set(data) != _BASE_FIELDS:
         raise ValueError("Invalid edit base.")
@@ -113,7 +113,7 @@ def _read_edit(data: dict) -> PreparedProjectProposal:
             or not 1 <= len(data["edits"]) <= MAX_EDITS):
         raise ValueError("Invalid edit operation.")
     return PreparedProjectProposal(
-        _read_base(data["base"]), tuple(ProjectEdit.model_validate(item) for item in data["edits"]),
+        read_project_target_revision(data["base"]), tuple(ProjectEdit.model_validate(item) for item in data["edits"]),
         data["result_sha256"], data["diff"],
     )
 

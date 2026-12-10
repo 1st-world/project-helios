@@ -25,6 +25,7 @@ from services.project_change_set import ProjectChangeSet
 from services.project_proposal import PreparedProjectProposal, ProjectProposalError
 from services.project_target import ProjectTargetRevision
 from services.project_tools import RESULT_CONTRACT_VERSION
+from services.project_write_journal import JOURNAL_SCHEMA, JOURNAL_TABLE, ProjectWriteAttempt, ProjectWriteJournal
 from services.response_outcome import ResponseOutcome
 from services.usage_store_calls import CallUsageStore
 from services.work_approval import (
@@ -34,8 +35,8 @@ from services.work_handoff import (
     WorkHandoffError, build_handoff_material, build_work_history, render_handoff_history,
 )
 
-WORK_RUN_SCHEMA_VERSION = "0.4"
-OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3"}
+WORK_RUN_SCHEMA_VERSION = "0.5"
+OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4"}
 ACTIVE_STATES = {"preparing", "model", "tools", "ready"}
 TERMINAL_STATES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
 DORMANT_DEADLINES = {"paused": "pause_expires_at", "waiting_approval": "approval_expires_at"}
@@ -103,6 +104,7 @@ class WorkRunStore:
         self._active_segments: dict[str, float] = {}
         try:
             self.connection.execute("PRAGMA foreign_keys = ON")
+            self.connection.execute("PRAGMA synchronous = FULL")
             existing = {name for (name,) in self.connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             )}
@@ -118,8 +120,10 @@ class WorkRunStore:
                 if (row[0] != "0.1"
                         and "work_execution_segments" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if (row[0] in {"0.3", WORK_RUN_SCHEMA_VERSION}
+                if (row[0] in {"0.3", "0.4", WORK_RUN_SCHEMA_VERSION}
                         and "work_segment_contexts" not in existing):
+                    raise ValueError("Unsupported work run schema.")
+                if row[0] == WORK_RUN_SCHEMA_VERSION and JOURNAL_TABLE not in existing:
                     raise ValueError("Unsupported work run schema.")
             self.connection.executescript(
                 "BEGIN IMMEDIATE;"
@@ -147,6 +151,7 @@ class WorkRunStore:
                 "segment_id TEXT NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL, "
                 "published_at TEXT, review_sha256 TEXT NOT NULL, data TEXT NOT NULL, "
                 "FOREIGN KEY(run_id, segment_id) REFERENCES work_execution_segments(run_id, id) ON DELETE CASCADE);"
+                + JOURNAL_SCHEMA
             )
             with self.connection:
                 self.connection.execute(
@@ -174,6 +179,7 @@ class WorkRunStore:
                     self._stop(run_id, "interrupted", "process_exit")
             for (run_id,) in self.connection.execute("SELECT id FROM work_runs").fetchall():
                 self._index_attachments(self.get(run_id))
+            self.write_journal = ProjectWriteJournal(self.connection)
         except Exception:
             self.connection.rollback()
             self.connection.close()
@@ -1857,6 +1863,16 @@ class WorkRunStore:
     ) -> PreparedProjectProposal:
         """Load the exact review held by a claimed change call in the current execution."""
         run = self.get(run_id, conversation_id)
+        proposal, _ = self._claimed_project_change(
+            run, response_id, call_id, expected_conversation_version, expected_execution_revision,
+        )
+        return proposal
+
+    def _claimed_project_change(
+        self, run: dict, response_id: str, call_id: str,
+        expected_conversation_version: int, expected_execution_revision: int,
+    ) -> tuple[PreparedProjectProposal, dict]:
+        """Validate the active tool claim and return its verified review evidence."""
         if (run["status"] != "tools" or run.get("pending_handoff")
                 or type(expected_conversation_version) is not int
                 or run["base_version"] != expected_conversation_version
@@ -1867,7 +1883,7 @@ class WorkRunStore:
         row = self.connection.execute(
             "SELECT data FROM tool_steps WHERE run_id=? AND segment_id=? AND response_id=? "
             "AND call_id=? AND status='in_progress'",
-            (run_id, segment_id, response_id, call_id),
+            (run["id"], segment_id, response_id, call_id),
         ).fetchone()
         try:
             call = decode_storage_json(row[0]) if row else {}
@@ -1891,7 +1907,31 @@ class WorkRunStore:
         proposal, intent, saved_review = self._project_action_review(run, review["revision"])
         if saved_review != review or intent.fingerprint(call) != fingerprint:
             raise ProjectProposalError("proposal_revision_changed")
-        return proposal
+        return proposal, review
+
+    def begin_project_write(
+        self, run_id: str, conversation_id: str, response_id: str, call_id: str, *,
+        expected_conversation_version: int, expected_execution_revision: int,
+        staged_sha256: str, staged_identity: tuple,
+    ) -> tuple[ProjectWriteAttempt, bool]:
+        """Commit the approved attempt before publication and report repeated calls without reauthorizing them."""
+        if type(expected_execution_revision) is not int:
+            raise ProjectProposalError("proposal_scope_changed")
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            previous = self.write_journal.previous(run_id, conversation_id, response_id, call_id,
+                                                   expected_execution_revision)
+            if previous is not None:
+                return previous, False
+            run, _ = self._read_run(run_id, conversation_id)
+            proposal, review = self._claimed_project_change(
+                run, response_id, call_id, expected_conversation_version, expected_execution_revision,
+            )
+            attempt = self.write_journal.record(
+                run, response_id, call_id, proposal, review=review,
+                staged_sha256=staged_sha256, staged_identity=staged_identity,
+            )
+        return attempt, True
 
     @staticmethod
     def _owns_proposal_target(run: dict, base: ProjectTargetRevision) -> bool:
@@ -2361,6 +2401,10 @@ class WorkRunStore:
             raise ValueError("Active work runs cannot be deleted.")
         identities = self._run_attachment_ids(run)
         with self.connection:
+            self.connection.execute(
+                "DELETE FROM work_project_writes WHERE run_id=? AND status IN ('applied', 'unchanged')",
+                (run_id,),
+            )
             self.connection.execute("DELETE FROM work_runs WHERE id=?", (run_id,))
         with self._attachment_lock:
             self._attachment_owners.pop(run_id, None)
@@ -2377,6 +2421,10 @@ class WorkRunStore:
         ).fetchall():
             self.finish(run_id, "cancelled", reason="conversation_deleted")
         with self.connection:
+            self.connection.execute(
+                "DELETE FROM work_project_writes WHERE conversation_id=? AND status IN ('applied', 'unchanged')",
+                (conversation_id,),
+            )
             self.connection.execute(
                 "DELETE FROM work_project_proposals WHERE run_id IN (SELECT id FROM work_runs WHERE conversation_id=?)",
                 (conversation_id,),
