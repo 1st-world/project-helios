@@ -1103,7 +1103,7 @@ class WorkRunStore:
                 raise ValueError("Only the next pending action can request approval.")
             review = None
             if proposal_revision is not None:
-                intent, review = self._project_change_intent(run, proposal_revision)
+                _, intent, review = self._project_action_review(run, proposal_revision)
             if approval_rule(intent.effect, *matched_rules, eligible=True) != "ask":
                 raise ValueError("The verified action does not require an approval decision.")
             revision = run.get("approval_revision", 0) + 1
@@ -1162,7 +1162,7 @@ class WorkRunStore:
             if not self._dormant_expired(run, decision_time):
                 if decision == "approve":
                     if review is not None:
-                        current_intent, saved_review = self._project_change_intent(run, review["revision"])
+                        _, current_intent, saved_review = self._project_action_review(run, review["revision"])
                         if saved_review != review:
                             raise ProjectProposalError("proposal_revision_changed")
                     if (current_intent is None
@@ -1833,8 +1833,10 @@ class WorkRunStore:
                 self._save_run(run)
         return revision
 
-    def _project_change_intent(self, run: dict, revision: int) -> tuple[WorkActionIntent, dict]:
-        """Bind the private draft's verified target and exact bytes to a change decision."""
+    def _project_action_review(
+        self, run: dict, revision: int,
+    ) -> tuple[PreparedProjectProposal, WorkActionIntent, dict]:
+        """Read the private draft and bind its exact bytes to the action intent."""
         if type(revision) is not int or revision < 1 or revision != run.get("action_review_revision"):
             raise ProjectProposalError("proposal_revision_changed")
         row = self.connection.execute(
@@ -1846,9 +1848,50 @@ class WorkRunStore:
             raise ProjectProposalError("proposal_revision_changed")
         digest, payload = row
         proposal = self._proposal_change_set(run, payload, digest).operations[0]
-        return WorkActionIntent("workspace", proposal.base.path, "change", f"{revision}:{digest}"), {
-            "revision": revision, "sha256": digest,
-        }
+        intent = WorkActionIntent("workspace", proposal.base.path, "change", f"{revision}:{digest}")
+        return proposal, intent, {"revision": revision, "sha256": digest}
+
+    def claimed_project_change(
+        self, run_id: str, conversation_id: str, response_id: str, call_id: str, *,
+        expected_conversation_version: int, expected_execution_revision: int,
+    ) -> PreparedProjectProposal:
+        """Load the exact review held by a claimed change call in the current execution."""
+        run = self.get(run_id, conversation_id)
+        if (run["status"] != "tools" or run.get("pending_handoff")
+                or type(expected_conversation_version) is not int
+                or run["base_version"] != expected_conversation_version
+                or type(expected_execution_revision) is not int
+                or run["execution_revision"] != expected_execution_revision):
+            raise ProjectProposalError("proposal_scope_changed")
+        segment_id = self._segment_id(run)
+        row = self.connection.execute(
+            "SELECT data FROM tool_steps WHERE run_id=? AND segment_id=? AND response_id=? "
+            "AND call_id=? AND status='in_progress'",
+            (run_id, segment_id, response_id, call_id),
+        ).fetchone()
+        try:
+            call = decode_storage_json(row[0]) if row else {}
+            approval = call["approval"]
+            review = approval["change_review"]
+            if (call["call_id"] != call_id or call["started"] is not True
+                    or approval["decision"] != "approve" or approval["segment_id"] != segment_id
+                    or approval["response_id"] != response_id or approval["call_id"] != call_id
+                    or type(approval["revision"]) is not int or approval["revision"] != run["approval_revision"]
+                    or type(approval["execution_revision"]) is not int
+                    or approval["execution_revision"] + 1 != expected_execution_revision
+                    or not self._change_review_matches(run, review)):
+                raise ValueError
+            fingerprint = approval["fingerprint"]
+            arguments = call["arguments"]
+            name = call["name"]
+            if not all(isinstance(value, str) for value in (fingerprint, arguments, name)):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, RecursionError):
+            raise ProjectProposalError("proposal_approval_required") from None
+        proposal, intent, saved_review = self._project_action_review(run, review["revision"])
+        if saved_review != review or intent.fingerprint(call) != fingerprint:
+            raise ProjectProposalError("proposal_revision_changed")
+        return proposal
 
     @staticmethod
     def _owns_proposal_target(run: dict, base: ProjectTargetRevision) -> bool:

@@ -124,20 +124,20 @@ def _review_diff(before: bytes, after: bytes) -> dict:
     return diff
 
 
-def prepare_project_proposal(target: ProjectTargetSnapshot, edits: ProjectProposalInput) -> PreparedProjectProposal:
-    """Verify every replacement and build a complete review artifact from the resulting bytes."""
+def _replay_project_edits(
+    target: ProjectTargetSnapshot, entries: tuple[ProjectEdit, ...], *, normalize_endings: bool,
+) -> tuple[bytes, tuple[ProjectEdit, ...]]:
+    """Validate and replay exact byte edits, normalizing new input only at review creation."""
     before = target.data
-    if (len(before) > MAX_TARGET_BYTES or edits.base_ref != target.revision.reference
-            or sha256(before).hexdigest() != target.revision.content_sha256):
+    if len(before) > MAX_TARGET_BYTES or sha256(before).hexdigest() != target.revision.content_sha256:
         raise ProjectProposalError("proposal_base_mismatch")
     name = target.revision.path.casefold()
     if name == ".heliosignore" or (target.revision.workspace[4] and PurePosixPath(name).name == ".gitignore"):
         raise ProjectProposalError("proposal_policy_target")
     bom = len(codecs.BOM_UTF8) if target.has_bom else 0
-    entries = tuple(edits.edits)
     if not 1 <= len(entries) <= MAX_EDITS:
         raise ProjectProposalError("proposal_edit_limit")
-    newline = {"lf": b"\n", "crlf": b"\r\n", "cr": b"\r"}.get(target.line_endings)
+    newline = {"lf": b"\n", "crlf": b"\r\n", "cr": b"\r"}.get(target.line_endings) if normalize_endings else None
     parts = [before[:bom]]
     end = bom
     total = 0
@@ -147,6 +147,7 @@ def prepare_project_proposal(target: ProjectTargetSnapshot, edits: ProjectPropos
         expected, replacement = encode_project_edit(edit)
         if newline is not None:
             replacement = _NEWLINE.sub(lambda _: newline, replacement)
+            edit = edit.model_copy(update={"replacement": replacement.decode("utf-8")})
         total += len(expected) + len(replacement)
         if total > MAX_EDIT_BYTES:
             raise ProjectProposalError("proposal_edit_limit")
@@ -165,7 +166,7 @@ def prepare_project_proposal(target: ProjectTargetSnapshot, edits: ProjectPropos
             raise ProjectProposalError("proposal_anchor_mismatch")
         parts.extend((before[end:start], replacement))
         end = stop
-        normalized.append(edit.model_copy(update={"replacement": replacement.decode("utf-8")}))
+        normalized.append(edit)
     after = b"".join((*parts, before[end:]))
     if len(after) > MAX_TARGET_BYTES:
         raise ProjectProposalError("proposal_edit_limit")
@@ -173,8 +174,32 @@ def prepare_project_proposal(target: ProjectTargetSnapshot, edits: ProjectPropos
         raise ProjectProposalError("proposal_invalid_text")
     if after == before:
         raise ProjectProposalError("proposal_no_changes")
-    return PreparedProjectProposal(target.revision, tuple(normalized), sha256(after).hexdigest(),
-                                   _review_diff(before[bom:], after[bom:]))
+    return after, tuple(normalized)
+
+
+def prepare_project_proposal(target: ProjectTargetSnapshot, edits: ProjectProposalInput) -> PreparedProjectProposal:
+    """Verify every replacement and build a complete review artifact from the resulting bytes."""
+    if edits.base_ref != target.revision.reference:
+        raise ProjectProposalError("proposal_base_mismatch")
+    after, normalized = _replay_project_edits(target, tuple(edits.edits), normalize_endings=True)
+    bom = len(codecs.BOM_UTF8) if target.has_bom else 0
+    return PreparedProjectProposal(target.revision, normalized, sha256(after).hexdigest(),
+                                   _review_diff(target.data[bom:], after[bom:]))
+
+
+def verify_project_edit(
+    workspace: WorkspaceService, protected: list[Path], proposal: PreparedProjectProposal,
+) -> bytes:
+    """Reopen the approved target and reconstruct the exact reviewed replacement in memory."""
+    reader = ProjectTargetReader(workspace, proposal.base.path, protected)
+    target = reader.verify(proposal.base)
+    after, _ = _replay_project_edits(target, proposal.edits, normalize_endings=False)
+    if sha256(after).hexdigest() != proposal.result_sha256:
+        raise ProjectProposalError("proposal_result_mismatch")
+    bom = len(codecs.BOM_UTF8) if target.has_bom else 0
+    if _review_diff(target.data[bom:], after[bom:]) != proposal.diff:
+        raise ProjectProposalError("proposal_review_mismatch")
+    return after
 
 
 def proposal_freshness(expected: ProjectTargetRevision, workspace: WorkspaceService,
