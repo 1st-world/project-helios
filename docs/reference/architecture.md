@@ -135,7 +135,9 @@ The [proposal target reader](../../services/project_target.py) captures one auth
 | Proposal diff | Review diff payload | `1,200` rows and `128 KiB` serialized diff |
 | Storage | Private draft per run (`work_project_proposals`) | `1` active draft within `256 KiB` |
 
-The [proposal builder](../../services/project_proposal.py) requires unique exact UTF-8 anchors, preserves BOM and untouched bytes, normalizes replacement line endings for a uniform source, and records physical endings in the line diff, rejecting oversized reviews before storage. At run creation, the run snapshot's `proposal_target` pins the verified target's on-disk spelling. When saving a proposal draft, `work_project_proposals` stores at most one private draft per run with its review revision, source segment, exact edits, base evidence, result digest, and review checksum. The first draft in a new committed segment can replace the previous draft and advance the run-wide revision, while replacements within the same segment require its current draft revision.
+The [proposal builder](../../services/project_proposal.py) requires unique exact UTF-8 anchors, preserves BOM and untouched bytes, normalizes replacement line endings for a uniform source, and records physical endings in the line diff. At run creation, `proposal_target` pins the verified file's on-disk spelling. `work_project_proposals` stores at most one private draft per run, together with its revision, source segment, and checksum. The first draft in a new committed segment can replace the previous draft and advance the run-wide revision. Replacements within the same segment require its current draft revision.
+
+The [private review format](../../services/project_change_set.py) stores new drafts as version `2` with an ordered list of edit operations. Each operation retains its base evidence, exact edits, result digest, and full diff. The edit and diff limits above apply cumulatively, and a review rejects duplicate paths, duplicate file identities, and mixed Workspace bindings. The current run grant still covers one file. The reader verifies the checksum, diff counts, and target grant before publication or projection. The format checks that edit byte ranges are ordered and disjoint and that UTF-8 edit text contains no NUL bytes. A version `1` record is read as one edit and keeps its original stored bytes, revision, and checksum.
 
 Adopting the exact reply publishes the current segment's intact draft. Run and proposal reads can recover interrupted publication when that reply is present, and branch edits or reply replacements attempt recovery before removing the reply. Ending the run without adoption discards unpublished drafts, while published proposals remain available for historical review until the run or conversation is deleted. As detailed in the [Workspace proposals API](api.md#workspace-proposals), the read-only review endpoint compares the saved Workspace binding and exact target against their current state.
 
@@ -253,6 +255,8 @@ App versions and storage schema versions are managed independently. During alpha
 | Message run references | `"0.1"` | [models/message.py](../../models/message.py) |
 | Public reasoning summary | `"0.1"` | [models/reasoning.py](../../models/reasoning.py) |
 
+`conversation.version`, profile and Workspace revisions, and checkpoint and execution revisions are mutation counters rather than storage schema labels. Among internal JSON formats, portable handoff uses integer `version: 1`, the current connection fingerprint uses integer version `2` while still validating supported older fingerprints, and the private proposal review format ([services/project_change_set.py](../../services/project_change_set.py)) uses integer `version: 2` while reading legacy `1` records without changing their stored bytes or checksums. Usage databases have no separate declared schema-version constant, so do not assign them the app or work-run version.
+
 ### Protocols and dependencies
 
 | Item | Declaration | Source |
@@ -264,8 +268,6 @@ App versions and storage schema versions are managed independently. During alpha
 | Project tool result contract | `"0.1"` | [services/project_tools.py](../../services/project_tools.py) |
 
 Dependency ranges describe accepted installations rather than a claim about the installed SDK version. Frontend library versions and integrity information are maintained in the [asset inventory](../../static/vendor/README.md).
-
-`conversation.version`, profile and Workspace revisions, and checkpoint and execution revisions are mutation counters rather than storage schema labels. Portable handoff uses integer `version: 1`, and the current connection fingerprint uses integer version `2` while still validating supported older fingerprints. Usage databases have no separate declared schema-version constant, so do not assign them the app or work-run version.
 
 ### When versions change
 
@@ -284,14 +286,14 @@ This MINOR/PATCH distinction is Helios's alpha policy, and alpha releases use th
 
 - **Version identifiers and unversioned files**: Schema versions are string identifiers rather than JSON decimals (`"0.1"` and `"0.10"` are distinct). Existing formats without a version field are treated internally as `0` and backed up before the first explicit save (`from_schema_version: 0` in the migration record and `v0` in the backup filename); new documents do not write a numeric `schema_version: 0`. Invalid or unsupported settings or profile versions fail without overwriting the originals so files and backups stay intact during investigation.
 - **Settings and profiles migration**: Settings `"0.1"` loads without startup writes, backs up its exact bytes to `settings.json.v0.1-<sha256>.bak` on the first explicit save, and records the source and effective policy while leaving older provenance in the backup. Legacy triggers of `0` keep original-history behavior without affecting existing profiles' memory permissions. Profile migration records preserve historical app-settings snapshot shapes and validate supported historical field sets explicitly.
-- **Attachments, work runs, and conversations**: Attachment manifests upgrade transactionally from `"0.1"` to `"0.2"` with a 24-hour cleanup grace period for unused copies without batch-rewriting conversation JSON. New message references record `attachment_schema_version` and `attachment_sources`, and run references record `run_schema_version` and `run_id`. Conversations without run references remain readable, and unsupported versions are neither overwritten nor cleaned. Back up copies, the manifest, and conversation JSON together. Separately, legacy conversation profile selection can be initialized and saved during list, detail, or selection reads.
+- **Attachments, work runs, and conversations**: Attachment manifests upgrade transactionally from `"0.1"` to `"0.2"` with a 24-hour cleanup grace period for unused copies without batch-rewriting conversation JSON. `data/work_runs.sqlite3` upgrades compatible earlier schemas (`"0.1"`–`"0.3"`) in place to `"0.4"` without rewriting sealed `version: 1` proposal records. New message references record `attachment_schema_version` and `attachment_sources`, and run references record `run_schema_version` and `run_id`. Conversations without run references remain readable, and unsupported versions are neither overwritten nor cleaned. Back up copies, the manifest, and conversation JSON together. Separately, legacy conversation profile selection can be initialized and saved during list, detail, or selection reads.
 - **End-of-alpha compatibility policy**: Alpha features and formats are not a permanent compatibility contract. **At the end of alpha, including a transition to beta**, support ends for alpha legacy migration code, deprecated API field aliases, and unreviewed legacy input policies, so normal execution after alpha will not automatically interpret or recover alpha legacy formats. If final-alpha data needs migration, a separate procedure or tool will be defined then without deleting original files or backups. Beta versions and accepted formats will be decided before that transition, while stable releases start at app **`1.0.0`** and storage schema **`"1.0"`**.
 
 ## Features under consideration
 
 The following are not yet available in the chat UI. Their scope and implementation order will be decided separately.
 
-- In-chat proposal and approval controls, Workspace file changes, and command execution.
+- In-chat edit approval and Apply controls, Workspace file changes, and command execution.
 - Web search, code execution through Sandbox/Docker, and execution resource management.
 - Optional Microsoft Entra ID authentication, Foundry deployment and model discovery, and deployment information autofill.
 

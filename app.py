@@ -2045,8 +2045,8 @@ async def work_proposal(
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": "The saved proposal could not be verified."}) from None
     if saved is None:
         raise HTTPException(status_code=404, detail="Saved proposal not found.")
-    artifact = saved["artifact"]
-    base = artifact["base"]
+    operation = saved["change_set"].operations[0]
+    base = operation.base
     freshness, reason = "historical", "source_changed"
     if store.proposal_matches_branch(run, conversation.messages):
         workspace = runtime.conversation_workspaces.for_conversation(conversation)
@@ -2061,11 +2061,11 @@ async def work_proposal(
             freshness, reason = "historical", "source_changed"
         elif binding != runtime.conversation_workspaces.binding(workspace):
             freshness, reason = "stale", "workspace_changed"
-    diff = artifact["diff"]
+    diff = operation.diff
     return {
         "run_id": run_id, "revision": saved["revision"], "created_at": saved["created_at"],
-        "review_sha256": saved["review_sha256"], "path": base["path"],
-        "workspace_name": Path(base["workspace"][0]).name or "Workspace",
+        "review_sha256": saved["review_sha256"], "path": base.path,
+        "workspace_name": Path(base.workspace[0]).name or "Workspace",
         "status": freshness, "reason": reason,
         "added_lines": diff["added_lines"], "removed_lines": diff["removed_lines"],
         **({"hunks": diff["hunks"]} if revision is not None else {}),

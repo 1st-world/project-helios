@@ -6,7 +6,7 @@ The proposal contains private verification evidence and can be prepared without 
 import codecs
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
@@ -66,12 +66,17 @@ class PreparedProjectProposal:
     result_sha256: str
     diff: dict = field(repr=False)
 
-    def record(self) -> dict:
-        """Serialize the private proposal contract for durable storage."""
-        return {
-            "version": 1, "base": asdict(self.base), "result_sha256": self.result_sha256,
-            "edits": [item.model_dump() for item in self.edits], "diff": self.diff,
-        }
+
+def encode_project_edit(edit: ProjectEdit) -> tuple[bytes, bytes]:
+    """Encode the exact anchor and replacement as UTF-8 text without NUL bytes."""
+    try:
+        expected = edit.expected.encode("utf-8")
+        replacement = edit.replacement.encode("utf-8")
+    except UnicodeError:
+        raise ProjectProposalError("proposal_invalid_text") from None
+    if b"\0" in expected or b"\0" in replacement:
+        raise ProjectProposalError("proposal_invalid_text")
+    return expected, replacement
 
 
 def _diff_line(kind: str, line: bytes) -> dict:
@@ -139,13 +144,7 @@ def prepare_project_proposal(target: ProjectTargetSnapshot, edits: ProjectPropos
     normalized = []
     for edit in entries:
         check_local_cancelled()
-        try:
-            expected = edit.expected.encode("utf-8")
-            replacement = edit.replacement.encode("utf-8")
-        except UnicodeError:
-            raise ProjectProposalError("proposal_invalid_text") from None
-        if b"\0" in expected or b"\0" in replacement:
-            raise ProjectProposalError("proposal_invalid_text")
+        expected, replacement = encode_project_edit(edit)
         if newline is not None:
             replacement = _NEWLINE.sub(lambda _: newline, replacement)
         total += len(expected) + len(replacement)
@@ -178,14 +177,9 @@ def prepare_project_proposal(target: ProjectTargetSnapshot, edits: ProjectPropos
                                    _review_diff(before[bom:], after[bom:]))
 
 
-def _tuple_tree(value):
-    """Restore the exact nested tuple identities captured by the target reader."""
-    return tuple(map(_tuple_tree, value)) if isinstance(value, list) else value
-
-
-def proposal_freshness(base: dict, workspace: WorkspaceService, protected: list[Path]) -> tuple[str, str | None]:
+def proposal_freshness(expected: ProjectTargetRevision, workspace: WorkspaceService,
+                       protected: list[Path]) -> tuple[str, str | None]:
     """Compare persisted target evidence with current authorized bytes without writing the file."""
-    expected = ProjectTargetRevision(**{key: _tuple_tree(raw) for key, raw in base.items()})
     if expected.workspace[:5] != (str(workspace.root), workspace.session_id, workspace.revision,
                                   workspace.read_options.ignore_hidden, workspace.read_options.use_gitignore):
         return "stale", "workspace_changed"

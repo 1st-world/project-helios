@@ -21,7 +21,8 @@ from models.message import Message
 from models.reasoning import extract_reasoning_summary
 from services.context_budget import ContextChangedError
 from services.json_storage import decode_storage_json
-from services.project_proposal import MAX_PROPOSAL_RECORD_BYTES, PreparedProjectProposal, ProjectProposalError
+from services.project_change_set import ProjectChangeSet
+from services.project_proposal import PreparedProjectProposal, ProjectProposalError
 from services.project_target import ProjectTargetRevision
 from services.project_tools import RESULT_CONTRACT_VERSION
 from services.response_outcome import ResponseOutcome
@@ -1709,34 +1710,35 @@ class WorkRunStore:
         expected_proposal_revision: int | None = None,
     ) -> int:
         """Replace the internal draft only under the active run's pinned target and ownership."""
-        payload = _json(proposal.record())
-        encoded = payload.encode("utf-8")
-        if len(encoded) > MAX_PROPOSAL_RECORD_BYTES:
-            raise ProjectProposalError("proposal_record_limit")
+        change_set = ProjectChangeSet((proposal,))
+        encoded = change_set.encode()
+        payload = encoded.decode("utf-8")
         digest = sha256(encoded).hexdigest()
-        root, session, workspace_revision, *_ = proposal.base.workspace
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             run = self.get(run_id)
-            snapshot = run.get("snapshot", {})
-            workspace = snapshot.get("workspace", {})
             if (run["status"] not in {"preparing", "tools"}
                     or run.get("pending_handoff")
                     or run["execution_segment_id"] != expected_segment_id
                     or run["execution_revision"] != expected_execution_revision
-                    or snapshot.get("proposal_target") != proposal.base.path
-                    or (workspace.get("root"), workspace.get("session_id"), workspace.get("revision"))
-                    != (root, session, workspace_revision)):
+                    or not self._owns_proposal_target(run, proposal.base)):
                 raise ProjectProposalError("proposal_scope_changed")
             previous = self.connection.execute(
-                "SELECT segment_id, revision, published_at, review_sha256 FROM work_project_proposals WHERE run_id=?",
+                "SELECT segment_id, revision, published_at, review_sha256, data FROM work_project_proposals WHERE run_id=?",
                 (run_id,),
             ).fetchone()
             if previous is not None and previous[2] is not None:
                 raise ProjectProposalError("proposal_already_published")
-            if previous is not None and previous[0] == expected_segment_id and previous[3] == digest:
-                return previous[1]
             current_revision = previous[1] if previous is not None and previous[0] == expected_segment_id else None
+            if current_revision is not None:
+                if (digest, payload) == (previous[3], previous[4]):
+                    return current_revision
+                try:
+                    if self._proposal_change_set(run, previous[4], previous[3]) == change_set:
+                        return current_revision
+                except ProjectProposalError:
+                    # A damaged draft may be replaced only with its current draft revision.
+                    pass
             if current_revision != expected_proposal_revision:
                 raise ProjectProposalError("proposal_revision_changed")
             revision = previous[1] + 1 if previous else 1
@@ -1748,6 +1750,14 @@ class WorkRunStore:
                 (run_id, expected_segment_id, revision, _now(), digest, payload),
             )
         return revision
+
+    @staticmethod
+    def _owns_proposal_target(run: dict, base: ProjectTargetRevision) -> bool:
+        """Keep the existing single-file grant bound to its original Workspace and path."""
+        snapshot = run.get("snapshot", {})
+        workspace = snapshot.get("workspace", {})
+        binding = (workspace.get("root"), workspace.get("session_id"), workspace.get("revision"))
+        return snapshot.get("proposal_target") == base.path and binding == base.workspace[:3]
 
     @staticmethod
     def proposal_matches_branch(run: dict, messages: list[Message]) -> bool:
@@ -1772,25 +1782,12 @@ class WorkRunStore:
             (run["id"], run["execution_segment_id"], revision, revision),
         ).fetchone()
 
-    @staticmethod
-    def _proposal_artifact(payload: str, digest: str) -> dict:
-        """Validate the saved review before publication or projection."""
-        encoded = payload.encode("utf-8") if isinstance(payload, str) else b""
-        if not encoded or len(encoded) > MAX_PROPOSAL_RECORD_BYTES or sha256(encoded).hexdigest() != digest:
+    def _proposal_change_set(self, run: dict, payload: str, digest: str) -> ProjectChangeSet:
+        """Read the exact review under the current single-file storage grant."""
+        change_set = ProjectChangeSet.from_saved(payload, digest)
+        if len(change_set.operations) != 1 or not self._owns_proposal_target(run, change_set.operations[0].base):
             raise ProjectProposalError("proposal_data_unavailable")
-        try:
-            artifact = json.loads(payload)
-            if not isinstance(artifact, dict) or artifact.get("version") != 1:
-                raise ValueError
-            base = artifact.get("base")
-            diff = artifact.get("diff")
-            base_fields = {"path", "workspace", "content_sha256", "parents", "file_identity", "policy"}
-            if (not isinstance(base, dict) or not base_fields <= base.keys()
-                    or not isinstance(diff, dict) or not {"added_lines", "removed_lines", "hunks"} <= diff.keys()):
-                raise ValueError
-        except (TypeError, ValueError):
-            raise ProjectProposalError("proposal_data_unavailable") from None
-        return artifact
+        return change_set
 
     def _seal_project_proposal(self, run: dict, revision: int, digest: str) -> str | None:
         """Publish the validated revision only if its completed execution still owns it."""
@@ -1816,7 +1813,7 @@ class WorkRunStore:
             return None
         revision, _, published_at, digest, payload = row
         if published_at is None:
-            self._proposal_artifact(payload, digest)
+            self._proposal_change_set(run, payload, digest)
             published_at = self._seal_project_proposal(run, revision, digest)
         return (revision, published_at) if published_at else None
 
@@ -1843,13 +1840,13 @@ class WorkRunStore:
         number, created_at, published_at, digest, payload = row
         if published_at is None and not self.proposal_matches_branch(run, messages):
             return None
-        artifact = self._proposal_artifact(payload, digest)
+        change_set = self._proposal_change_set(run, payload, digest)
         if published_at is None:
             published_at = self._seal_project_proposal(run, number, digest)
             if published_at is None:
                 return None
         return {"revision": number, "created_at": created_at, "published_at": published_at,
-                "review_sha256": digest, "artifact": artifact}
+                "review_sha256": digest, "change_set": change_set}
 
     @staticmethod
     def message_link(run: dict, messages: list[Message]) -> dict:
