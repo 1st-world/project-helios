@@ -59,6 +59,11 @@ def _valid_replacement_identity(identity: tuple, base: ProjectTargetRevision) ->
     )
 
 
+def _same_mode_and_attributes(identity: tuple, base: ProjectTargetRevision) -> bool:
+    """Compare the metadata captured in both the original and staging identities."""
+    return (identity[3], identity[5]) == (base.file_identity[3], base.file_identity[5])
+
+
 @dataclass(frozen=True)
 class ProjectWriteAttempt:
     """Keep the exact reviewed bases and staging evidence private to the writer."""
@@ -139,7 +144,8 @@ class ProjectWriteJournal:
         """Reserve one publication within the caller's approved and locked transaction."""
         base = proposal.base
         if (staged_sha256 != proposal.result_sha256
-                or not _valid_replacement_identity(staged_identity, base)):
+                or not _valid_replacement_identity(staged_identity, base)
+                or not _same_mode_and_attributes(staged_identity, base)):
             raise ProjectProposalError("project_write_stage_changed")
         parent = base.parents[-1] if base.parents else None
         if not isinstance(parent, tuple) or len(parent) != 2 or not all(type(part) is int for part in parent):
@@ -211,8 +217,10 @@ def inspect_project_write(
         return "needs_recovery", "access_changed"
     if (current.file_identity, current.content_sha256) == (base.file_identity, base.content_sha256):
         return "unchanged", "base_verified"
-    if (current.file_identity, current.content_sha256) == (attempt.replacement_identity, attempt.result_sha256):
-        if attempt.replacement_identity[2] is None:
+    if (current.content_sha256 == attempt.result_sha256
+            and current.file_identity[:2] == attempt.replacement_identity[:2]):
+        if (current.file_identity != attempt.replacement_identity or attempt.replacement_identity[2] is None
+                or not _same_mode_and_attributes(current.file_identity, base)):
             return "needs_recovery", "replacement_identity_unverified"
         return "applied", "replacement_verified"
     return "conflicted", "target_differs"
