@@ -438,8 +438,10 @@ class WorkRunStore:
         self._active_segments[run_id] = monotonic()
         return run_id
 
-    def get(self, run_id: str, conversation_id: str | None = None) -> dict:
-        """Read one run and optionally require the owning conversation."""
+    def _read_run(
+        self, run_id: str, conversation_id: str | None = None,
+    ) -> tuple[dict, str]:
+        """Read the run and its stored JSON without triggering expiry."""
         row = self.connection.execute(
             "SELECT data FROM work_runs WHERE id=?", (run_id,),
         ).fetchone()
@@ -452,43 +454,52 @@ class WorkRunStore:
             raise WorkContextUnavailableError(
                 "Work context belongs to another conversation."
             )
-        if deadline_field := DORMANT_DEADLINES.get(data["status"]):
-            expires = data.get(deadline_field)
-            try:
-                expired = (
-                    not expires or datetime.fromisoformat(expires).tzinfo is None
-                    or datetime.fromisoformat(expires) <= datetime.now(timezone.utc)
+        return data, row[0]
+
+    @staticmethod
+    def _dormant_expired(run: dict, now: datetime) -> bool:
+        """Check a dormant run's stored deadline without changing its state."""
+        deadline_field = DORMANT_DEADLINES.get(run["status"])
+        if deadline_field is None:
+            return False
+        try:
+            expires = datetime.fromisoformat(run.get(deadline_field))
+            return expires.tzinfo is None or expires <= now
+        except (TypeError, ValueError):
+            return True
+
+    def get(self, run_id: str, conversation_id: str | None = None) -> dict:
+        """Read one run and finalize expired checkpoints."""
+        data, raw = self._read_run(run_id, conversation_id)
+        if data["status"] not in DORMANT_STATES or not self._dormant_expired(data, datetime.now(timezone.utc)):
+            return data
+        identities = self._run_attachment_ids(data)
+        previous_status = data["status"]
+        reason = "pause_expired" if previous_status == "paused" else "approval_expired"
+        data.update(status="stopped", reason=reason, finished_at=_now(),
+                    pause_requested=False, active_started_at=None)
+        self._clear_checkpoint_metadata(data)
+        with self.connection:
+            changed = self.connection.execute(
+                "UPDATE work_runs SET status='stopped', data=? "
+                "WHERE id=? AND status=? AND data=?",
+                (_json(data), run_id, previous_status, raw),
+            ).rowcount
+            if changed:
+                self._clear_terminal_payloads(data)
+                self.connection.execute(
+                    "UPDATE tool_steps SET status='stopped' WHERE run_id=? "
+                    "AND status IN ('pending', 'in_progress')", (run_id,),
                 )
-            except (TypeError, ValueError):
-                expired = True
-            if expired:
-                identities = self._run_attachment_ids(data)
-                previous_status = data["status"]
-                reason = "pause_expired" if previous_status == "paused" else "approval_expired"
-                data.update(status="stopped", reason=reason, finished_at=_now(),
-                            pause_requested=False, active_started_at=None)
-                self._clear_checkpoint_metadata(data)
-                with self.connection:
-                    changed = self.connection.execute(
-                        "UPDATE work_runs SET status='stopped', data=? "
-                        "WHERE id=? AND status=? AND data=?",
-                        (_json(data), run_id, previous_status, row[0]),
-                    ).rowcount
-                    if changed:
-                        self._clear_terminal_payloads(data)
-                        self.connection.execute(
-                            "UPDATE tool_steps SET status='stopped' WHERE run_id=? "
-                            "AND status IN ('pending', 'in_progress')", (run_id,),
-                        )
-                        self.connection.execute(
-                            "UPDATE model_steps SET status='stopped' WHERE run_id=? "
-                            "AND status='in_progress'", (run_id,),
-                        )
-                if not changed:
-                    return self.get(run_id, conversation_id)
-                self._index_attachments(data)
-                self._notify_attachments(identities)
-                self._notify_pause_changed()
+                self.connection.execute(
+                    "UPDATE model_steps SET status='stopped' WHERE run_id=? "
+                    "AND status='in_progress'", (run_id,),
+                )
+        if not changed:
+            return self.get(run_id, conversation_id)
+        self._index_attachments(data)
+        self._notify_attachments(identities)
+        self._notify_pause_changed()
         return data
 
     def resume_context(self, run_id: str) -> dict | None:
@@ -546,8 +557,9 @@ class WorkRunStore:
         """Release private input and obsolete drafts within a terminal transition."""
         self.connection.execute(
             "DELETE FROM work_project_proposals WHERE run_id=? AND published_at IS NULL "
-            "AND (? != 'completed' OR segment_id != ?)",
-            (run["id"], run["status"], run.get("execution_segment_id")),
+            "AND (? != 'completed' OR segment_id != ? OR revision IS ?)",
+            (run["id"], run["status"], run.get("execution_segment_id"),
+             run.get("action_review_revision")),
         )
         self._clear_checkpoint(run)
 
@@ -1072,12 +1084,13 @@ class WorkRunStore:
                 )]
 
     def request_tool_approval(
-        self, run_id: str, response_id: str, call_id: str, intent: WorkActionIntent, *,
+        self, run_id: str, response_id: str, call_id: str, intent: WorkActionIntent | None = None, *,
         expected_execution_revision: int, matched_rules: tuple[ApprovalRule, ...] = (),
+        proposal_revision: int | None = None,
     ) -> dict:
-        """Persist the next unclaimed action and suspend execution before any side effect."""
-        if approval_rule(intent.effect, *matched_rules, eligible=True) != "ask":
-            raise ValueError("The verified action does not require an approval decision.")
+        """Suspend before dispatch using either a verified intent or a saved change review."""
+        if (intent is None) == (proposal_revision is None) or (intent is not None and intent.effect == "change"):
+            raise ValueError("A file change requires its saved action review.")
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             run = self.get(run_id)
@@ -1088,12 +1101,19 @@ class WorkRunStore:
             call = next(iter(self.pending_tools(run_id)), None)
             if call is None or (call["response_id"], call["call_id"]) != (response_id, call_id):
                 raise ValueError("Only the next pending action can request approval.")
+            review = None
+            if proposal_revision is not None:
+                intent, review = self._project_change_intent(run, proposal_revision)
+            if approval_rule(intent.effect, *matched_rules, eligible=True) != "ask":
+                raise ValueError("The verified action does not require an approval decision.")
             revision = run.get("approval_revision", 0) + 1
             approval = {
                 "revision": revision, "response_id": response_id, "call_id": call_id,
                 "segment_id": self._segment_id(run), "execution_revision": expected_execution_revision,
                 "fingerprint": intent.fingerprint(call),
             }
+            if review is not None:
+                approval["change_review"] = review
             self._state(
                 run_id, "waiting_approval", approval_revision=revision, pending_approval=approval,
                 approval_expires_at=(datetime.now(timezone.utc) + PAUSE_RETENTION).isoformat(),
@@ -1106,10 +1126,15 @@ class WorkRunStore:
         self, run_id: str, conversation_id: str, *, expected_revision: int,
         decision: Literal["approve", "deny"], current_intent: WorkActionIntent | None = None,
         matched_rules: tuple[ApprovalRule, ...] = (),
+        expected_proposal_revision: int | None = None,
     ) -> dict:
         """Resume once, claiming an approved action or closing the denied response batch."""
         if decision not in {"approve", "deny"} or type(expected_revision) is not int:
             raise ValueError("Invalid tool approval decision.")
+        if current_intent is not None and (
+            expected_proposal_revision is not None or current_intent.effect == "change"
+        ):
+            raise ValueError("A file change decision requires its saved review without a separate intent.")
         run = self.get(run_id, conversation_id)
         if not self.approval_matches(run) or run["approval_revision"] != expected_revision:
             raise ValueError("The pending approval changed or expired.")
@@ -1117,50 +1142,80 @@ class WorkRunStore:
         if self.segment_context(run_id, segment_id) is None:
             raise WorkContextUnavailableError("Saved approval continuation is missing.")
         approval = run["pending_approval"]
+        review = approval.get("change_review")
+        if expected_proposal_revision is not None and type(expected_proposal_revision) is not int:
+            raise ValueError("Invalid action review revision.")
+        if expected_proposal_revision != (review["revision"] if review else None):
+            raise ValueError("The pending approval does not match the action review.")
         batch = self.pending_tools(run_id)
         if (not batch or (batch[0]["response_id"], batch[0]["call_id"])
                 != (approval.get("response_id"), approval.get("call_id"))):
             raise ValueError("The approved action is no longer next in the response.")
         call = batch[0]
-        if decision == "approve" and (
-            current_intent is None
-            or approval_rule(current_intent.effect, *matched_rules, eligible=True) == "block"
-            or current_intent.fingerprint(call) != approval.get("fingerprint")
-        ):
-            raise ValueError("The action or its verified target has changed since review.")
+        resumed = None
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            current, _ = self._read_run(run_id, conversation_id)
+            if current != run:
+                raise ValueError("The pending approval was already resolved.")
+            decision_time = datetime.now(timezone.utc)
+            if not self._dormant_expired(run, decision_time):
+                if decision == "approve":
+                    if review is not None:
+                        current_intent, saved_review = self._project_change_intent(run, review["revision"])
+                        if saved_review != review:
+                            raise ProjectProposalError("proposal_revision_changed")
+                    if (current_intent is None
+                            or approval_rule(current_intent.effect, *matched_rules, eligible=True) == "block"
+                            or current_intent.fingerprint(call) != approval["fingerprint"]):
+                        raise ValueError("The action or its verified target has changed since review.")
+                resumed = self._record_tool_approval_decision(run, batch, decision, decision_time.isoformat())
+        if resumed is None:
+            # Expiry owns its transaction and publishes cleanup only after committing it.
+            self.get(run_id, conversation_id)
+            raise ValueError("The pending approval changed or expired.")
+        self._active_segments[run_id] = monotonic()
+        self._notify_pause_changed()
+        return resumed
+
+    def _record_tool_approval_decision(
+        self, run: dict, batch: list[dict], decision: Literal["approve", "deny"], decided_at: str,
+    ) -> dict:
+        """Write the resumed run and its ordered tool outcomes in the caller's transaction."""
+        run_id = run["id"]
+        approval = run["pending_approval"]
+        segment_id = approval["segment_id"]
+        call = batch[0]
         resumed = {
-            **run, "status": "tools", "active_started_at": _now(),
+            **run, "status": "tools", "active_started_at": decided_at,
             "execution_revision": run["execution_revision"] + 1,
         }
         resumed.pop("pending_approval")
         resumed.pop("approval_expires_at")
-        recorded = {**approval, "decision": decision, "decided_at": _now()}
-        with self.connection:
-            changed = self.connection.execute(
-                "UPDATE work_runs SET status='tools', data=? WHERE id=? AND conversation_id=? "
-                "AND status='waiting_approval' AND json_extract(data, '$.approval_revision')=?",
-                (_json(resumed), run_id, conversation_id, expected_revision),
-            ).rowcount
-            if not changed:
-                raise ValueError("The pending approval was already resolved.")
-            if decision == "approve":
-                self._write_approval_step(run_id, segment_id, call, "in_progress", {
-                    "started": True, "approval": recorded,
+        recorded = {**approval, "decision": decision, "decided_at": decided_at}
+        changed = self.connection.execute(
+            "UPDATE work_runs SET status='tools', data=? WHERE id=? AND conversation_id=? "
+            "AND status='waiting_approval' AND json_extract(data, '$.approval_revision')=?",
+            (_json(resumed), run_id, run["conversation_id"], approval["revision"]),
+        ).rowcount
+        if not changed:
+            raise ValueError("The pending approval was already resolved.")
+        if decision == "approve":
+            self._write_approval_step(run_id, segment_id, call, "in_progress", {
+                "started": True, "approval": recorded,
+            })
+        else:
+            for pending in batch:
+                if pending["response_id"] != call["response_id"]:
+                    break
+                denied = pending["call_id"] == call["call_id"]
+                self._write_approval_step(run_id, segment_id, pending, "failed", {
+                    "approval": recorded if denied else None,
+                    "output": _json({
+                        "contract_version": RESULT_CONTRACT_VERSION,
+                        "error": {"code": APPROVAL_DENIED if denied else SKIPPED_AFTER_DENIAL},
+                    }),
                 })
-            else:
-                for pending in batch:
-                    if pending["response_id"] != call["response_id"]:
-                        break
-                    denied = pending["call_id"] == call["call_id"]
-                    self._write_approval_step(run_id, segment_id, pending, "failed", {
-                        "approval": recorded if denied else None,
-                        "output": _json({
-                            "contract_version": RESULT_CONTRACT_VERSION,
-                            "error": {"code": APPROVAL_DENIED if denied else SKIPPED_AFTER_DENIAL},
-                        }),
-                    })
-        self._active_segments[run_id] = monotonic()
-        self._notify_pause_changed()
         return resumed
 
     def stop_pending_approval(self, expected_run: dict, *, reason: str) -> None:
@@ -1178,10 +1233,12 @@ class WorkRunStore:
         self._notify_pause_changed()
 
     def pending_approval_call(self, run: dict) -> dict | None:
-        """Return only the unclaimed call identified by the current approval boundary."""
+        """Return the pending call for the read approval API."""
         if not self.approval_matches(run):
             return None
         approval = run["pending_approval"]
+        if "change_review" in approval:
+            return None
         call = next(iter(self.pending_tools(run["id"])), None)
         if call and (call["response_id"], call["call_id"]) == (approval["response_id"], approval["call_id"]):
             return call
@@ -1222,6 +1279,18 @@ class WorkRunStore:
                     for key in ("segment_id", "response_id", "call_id"))
             and isinstance(approval.get("fingerprint"), str)
             and re.fullmatch(r"[0-9a-f]{64}", approval["fingerprint"]) is not None
+            and ("change_review" not in approval or WorkRunStore._change_review_matches(run, approval["change_review"]))
+        )
+
+    @staticmethod
+    def _change_review_matches(run: dict, review: object) -> bool:
+        """Validate the saved review identity without blocking denial of damaged review bytes."""
+        return (
+            isinstance(review, dict)
+            and type(review.get("revision")) is int and review["revision"] > 0
+            and review["revision"] == run.get("action_review_revision")
+            and isinstance(review.get("sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", review["sha256"]) is not None
         )
 
     def _write_approval_step(
@@ -1617,7 +1686,7 @@ class WorkRunStore:
         approval = run.get("pending_approval")
         approval_revision = run.get("approval_revision")
         pending = {}
-        if self.approval_matches(run):
+        if self.approval_matches(run) and "change_review" not in approval:
             pending = {
                 "pending_approval": {key: approval.get(key) for key in ("revision", "response_id", "call_id")},
                 "approval_expires_at": run.get("approval_expires_at"),
@@ -1708,8 +1777,9 @@ class WorkRunStore:
         self, run_id: str, proposal: PreparedProjectProposal, *,
         expected_segment_id: str, expected_execution_revision: int,
         expected_proposal_revision: int | None = None,
+        for_action_review: bool = False,
     ) -> int:
-        """Replace the internal draft only under the active run's pinned target and ownership."""
+        """Save either an adoptable proposal or a private review for a pending file change."""
         change_set = ProjectChangeSet((proposal,))
         encoded = change_set.encode()
         payload = encoded.decode("utf-8")
@@ -1730,7 +1800,8 @@ class WorkRunStore:
             if previous is not None and previous[2] is not None:
                 raise ProjectProposalError("proposal_already_published")
             current_revision = previous[1] if previous is not None and previous[0] == expected_segment_id else None
-            if current_revision is not None:
+            action_revision = run.get("action_review_revision")
+            if current_revision is not None and (current_revision == action_revision) == for_action_review:
                 if (digest, payload) == (previous[3], previous[4]):
                     return current_revision
                 try:
@@ -1741,6 +1812,12 @@ class WorkRunStore:
                     pass
             if current_revision != expected_proposal_revision:
                 raise ProjectProposalError("proposal_revision_changed")
+            if action_revision is not None and self.connection.execute(
+                "SELECT 1 FROM tool_steps WHERE run_id=? AND segment_id=? AND status='in_progress' "
+                "AND json_extract(data, '$.approval.change_review.revision')=?",
+                (run_id, expected_segment_id, action_revision),
+            ).fetchone():
+                raise ProjectProposalError("proposal_revision_changed")
             revision = previous[1] + 1 if previous else 1
             self.connection.execute(
                 "INSERT INTO work_project_proposals VALUES (?, ?, ?, ?, NULL, ?, ?) "
@@ -1749,7 +1826,29 @@ class WorkRunStore:
                 "review_sha256=excluded.review_sha256, data=excluded.data",
                 (run_id, expected_segment_id, revision, _now(), digest, payload),
             )
+            if for_action_review:
+                run["action_review_revision"] = revision
+                self._save_run(run)
+            elif run.pop("action_review_revision", None) is not None:
+                self._save_run(run)
         return revision
+
+    def _project_change_intent(self, run: dict, revision: int) -> tuple[WorkActionIntent, dict]:
+        """Bind the private draft's verified target and exact bytes to a change decision."""
+        if type(revision) is not int or revision < 1 or revision != run.get("action_review_revision"):
+            raise ProjectProposalError("proposal_revision_changed")
+        row = self.connection.execute(
+            "SELECT review_sha256, data FROM work_project_proposals "
+            "WHERE run_id=? AND segment_id=? AND revision=? AND published_at IS NULL",
+            (run["id"], self._segment_id(run), revision),
+        ).fetchone()
+        if row is None:
+            raise ProjectProposalError("proposal_revision_changed")
+        digest, payload = row
+        proposal = self._proposal_change_set(run, payload, digest).operations[0]
+        return WorkActionIntent("workspace", proposal.base.path, "change", f"{revision}:{digest}"), {
+            "revision": revision, "sha256": digest,
+        }
 
     @staticmethod
     def _owns_proposal_target(run: dict, base: ProjectTargetRevision) -> bool:
@@ -1778,8 +1877,9 @@ class WorkRunStore:
             return None
         return self.connection.execute(
             "SELECT revision, created_at, published_at, review_sha256, data FROM work_project_proposals "
-            "WHERE run_id=? AND (published_at IS NOT NULL OR segment_id=?) AND (? IS NULL OR revision=?)",
-            (run["id"], run["execution_segment_id"], revision, revision),
+            "WHERE run_id=? AND (published_at IS NOT NULL OR (segment_id=? AND revision IS NOT ?)) "
+            "AND (? IS NULL OR revision=?)",
+            (run["id"], run["execution_segment_id"], run.get("action_review_revision"), revision, revision),
         ).fetchone()
 
     def _proposal_change_set(self, run: dict, payload: str, digest: str) -> ProjectChangeSet:
