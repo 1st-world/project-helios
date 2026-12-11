@@ -3490,20 +3490,26 @@ async def estimate_resume_context(run: dict, conversation, workspace, profile: C
         memory_used = saved.get("memory_used") or PromptBuilder.has_memory_context(
             saved["instructions"], saved["input_messages"],
         )
-        if memory_used and not runtime.memory_service.capture_policy(profile.id).policy["use_saved_summaries"]:
-            raise ContextChangedError("The selected model does not allow the memory used by this checkpoint.")
         segment = store.current_segment(run_id)
         base = store.segment_context(run_id, segment["id"])
         if not base:
             raise WorkContextUnavailableError("The current model's saved input is unavailable.")
+        switching = segment["profile"]["id"] != profile.id
+
+        def selected_policy() -> ContextPolicy:
+            """Check memory permission and the input policy for the selected continuation model."""
+            if memory_used and not runtime.memory_service.capture_policy(profile.id).policy["use_saved_summaries"]:
+                raise ContextChangedError("The selected model does not allow the memory used by this checkpoint.")
+            return (resolve_context_policy(profile.id, profile_data=profile) if switching
+                    else ContextPolicy(**segment["context_policy"]))
+
+        policy = selected_policy()
+        snapshot = copy(workspace)
         preparation = await until_disconnect(
-            request, run_local, require_resume_local_inputs, workspace, base,
+            request, run_local, require_resume_local_inputs, snapshot, base,
             resume_observations(store, run_id, base), allow_refresh=not project_reads_require_approval(run),
         )
         refresh = preparation if isinstance(preparation, WorkspaceRefresh) else None
-        switching = segment["profile"]["id"] != profile.id
-        policy = (resolve_context_policy(profile.id, profile_data=profile) if switching
-                  else ContextPolicy(**segment["context_policy"]))
         pending_tools = False
         if switching or refresh:
             material, inputs, _ = portable_resume_inputs(store, run, base, refresh)
@@ -3518,12 +3524,12 @@ async def estimate_resume_context(run: dict, conversation, workspace, profile: C
             tools=active_tools.functions, visual_tokens=base.get("visual_tokens", 0),
         )
         current = store.get(run_id, conversation.id)
-        if current != run or runtime.profile_service.get_profile(profile.id) != profile:
+        if current != run or runtime.profile_service.get_profile(profile.id) != profile or selected_policy() != policy:
             raise ContextChangedError("The paused checkpoint or model changed. Refresh the estimate.")
         require_resume_authority(current, conversation, workspace, saved)
     except WorkspaceEvidenceChanged as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
-    except (ContextChangedError, WorkContextUnavailableError) as exc:
+    except ContextChangedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except AttachmentError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
@@ -3541,7 +3547,6 @@ async def estimate_saved_context(payload: ContextEstimateRequest, request: Reque
     runtime = current_runtime()
     live_workspace = resolve_workspace(payload.conversation_id, payload.workspace_session_id)
     require_workspace_revision(payload.workspace_revision, payload.workspace_session_id, live_workspace)
-    workspace = copy(live_workspace)
     conversation_id = runtime.conversation_workspaces.owner(live_workspace)
     conversation = runtime.conversation_manager.get(conversation_id) if conversation_id is not None else None
     profile = runtime.profile_service.get_profile(payload.profile_id)
@@ -3558,6 +3563,7 @@ async def estimate_saved_context(payload: ContextEstimateRequest, request: Reque
             raise HTTPException(status_code=409, detail="Choose a model with a configured connection to preview Resume.")
         return await estimate_resume_context(paused, conversation, live_workspace, profile, request)
 
+    workspace = copy(live_workspace)
     history = conversation.messages if conversation else []
     version = conversation.version if conversation else None
     choice = runtime.conversation_workspaces.work_tools(live_workspace)
