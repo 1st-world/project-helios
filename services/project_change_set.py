@@ -4,7 +4,6 @@ Legacy single-file records are read as one edit without changing their sealed by
 """
 
 import json
-import os
 import re
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
@@ -124,7 +123,7 @@ class ProjectChangeSet:
 
     operations: tuple[PreparedProjectProposal, ...] = field(repr=False)
 
-    def _validate(self) -> None:
+    def _validate(self, *, new_record: bool) -> None:
         """Reject aliases, mixed Workspace bindings, and unreviewable cumulative size."""
         if not 1 <= len(self.operations) <= MAX_EDITS:
             raise ProjectProposalError("proposal_edit_limit")
@@ -133,7 +132,9 @@ class ProjectChangeSet:
         workspace = self.operations[0].base.workspace
         for operation in self.operations:
             base = operation.base
-            path, identity = os.path.normcase(base.path), base.file_identity[:2]
+            # Previously saved reviews may describe distinct case-sensitive files.
+            path = base.path.casefold() if new_record else base.path
+            identity = base.file_identity[:2]
             if base.workspace != workspace or path in targets or identity in files:
                 raise ProjectProposalError("proposal_scope_changed")
             if not operation.edits or not _digest(operation.result_sha256) or operation.result_sha256 == base.content_sha256:
@@ -164,7 +165,7 @@ class ProjectChangeSet:
 
     def encode(self) -> bytes:
         """Serialize the ordered operations without including a second copy of the source bytes."""
-        self._validate()
+        self._validate(new_record=True)
         data = {"version": 2, "operations": [
             {"kind": "edit", "base": asdict(item.base), "result_sha256": item.result_sha256,
              "edits": [edit.model_dump() for edit in item.edits], "diff": item.diff}
@@ -197,7 +198,7 @@ class ProjectChangeSet:
                         raise ValueError("Unsupported review operation.")
                     operations.append(_read_edit({key: value for key, value in item.items() if key != "kind"}))
             changes = cls(tuple(operations))
-            changes._validate()
+            changes._validate(new_record=False)
             return changes
         except (AttributeError, RecursionError, TypeError, ValueError):
             raise ProjectProposalError("proposal_data_unavailable") from None

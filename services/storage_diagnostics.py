@@ -17,7 +17,10 @@ from services.attachment_store import AttachmentStore
 from services.json_storage import SCHEMA_VERSION, JsonStorageError, decode_storage_json
 from services.local_work import check_local_cancelled, local_work_cancelled
 from services.profile_service import ProfileService
-from services.project_write_journal import JOURNAL_TABLE
+from services.project_proposal import ProjectProposalError
+from services.project_write_journal import (
+    JOURNAL_COLUMNS, JOURNAL_TABLE, LEGACY_JOURNAL_COLUMNS, ProjectWriteAttempt,
+)
 from services.settings_service import SETTINGS_SCHEMA_VERSION, SettingsService
 from services.storage_references import (
     ATTACHMENTS, CALL_USAGE, CONVERSATIONS, MANIFEST, REFERENCE_READERS, SUMMARY_USAGE, WORK_RUNS,
@@ -319,14 +322,23 @@ class StorageScan:
         if not SQLITE_TABLES[name] <= tables:
             return "invalid_data", None
         if name == WORK_RUNS:
-            if ((version in {"0.2", "0.3", "0.4", current} and "work_execution_segments" not in tables)
-                    or (version in {"0.3", "0.4", current} and "work_segment_contexts" not in tables)
-                    or (version in {"0.4", current} and "work_resume_contexts" not in tables)
-                    or (version == current and JOURNAL_TABLE not in tables)):
+            if ((version in {"0.2", "0.3", "0.4", "0.5", current} and "work_execution_segments" not in tables)
+                    or (version in {"0.3", "0.4", "0.5", current} and "work_segment_contexts" not in tables)
+                    or (version in {"0.4", "0.5", current} and "work_resume_contexts" not in tables)
+                    or (version in {"0.5", current} and JOURNAL_TABLE not in tables)):
                 return "invalid_data", None
             db.execute("SELECT id, conversation_id, status, data FROM work_runs LIMIT 0")
             if version == current:
-                db.execute("SELECT id, run_id, status, evidence, evidence_sha256 FROM work_project_writes LIMIT 0")
+                query = f"SELECT {JOURNAL_COLUMNS} FROM {JOURNAL_TABLE}"
+                rows = db.execute(query if self.deep else f"{query} LIMIT 0")
+                try:
+                    for row in rows:
+                        check_local_cancelled()
+                        ProjectWriteAttempt.from_row(row)
+                except ProjectProposalError:
+                    return "invalid_data", None
+            elif version == "0.5":
+                db.execute(f"SELECT {LEGACY_JOURNAL_COLUMNS} FROM {JOURNAL_TABLE} LIMIT 0")
         elif name == CALL_USAGE:
             db.execute("SELECT id, conversation_id, kind, status, started_at, source, data FROM usage_calls LIMIT 0")
         elif name == SUMMARY_USAGE:

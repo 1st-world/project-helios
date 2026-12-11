@@ -4,7 +4,6 @@ The journal retains verification evidence and digests without storing source or 
 """
 
 import json
-import os
 import sqlite3
 import stat
 from dataclasses import asdict, dataclass, field
@@ -23,6 +22,13 @@ from services.workspace_service import WorkspaceService
 
 
 JOURNAL_TABLE = "work_project_writes"
+_UNRESOLVED = "(status='pending' OR (status='needs_recovery' AND acknowledged_at IS NULL))"
+_ACKNOWLEDGED_TARGET_COLUMN = (
+    "acknowledged_target_ref TEXT CHECK("
+    "(acknowledged_at IS NULL AND acknowledged_target_ref IS NULL) OR "
+    "(status='needs_recovery' AND acknowledged_at IS NOT NULL AND acknowledged_target_ref IS NOT NULL "
+    "AND length(acknowledged_target_ref)=64 AND acknowledged_target_ref NOT GLOB '*[^0-9a-f]*'))"
+)
 JOURNAL_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS work_project_writes ("
     "id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, run_id TEXT NOT NULL, segment_id TEXT NOT NULL, "
@@ -30,19 +36,76 @@ JOURNAL_SCHEMA = (
     "target_key TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN "
     "('pending', 'applied', 'unchanged', 'conflicted', 'needs_recovery')), "
     "created_at TEXT NOT NULL, checked_at TEXT, reason TEXT, evidence TEXT NOT NULL, evidence_sha256 TEXT NOT NULL, "
+    f"acknowledged_at TEXT, {_ACKNOWLEDGED_TARGET_COLUMN}, "
     "UNIQUE(run_id, response_id, call_id, execution_revision));"
-    "CREATE UNIQUE INDEX IF NOT EXISTS work_project_writes_pending_target "
-    "ON work_project_writes(target_key) WHERE status='pending';"
 )
-_COLUMNS = ("id, conversation_id, run_id, segment_id, response_id, call_id, execution_revision, "
-            "status, created_at, checked_at, reason, evidence, evidence_sha256")
+_BINDING_FIELDS = ("id", "conversation_id", "run_id", "segment_id", "response_id", "call_id",
+                   "execution_revision", "target_key")
+_BINDING_SIZE = len(_BINDING_FIELDS)
+_PUBLISHING_STATES = "('preparing', 'model', 'tools', 'ready')"
+_STATE_COLUMNS = ", ".join((*_BINDING_FIELDS, "status", "created_at", "checked_at", "reason"))
+LEGACY_JOURNAL_COLUMNS = f"{_STATE_COLUMNS}, evidence, evidence_sha256"
+JOURNAL_COLUMNS = f"{_STATE_COLUMNS}, acknowledged_at, acknowledged_target_ref, evidence, evidence_sha256"
 WriteOutcome = Literal["applied", "unchanged", "conflicted", "needs_recovery"]
 _WRITE_OUTCOMES = get_args(WriteOutcome)
+_LEGACY_EVIDENCE_FIELDS = {
+    "base", "result_sha256", "replacement_identity",
+    "approval_revision", "review_revision", "review_sha256",
+}
+_EVIDENCE_FIELDS = _LEGACY_EVIDENCE_FIELDS | set(_BINDING_FIELDS)
+
+
+def _directory_entry_key(parent: tuple | list, name: str) -> str:
+    """Serialize a directory entry using a conservative case-folded name."""
+    if (not isinstance(parent, (tuple, list)) or len(parent) != 2
+            or not all(type(part) is int for part in parent)
+            or not isinstance(name, str) or name in {"", ".", ".."}
+            or any(character in name for character in ("/", "\\", "\0", ":"))):
+        raise ValueError("Invalid write journal target key.")
+    return json.dumps(
+        [parent, name.casefold()], ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+    )
+
+
+def _target_key(base: ProjectTargetRevision) -> str:
+    """Keep the lock key separate from the exact approved file spelling."""
+    if not isinstance(base.path, str) or not isinstance(base.parents, tuple) or not base.parents:
+        raise ValueError("Invalid write journal target path or parent.")
+    parts = base.path.split("/")
+    if any(part in {"", ".", ".."} for part in parts) or any(char in base.path for char in ("\\", ":", "\0")):
+        raise ValueError("Invalid write journal target path.")
+    return _directory_entry_key(base.parents[-1], parts[-1])
 
 
 def _utc() -> str:
     """Timestamp a local journal transition."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def _timestamp(value: object) -> bool:
+    """Require a timezone-aware timestamp for a journal transition."""
+    return isinstance(value, str) and datetime.fromisoformat(value).utcoffset() is not None
+
+
+def _digest(value: object) -> bool:
+    """Recognize a lowercase SHA-256 digest."""
+    return isinstance(value, str) and len(value) == 64 and set(value) <= set("0123456789abcdef")
+
+
+def _encode_evidence(evidence: dict) -> tuple[str, str]:
+    """Serialize and seal the immutable evidence and its row binding together."""
+    raw = json.dumps(evidence, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return raw, sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _decode_evidence(raw: str, checksum: str) -> dict:
+    """Read a sealed evidence object before trusting its fields."""
+    if not isinstance(raw, str) or sha256(raw.encode("utf-8")).hexdigest() != checksum:
+        raise ValueError("Invalid write journal checksum.")
+    evidence = decode_storage_json(raw)
+    if not isinstance(evidence, dict):
+        raise ValueError("Invalid write journal evidence.")
+    return evidence
 
 
 def _valid_replacement_identity(identity: tuple, base: ProjectTargetRevision) -> bool:
@@ -75,10 +138,13 @@ class ProjectWriteAttempt:
     response_id: str
     call_id: str
     execution_revision: int
+    target_key: str = field(repr=False)
     status: Literal["pending"] | WriteOutcome
     created_at: str
     checked_at: str | None
     reason: str | None
+    acknowledged_at: str | None
+    acknowledged_target_ref: str | None = field(repr=False)
     approval_revision: int
     review_revision: int
     review_sha256: str = field(repr=False)
@@ -90,22 +156,38 @@ class ProjectWriteAttempt:
     def from_row(cls, row: tuple) -> "ProjectWriteAttempt":
         """Reconstruct one durable attempt or fail closed on damaged evidence."""
         try:
-            raw, checksum = row[-2:]
-            if sha256(raw.encode("utf-8")).hexdigest() != checksum:
+            binding = dict(zip(_BINDING_FIELDS, row[:_BINDING_SIZE], strict=True))
+            status, created, checked, reason, acknowledged, acknowledged_ref, raw, checksum = row[_BINDING_SIZE:]
+            evidence = _decode_evidence(raw, checksum)
+            revision = binding["execution_revision"]
+            if (set(evidence) != _EVIDENCE_FIELDS
+                    or any(type(evidence[key]) is not type(value) or evidence[key] != value
+                           for key, value in binding.items())
+                    or type(revision) is not int or revision < 1
+                    or any(not isinstance(value, str) or not value or "\0" in value
+                           for key, value in binding.items() if key != "execution_revision")
+                    or status not in ("pending", *_WRITE_OUTCOMES) or not _timestamp(created)
+                    or (status == "pending" and (checked is not None or reason is not None))
+                    or (status != "pending" and (not _timestamp(checked) or not isinstance(reason, str)
+                                                or not reason.strip()))
+                    or (acknowledged is None and acknowledged_ref is not None)
+                    or (acknowledged is not None and (status != "needs_recovery" or not _timestamp(acknowledged)
+                                                    or not _digest(acknowledged_ref)))):
                 raise ValueError
-            evidence = decode_storage_json(raw)
             base = read_project_target_revision(evidence["base"])
+            if _target_key(base) != binding["target_key"] or not isinstance(evidence["replacement_identity"], list):
+                raise ValueError
             identity = tuple(evidence["replacement_identity"])
             digests = (evidence["review_sha256"], evidence["result_sha256"])
             if (not _valid_replacement_identity(identity, base)
-                    or not all(isinstance(value, str) and len(value) == 64
-                               and set(value) <= set("0123456789abcdef") for value in digests)
+                    or not _same_mode_and_attributes(identity, base)
+                    or not all(map(_digest, digests))
                     or base.content_sha256 == digests[1]
                     or not all(type(evidence[key]) is int and evidence[key] > 0
                                for key in ("approval_revision", "review_revision"))):
                 raise ValueError
-            return cls(*row[:-2], evidence["approval_revision"], evidence["review_revision"],
-                       digests[0], base, digests[1], identity)
+            return cls(*row[:-2], evidence["approval_revision"], evidence["review_revision"], digests[0],
+                       base, digests[1], identity)
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError, OverflowError):
             raise ProjectProposalError("project_write_journal_unavailable") from None
 
@@ -117,10 +199,59 @@ class ProjectWriteJournal:
         """Share the run store transaction for approval and write reservation."""
         self.connection = connection
 
+    @staticmethod
+    def migrate_legacy_rows(connection: sqlite3.Connection) -> None:
+        """Preserve compatible 0.5 attempts while resealing their normalized row bindings."""
+        connection.execute("ALTER TABLE work_project_writes ADD COLUMN acknowledged_at TEXT")
+        connection.execute(f"ALTER TABLE work_project_writes ADD COLUMN {_ACKNOWLEDGED_TARGET_COLUMN}")
+        connection.execute("DROP INDEX IF EXISTS work_project_writes_pending_target")
+        connection.execute("DROP INDEX IF EXISTS work_project_writes_unresolved_target")
+        # Old pending entries no longer belong to a live publisher and may fold to the same key.
+        connection.execute(
+            "UPDATE work_project_writes SET status='needs_recovery', checked_at=?, reason='write_interrupted' "
+            "WHERE status='pending'", (_utc(),),
+        )
+        for row in connection.execute(f"SELECT {JOURNAL_COLUMNS} FROM work_project_writes").fetchall():
+            binding = dict(zip(_BINDING_FIELDS, row[:_BINDING_SIZE], strict=True))
+            try:
+                key = decode_storage_json(binding["target_key"])
+                if not isinstance(key, list) or len(key) != 2:
+                    raise ValueError
+                binding["target_key"] = _directory_entry_key(*key)
+            except (TypeError, ValueError, RecursionError):
+                raise ValueError("Invalid legacy Workspace write journal target key.") from None
+            raw, checksum = row[-2:]
+            try:
+                evidence = _decode_evidence(raw, checksum)
+                if set(evidence) != _LEGACY_EVIDENCE_FIELDS:
+                    raise ValueError
+                upgraded = _encode_evidence({**evidence, **binding})
+                ProjectWriteAttempt.from_row((*binding.values(), *row[_BINDING_SIZE:-2], *upgraded))
+                raw, checksum = upgraded
+            except (ValueError, TypeError, RecursionError):
+                # Keep corrupt evidence intact and retain the entry's existing block under its normalized key.
+                pass
+            connection.execute(
+                "UPDATE work_project_writes SET target_key=?, evidence=?, evidence_sha256=? WHERE id=?",
+                (binding["target_key"], raw, checksum, binding["id"]),
+            )
+
+    @staticmethod
+    def ensure_indexes(connection: sqlite3.Connection) -> None:
+        """Protect new claims and retain any number of legacy recovery records per target."""
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS work_project_writes_pending_target "
+            "ON work_project_writes(target_key) WHERE status='pending'",
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS work_project_writes_unresolved_target "
+            f"ON work_project_writes(target_key) WHERE {_UNRESOLVED}",
+        )
+
     def get(self, attempt_id: str) -> ProjectWriteAttempt:
         """Read a private attempt independently of the lifetime of its run."""
         row = self.connection.execute(
-            f"SELECT {_COLUMNS} FROM work_project_writes WHERE id=?", (attempt_id,),
+            f"SELECT {JOURNAL_COLUMNS} FROM work_project_writes WHERE id=?", (attempt_id,),
         ).fetchone()
         if row is None:
             raise ProjectProposalError("project_write_journal_unavailable")
@@ -131,7 +262,7 @@ class ProjectWriteJournal:
     ) -> ProjectWriteAttempt | None:
         """Find the existing attempt for this exact dispatch, including resolved ones."""
         row = self.connection.execute(
-            f"SELECT {_COLUMNS} FROM work_project_writes WHERE run_id=? AND conversation_id=? "
+            f"SELECT {JOURNAL_COLUMNS} FROM work_project_writes WHERE run_id=? AND conversation_id=? "
             "AND response_id=? AND call_id=? AND execution_revision=?",
             (run_id, conversation_id, response_id, call_id, execution_revision),
         ).fetchone()
@@ -142,57 +273,113 @@ class ProjectWriteJournal:
         review: dict, staged_sha256: str, staged_identity: tuple,
     ) -> ProjectWriteAttempt:
         """Reserve one publication within the caller's approved and locked transaction."""
+        if not self.connection.in_transaction:
+            raise ProjectProposalError("project_write_journal_unavailable")
         base = proposal.base
         if (staged_sha256 != proposal.result_sha256
                 or not _valid_replacement_identity(staged_identity, base)
                 or not _same_mode_and_attributes(staged_identity, base)):
             raise ProjectProposalError("project_write_stage_changed")
-        parent = base.parents[-1] if base.parents else None
-        if not isinstance(parent, tuple) or len(parent) != 2 or not all(type(part) is int for part in parent):
-            raise ProjectProposalError("project_write_journal_unavailable")
-        target = json.dumps([parent, os.path.normcase(PurePosixPath(base.path).name)])
-        if self.connection.execute(
-            "SELECT 1 FROM work_project_writes WHERE target_key=? AND status='pending'", (target,),
-        ).fetchone():
-            raise ProjectProposalError("project_write_target_busy")
-        evidence = json.dumps({
+        try:
+            target = _target_key(base)
+        except ValueError:
+            raise ProjectProposalError("project_write_journal_unavailable") from None
+        blocking = self.connection.execute(
+            f"SELECT status FROM work_project_writes WHERE target_key=? AND {_UNRESOLVED} LIMIT 1",
+            (target,),
+        ).fetchone()
+        if blocking:
+            code = "project_write_target_busy" if blocking[0] == "pending" else "project_write_recovery_required"
+            raise ProjectProposalError(code)
+        binding = {
+            "id": str(uuid4()),
+            "conversation_id": run["conversation_id"],
+            "run_id": run["id"],
+            "segment_id": run["execution_segment_id"],
+            "response_id": response_id,
+            "call_id": call_id,
+            "execution_revision": run["execution_revision"],
+            "target_key": target,
+        }
+        evidence, checksum = _encode_evidence({
+            **binding,
             "base": asdict(base),
             "result_sha256": staged_sha256,
             "replacement_identity": staged_identity,
             "approval_revision": run["approval_revision"],
             "review_revision": review["revision"],
             "review_sha256": review["sha256"],
-        }, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-        identity = str(uuid4())
+        })
         self.connection.execute(
             "INSERT INTO work_project_writes "
             "(id, conversation_id, run_id, segment_id, response_id, call_id, execution_revision, "
             "target_key, status, created_at, evidence, evidence_sha256) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
-            (identity, run["conversation_id"], run["id"], run["execution_segment_id"], response_id,
-             call_id, run["execution_revision"], target, _utc(), evidence, sha256(evidence.encode("utf-8")).hexdigest()),
+            "VALUES (:id, :conversation_id, :run_id, :segment_id, :response_id, :call_id, :execution_revision, "
+            ":target_key, 'pending', :created_at, :evidence, :checksum)",
+            {**binding, "created_at": _utc(), "evidence": evidence, "checksum": checksum},
         )
-        return self.get(identity)
+        return self.get(binding["id"])
 
     def unfinished(self) -> list[str]:
         """List recoverable attempts whose run can no longer be publishing a file."""
         return [identity for (identity,) in self.connection.execute(
-            "SELECT j.id FROM work_project_writes j LEFT JOIN work_runs r ON r.id=j.run_id "
-            "WHERE j.status IN ('pending', 'needs_recovery') "
-            "AND (r.status IS NULL OR r.status NOT IN ('preparing', 'model', 'tools', 'ready')) ORDER BY j.rowid",
+            f"SELECT id FROM work_project_writes WHERE {_UNRESOLVED} "
+            "AND NOT EXISTS (SELECT 1 FROM work_runs WHERE id=work_project_writes.run_id "
+            f"AND status IN {_PUBLISHING_STATES}) ORDER BY rowid",
         )]
 
-    def settle(self, attempt: ProjectWriteAttempt, outcome: WriteOutcome, reason: str) -> ProjectWriteAttempt:
+    def has_live_run(self, attempt: ProjectWriteAttempt) -> bool:
+        """Check whether the run may still be publishing this attempt."""
+        return self.connection.execute(
+            f"SELECT 1 FROM work_runs WHERE id=? AND status IN {_PUBLISHING_STATES}", (attempt.run_id,),
+        ).fetchone() is not None
+
+    def settle(
+        self, attempt: ProjectWriteAttempt, outcome: WriteOutcome, reason: str, *, recovery: bool = False,
+    ) -> ProjectWriteAttempt:
         """Commit observed evidence once and preserve an outcome recorded by a competing check."""
-        if outcome not in _WRITE_OUTCOMES:
+        if outcome not in _WRITE_OUTCOMES or not isinstance(reason, str) or not reason.strip():
             raise ProjectProposalError("project_write_outcome_invalid")
         with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            current = self.get(attempt.id)
+            if (current != attempt or current.status not in {"pending", "needs_recovery"}
+                    or current.acknowledged_at is not None or (recovery and self.has_live_run(current))):
+                return current
             self.connection.execute(
-                "UPDATE work_project_writes SET status=?, checked_at=?, reason=? "
-                "WHERE id=? AND status=? AND checked_at IS ? AND status IN ('pending', 'needs_recovery')",
-                (outcome, _utc(), reason, attempt.id, attempt.status, attempt.checked_at),
+                "UPDATE work_project_writes SET status=?, checked_at=?, reason=? WHERE id=?",
+                (outcome, _utc(), reason, attempt.id),
             )
-        return self.get(attempt.id)
+            return self.get(attempt.id)
+
+    def require_recovery_acknowledgement(
+        self, attempt: ProjectWriteAttempt, target: ProjectTargetRevision,
+    ) -> None:
+        """Require the exact directory entry and the current recoverable attempt without reading the file."""
+        try:
+            same_entry = (_target_key(target) == attempt.target_key
+                          and PurePosixPath(target.path).name == PurePosixPath(attempt.base.path).name)
+        except ValueError:
+            raise ProjectProposalError("project_write_recovery_changed") from None
+        if not same_entry:
+            raise ProjectProposalError("project_write_recovery_changed")
+        current = self.get(attempt.id)
+        if (current != attempt or current.status != "needs_recovery" or current.acknowledged_at is not None
+                or self.has_live_run(current)):
+            raise ProjectProposalError("project_write_recovery_changed")
+
+    def acknowledge_recovery(
+        self, attempt: ProjectWriteAttempt, *, verified_target: ProjectTargetRevision,
+    ) -> ProjectWriteAttempt:
+        """Record a caller-verified target after rechecking the attempt inside the write transaction."""
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self.require_recovery_acknowledgement(attempt, verified_target)
+            self.connection.execute(
+                "UPDATE work_project_writes SET acknowledged_at=?, acknowledged_target_ref=? WHERE id=?",
+                (_utc(), verified_target.reference, attempt.id),
+            )
+            return self.get(attempt.id)
 
 
 def inspect_project_write(

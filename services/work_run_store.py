@@ -35,8 +35,8 @@ from services.work_handoff import (
     WorkHandoffError, build_handoff_material, build_work_history, render_handoff_history,
 )
 
-WORK_RUN_SCHEMA_VERSION = "0.5"
-OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4"}
+WORK_RUN_SCHEMA_VERSION = "0.6"
+OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5"}
 ACTIVE_STATES = {"preparing", "model", "tools", "ready"}
 TERMINAL_STATES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
 DORMANT_DEADLINES = {"paused": "pause_expires_at", "waiting_approval": "approval_expires_at"}
@@ -130,10 +130,10 @@ class WorkRunStore:
                 if (row[0] != "0.1"
                         and "work_execution_segments" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if (row[0] in {"0.3", "0.4", WORK_RUN_SCHEMA_VERSION}
+                if (row[0] in {"0.3", "0.4", "0.5", WORK_RUN_SCHEMA_VERSION}
                         and "work_segment_contexts" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if row[0] == WORK_RUN_SCHEMA_VERSION and JOURNAL_TABLE not in existing:
+                if row[0] in {"0.5", WORK_RUN_SCHEMA_VERSION} and JOURNAL_TABLE not in existing:
                     raise ValueError("Unsupported work run schema.")
             self.connection.executescript(
                 "BEGIN IMMEDIATE;"
@@ -178,6 +178,9 @@ class WorkRunStore:
                     self._migrate_execution_segments()
                 else:
                     self._create_step_tables()
+                if schema_version == "0.5":
+                    ProjectWriteJournal.migrate_legacy_rows(self.connection)
+                ProjectWriteJournal.ensure_indexes(self.connection)
                 self.connection.execute(
                     "UPDATE work_metadata SET value=? WHERE key='schema_version'",
                     (WORK_RUN_SCHEMA_VERSION,),
