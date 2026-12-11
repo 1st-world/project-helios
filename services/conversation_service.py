@@ -158,18 +158,17 @@ class ConversationManager:
         self._notify_attachments(released)
 
     def _commit_changes(
-        self, conversation: Conversation, **changes: object
+        self, conversation: Conversation, *, advance_version: bool = True,
+        **changes: object,
     ) -> None:
-        """Publish one version, restoring the live object if atomic file replacement fails.
+        """Persist a change, restoring the live object if atomic file replacement fails.
 
-        Callers supply new lists/messages rather than mutating shared values. There
-        must be no await between validation, mutation, saving, and rollback.
+        The version advances for context changes. Callers supply new lists/messages rather than mutating shared values. There must be no await between validation, mutation, saving, and rollback.
         """
         self._require_active(conversation)
-        changes.update(
-            version=conversation.version + 1,
-            updated_at=datetime.now(timezone.utc),
-        )
+        if advance_version:
+            changes["version"] = conversation.version + 1
+        changes["updated_at"] = datetime.now(timezone.utc)
         previous = {name: getattr(conversation, name) for name in changes}
         for name, value in changes.items():
             setattr(conversation, name, value)
@@ -280,14 +279,14 @@ class ConversationManager:
         )
 
     def rename(self, conversation_id: str, title: str) -> Conversation | None:
-        """Save a nonempty title capped at 100 characters, or return None if missing."""
+        """Save a nonempty title capped at 100 characters without advancing the context version."""
         conversation = self.get(conversation_id)
         if not conversation:
             return None
         cleaned_title = title.strip()
         if not cleaned_title:
             raise ValueError("Conversation title cannot be empty.")
-        self._commit_changes(conversation, title=cleaned_title[:100])
+        self._commit_changes(conversation, advance_version=False, title=cleaned_title[:100])
         return conversation
 
     def delete(self, conversation_id: str, *, before_unlink: Callable[[], None] | None = None) -> bool:
