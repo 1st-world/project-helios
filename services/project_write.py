@@ -10,6 +10,7 @@ from pathlib import Path
 from services.conversation_workspaces import ConversationWorkspaces
 from services.local_work import run_local
 from services.project_proposal import PreparedProjectProposal, ProjectProposalError, verify_project_edit
+from services.project_target import ProjectTargetConflict
 from services.project_write_journal import ProjectWriteJournal, inspect_project_write
 from services.work_run_store import WorkRunStore
 from services.workspace_service import WorkspaceService
@@ -41,9 +42,13 @@ async def prepare_claimed_project_edit(
         "expected_execution_revision": expected_execution_revision,
     }
     proposal = store.claimed_project_change(**claim)
-    replacement = await run_local(verify_project_edit, workspace, protected, proposal)
+    snapshot = copy(workspace)
+    binding = ConversationWorkspaces.binding(snapshot)
+    replacement = await run_local(verify_project_edit, snapshot, protected, proposal)
     if store.claimed_project_change(**claim) != proposal:
         raise ProjectProposalError("proposal_revision_changed")
+    if ConversationWorkspaces.binding(workspace) != binding:
+        raise ProjectTargetConflict("workspace_changed")
     return VerifiedProjectEdit(proposal, replacement)
 
 
