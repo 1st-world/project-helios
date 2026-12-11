@@ -226,7 +226,7 @@ SSE의 `start`와 `done`은 `run_id`, `work_progress`는 단계와 도구 호출
 | `POST /api/work-runs/{run_id}/resume` | `conversation_id`, `expected_conversation_version` | 원자적 체크포인트 소유권과 대화 요청 슬롯을 확인해 같은 `run_id`를 SSE로 이어갑니다. `paused` 상태가 아니면 HTTP `409`를 반환합니다. |
 | `POST /api/work-runs/{run_id}/stop` | `conversation_id` | 활성 또는 대기 상태 실행에 `cancelled` (`user_stopped`)를 기록하며 완료된 결과를 덮어쓰지 않습니다. |
 
-대기 중인 실행이 있는 대화에서 새 전송, 재생성, 메시지 편집은 체크포인트를 보존한 채 HTTP `409` (`work_run_paused` 또는 `work_run_waiting_approval`)로 거절합니다. 대화와 실행 이력 응답은 페이지네이션과 무관하게 `paused_run`과 `approval_run`을 반환합니다.
+대기 중인 실행이 있는 대화에서 새 전송, 재생성, 메시지 편집은 체크포인트를 보존한 채 HTTP `409` (`work_run_paused` 또는 `work_run_waiting_approval`)로 거절합니다. 대화와 실행 이력 응답은 페이지네이션과 무관하게 일시 중지한 실행을 `paused_run`으로, 대기 중인 읽기 승인을 `approval_run`으로 반환합니다.
 
 - **권한과 범위별 근거 검사**: 일시 중지는 권한과 명시적 Workspace 파일을 먼저 확인하고(실패 시 `authority_changed`), 재개 전에는 폴더 식별자와 제외 규칙을 제한된 메타데이터 목록과 별도로 검증하며 명시적 Workspace 파일과 업로드를 SHA-256으로 확인하고 기존 조회 범위 안에서 관찰 결과를 재검사합니다(범위 기록이 없는 구 체크포인트는 전체 목록 일치 필요). 체크포인트가 있는 Explore는 실행 중 매 모델 호출 전과 최종 답변 채택 전에도 다시 검사합니다.
 - **자동 갱신 및 재개 갱신**: 근거가 달라졌으면 재개(또는 활성 실행당 최대 1회 자동) 시 새 `refresh` 구간에서 현재 개요와 기존 조회 범위의 첫 페이지를 준비해 이어갈 수 있습니다(미리 보기와 재개 `start`의 `workspace_refreshed: true`, 실행 중 `work_progress`의 `phase: "workspace_refreshed"`). 누적 한도를 유지하며 교체된 구간의 출력, 추론, 결과, 커서(`cursor_expired`)는 제외합니다.
@@ -280,7 +280,15 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 채택된 변경안은 실행 메타데이터에 `proposal_revision`을 노출하며 검토 기록과 채택 답변이 온전하면 실행 조회 시 중단된 공개를 복구할 수 있습니다. `GET /api/conversations/{conversation_id}/work-runs/{run_id}/proposal`은 `run_id`, `revision`, `created_at`, `review_sha256`, `path`, `workspace_name`, `status`, `reason`, `added_lines`, `removed_lines`를 반환합니다. `?revision=N`을 지정하면 1 기반 `old_start_line`과 `new_start_line`, `old_line_count`, `new_line_count`, 정렬된 행(`kind`: `context`, `removed`, `added`; 줄 끝을 뺀 `text`; `ending`: `lf`, `crlf`, `cr`, `none`; `text`는 데이터로 취급)을 담은 `hunks`를 함께 반환합니다.
 
-`status`는 분기와 대상이 검사 통과 시 `ready`, 대상이나 권한 충돌 시 `stale`, 로컬 검사 실패 시 `unavailable`, 원래 답변이 현재 분기에서 빠졌으면 `historical`이며 고정된 diff는 어느 상태에서도 같습니다. 초안이나 없는 리비전은 HTTP `404`, 손상된 검토 기록은 HTTP `409` (`proposal_data_unavailable`)를 반환하며 파일을 수정하거나 모델을 호출하지 않습니다. 모델의 변경안 생성과 적용은 후속 작업입니다.
+`status`는 분기와 대상이 검사 통과 시 `ready`, 대상이나 권한 충돌 시 `stale`, 로컬 검사 실패 시 `unavailable`, 원래 답변이 현재 분기에서 빠졌으면 `historical`이며 고정된 diff는 어느 상태에서도 같습니다. 초안이나 없는 리비전은 HTTP `404`, 손상된 검토 기록은 HTTP `409` (`proposal_data_unavailable`)를 반환합니다. HTTP `200`, `404`, `409` 응답에는 `Cache-Control: no-store` 헤더가 붙습니다. 이 엔드포인트는 Workspace 파일을 수정하거나 모델을 호출하지 않습니다. 모델의 변경안 생성과 적용은 후속 작업입니다.
+
+### 승인 대기 중인 편집 검토
+
+파일 변경이 승인을 기다리면 페이지로 나뉜 작업 이력의 `runs` 배열에 있는 해당 항목과 활동 조회의 `run` 객체에 `pending_change_review`가 포함됩니다. 이 필드는 `approval_revision`, `proposal_revision`, `approval_expires_at`을 담습니다. `GET /api/conversations/{conversation_id}/work-runs/{run_id}/change-review`는 두 리비전을 쿼리 매개변수로 받습니다. 정확한 대기 호출, 저장된 검토 자료의 체크섬, 원래 메시지와 Workspace 바인딩을 확인합니다.
+
+응답에는 `run_id`, 변경안 `revision`, `approval_revision`, `approval_expires_at`, `created_at`, `review_sha256`, `path`, `workspace_name`, `status: "waiting_approval"`, 줄 수와 저장된 변경안과 같은 형식의 `hunks`가 포함됩니다. HTTP `200`, `404`, `409` 응답에는 `Cache-Control: no-store` 헤더가 붙습니다. diff는 저장된 변경 내용을 보여 줍니다. 승인 결정과 현재 파일 검증은 쓰기 흐름에서 처리합니다.
+
+소유 대화에서 실행을 찾을 수 없거나 대기 중인 편집이 없으면 HTTP `404`를 반환합니다. HTTP `409`는 오래된 리비전(`approval_conflict`), 바뀐 대화나 Workspace 바인딩(`approval_context_changed`), 호출 또는 검토 자료의 불일치(`approval_action_changed`), 검토 자료 누락 또는 손상(`proposal_revision_changed`, `proposal_data_unavailable`)을 나타냅니다.
 
 ## 저장소 유지 보수 및 진단 API
 

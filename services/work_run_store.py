@@ -8,7 +8,7 @@ import math
 import re
 import sqlite3
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -46,6 +46,16 @@ PAUSE_RETENTION = timedelta(hours=24)
 
 class WorkContextUnavailableError(ContextChangedError):
     """A referenced run cannot supply its complete original context."""
+
+
+@dataclass(frozen=True)
+class ProjectActionReview:
+    """Keep the validated private review and the exact identity used by its approval."""
+
+    proposal: PreparedProjectProposal = field(repr=False)
+    intent: WorkActionIntent = field(repr=False)
+    identity: dict
+    created_at: str
 
 
 def _now() -> str:
@@ -1109,7 +1119,8 @@ class WorkRunStore:
                 raise ValueError("Only the next pending action can request approval.")
             review = None
             if proposal_revision is not None:
-                _, intent, review = self._project_action_review(run, proposal_revision)
+                action_review = self._project_action_review(run, proposal_revision)
+                intent, review = action_review.intent, action_review.identity
             if approval_rule(intent.effect, *matched_rules, eligible=True) != "ask":
                 raise ValueError("The verified action does not require an approval decision.")
             revision = run.get("approval_revision", 0) + 1
@@ -1168,9 +1179,10 @@ class WorkRunStore:
             if not self._dormant_expired(run, decision_time):
                 if decision == "approve":
                     if review is not None:
-                        _, current_intent, saved_review = self._project_action_review(run, review["revision"])
-                        if saved_review != review:
+                        saved_review = self._project_action_review(run, review["revision"])
+                        if saved_review.identity != review:
                             raise ProjectProposalError("proposal_revision_changed")
+                        current_intent = saved_review.intent
                     if (current_intent is None
                             or approval_rule(current_intent.effect, *matched_rules, eligible=True) == "block"
                             or current_intent.fingerprint(call) != approval["fingerprint"]):
@@ -1240,11 +1252,13 @@ class WorkRunStore:
 
     def pending_approval_call(self, run: dict) -> dict | None:
         """Return the pending call for the read approval API."""
-        if not self.approval_matches(run):
+        if not self.approval_matches(run) or "change_review" in run["pending_approval"]:
             return None
+        return self._next_approval_call(run)
+
+    def _next_approval_call(self, run: dict) -> dict | None:
+        """Match the recorded approval to the first unclaimed call in the current segment."""
         approval = run["pending_approval"]
-        if "change_review" in approval:
-            return None
         call = next(iter(self.pending_tools(run["id"])), None)
         if call and (call["response_id"], call["call_id"]) == (approval["response_id"], approval["call_id"]):
             return call
@@ -1692,11 +1706,18 @@ class WorkRunStore:
         approval = run.get("pending_approval")
         approval_revision = run.get("approval_revision")
         pending = {}
-        if self.approval_matches(run) and "change_review" not in approval:
-            pending = {
-                "pending_approval": {key: approval.get(key) for key in ("revision", "response_id", "call_id")},
-                "approval_expires_at": run.get("approval_expires_at"),
-            }
+        if self.approval_matches(run):
+            if "change_review" in approval:
+                pending["pending_change_review"] = {
+                    "approval_revision": approval["revision"],
+                    "proposal_revision": approval["change_review"]["revision"],
+                    "approval_expires_at": run.get("approval_expires_at"),
+                }
+            else:
+                pending = {
+                    "pending_approval": {key: approval.get(key) for key in ("revision", "response_id", "call_id")},
+                    "approval_expires_at": run.get("approval_expires_at"),
+                }
         return {
             **{key: run.get(key) for key in (
                 "id", "conversation_id", "status", "kind", "started_at",
@@ -1839,23 +1860,46 @@ class WorkRunStore:
                 self._save_run(run)
         return revision
 
-    def _project_action_review(
-        self, run: dict, revision: int,
-    ) -> tuple[PreparedProjectProposal, WorkActionIntent, dict]:
+    def _project_action_review(self, run: dict, revision: int) -> ProjectActionReview:
         """Read the private draft and bind its exact bytes to the action intent."""
         if type(revision) is not int or revision < 1 or revision != run.get("action_review_revision"):
             raise ProjectProposalError("proposal_revision_changed")
         row = self.connection.execute(
-            "SELECT review_sha256, data FROM work_project_proposals "
+            "SELECT review_sha256, data, created_at FROM work_project_proposals "
             "WHERE run_id=? AND segment_id=? AND revision=? AND published_at IS NULL",
             (run["id"], self._segment_id(run), revision),
         ).fetchone()
         if row is None:
             raise ProjectProposalError("proposal_revision_changed")
-        digest, payload = row
+        digest, payload, created_at = row
         proposal = self._proposal_change_set(run, payload, digest).operations[0]
         intent = WorkActionIntent("workspace", proposal.base.path, "change", f"{revision}:{digest}")
-        return proposal, intent, {"revision": revision, "sha256": digest}
+        return ProjectActionReview(proposal, intent, {"revision": revision, "sha256": digest}, created_at)
+
+    def pending_project_change_review(
+        self, run: dict, *, approval_revision: int, proposal_revision: int,
+    ) -> ProjectActionReview | None:
+        """Return an exact private review only while its matching change approval is pending."""
+        approval = run.get("pending_approval")
+        if run["status"] != "waiting_approval" or not isinstance(approval, dict) or "change_review" not in approval:
+            return None
+        if not self.approval_matches(run):
+            raise ProjectProposalError("proposal_data_unavailable")
+        review = approval["change_review"]
+        if (approval_revision, proposal_revision) != (approval["revision"], review["revision"]):
+            raise ProjectProposalError("approval_conflict")
+        try:
+            call = self._next_approval_call(run)
+            if call is not None and not all(isinstance(call.get(key), str) for key in ("name", "arguments")):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, RecursionError):
+            raise ProjectProposalError("proposal_data_unavailable") from None
+        if self.get(run["id"], run["conversation_id"]) != run:
+            raise ProjectProposalError("approval_conflict")
+        saved = self._project_action_review(run, proposal_revision)
+        if call is None or saved.identity != review or saved.intent.fingerprint(call) != approval["fingerprint"]:
+            raise ProjectProposalError("approval_action_changed")
+        return saved
 
     def claimed_project_change(
         self, run_id: str, conversation_id: str, response_id: str, call_id: str, *,
@@ -1904,10 +1948,10 @@ class WorkRunStore:
                 raise ValueError
         except (KeyError, TypeError, ValueError, RecursionError):
             raise ProjectProposalError("proposal_approval_required") from None
-        proposal, intent, saved_review = self._project_action_review(run, review["revision"])
-        if saved_review != review or intent.fingerprint(call) != fingerprint:
+        saved = self._project_action_review(run, review["revision"])
+        if saved.identity != review or saved.intent.fingerprint(call) != fingerprint:
             raise ProjectProposalError("proposal_revision_changed")
-        return proposal, review
+        return saved.proposal, review
 
     def begin_project_write(
         self, run_id: str, conversation_id: str, response_id: str, call_id: str, *,

@@ -1253,15 +1253,17 @@ async def rename_conversation(
     return conversation.to_dict(include_messages=False)
 
 
-def require_work_run(conversation_id: str, run_id: str) -> dict:
+def require_work_run(
+    conversation_id: str, run_id: str, *, error_headers: dict[str, str] | None = None,
+) -> dict:
     """Require an existing conversation and its own run before returning saved work."""
     runtime = current_runtime()
     if not runtime.conversation_manager.get(conversation_id):
-        raise HTTPException(status_code=404, detail="Conversation not found.")
+        raise HTTPException(status_code=404, detail="Conversation not found.", headers=error_headers)
     try:
         return runtime.work_run_store.get(run_id, conversation_id)
     except WorkContextUnavailableError as exc:
-        raise HTTPException(status_code=404, detail="Work run not found.") from exc
+        raise HTTPException(status_code=404, detail="Work run not found.", headers=error_headers) from exc
 
 
 def paused_work_metadata(conversation) -> dict | None:
@@ -2046,7 +2048,8 @@ async def work_proposal(
     revision: Annotated[int | None, Query(ge=1, lt=2 ** 63)] = None,
 ):
     """Read one adopted proposal and return the exact review hunks for an explicit revision."""
-    run = require_work_run(conversation_id, run_id)
+    headers = {"Cache-Control": "no-store"}
+    run = require_work_run(conversation_id, run_id, error_headers=headers)
     runtime = current_runtime()
     manager = runtime.conversation_manager
     store = runtime.work_run_store
@@ -2054,9 +2057,11 @@ async def work_proposal(
     try:
         saved = store.project_proposal(run, conversation.messages, revision=revision)
     except ProjectProposalError as exc:
-        raise HTTPException(status_code=409, detail={"code": exc.code, "message": "The saved proposal could not be verified."}) from None
+        raise HTTPException(status_code=409, headers=headers, detail={
+            "code": exc.code, "message": "The saved proposal could not be verified.",
+        }) from None
     if saved is None:
-        raise HTTPException(status_code=404, detail="Saved proposal not found.")
+        raise HTTPException(status_code=404, headers=headers, detail="Saved proposal not found.")
     operation = saved["change_set"].operations[0]
     base = operation.base
     freshness, reason = "historical", "source_changed"
@@ -2067,21 +2072,66 @@ async def work_proposal(
             request, run_local, proposal_freshness, base, copy(workspace), project_protected_paths(),
         )
         if not manager.is_active(conversation):
-            raise HTTPException(status_code=404, detail="Saved proposal not found.")
-        require_work_run(conversation_id, run_id)
+            raise HTTPException(status_code=404, headers=headers, detail="Saved proposal not found.")
+        require_work_run(conversation_id, run_id, error_headers=headers)
         if not store.proposal_matches_branch(run, conversation.messages):
             freshness, reason = "historical", "source_changed"
         elif binding != runtime.conversation_workspaces.binding(workspace):
             freshness, reason = "stale", "workspace_changed"
     diff = operation.diff
-    return {
+    return JSONResponse({
         "run_id": run_id, "revision": saved["revision"], "created_at": saved["created_at"],
         "review_sha256": saved["review_sha256"], "path": base.path,
         "workspace_name": Path(base.workspace[0]).name or "Workspace",
         "status": freshness, "reason": reason,
         "added_lines": diff["added_lines"], "removed_lines": diff["removed_lines"],
         **({"hunks": diff["hunks"]} if revision is not None else {}),
-    }
+    }, headers=headers)
+
+
+@router.get("/api/conversations/{conversation_id}/work-runs/{run_id}/change-review")
+async def work_change_review(
+    conversation_id: str, run_id: str,
+    approval_revision: Annotated[int, Query(ge=1, lt=2 ** 63)],
+    proposal_revision: Annotated[int, Query(ge=1, lt=2 ** 63)],
+):
+    """Return the exact pending edit diff without exercising file or approval authority."""
+    headers = {"Cache-Control": "no-store"}
+    run = require_work_run(conversation_id, run_id, error_headers=headers)
+    runtime = current_runtime()
+    store = runtime.work_run_store
+    conversation = runtime.conversation_manager.get(conversation_id)
+    try:
+        review = store.pending_project_change_review(
+            run, approval_revision=approval_revision, proposal_revision=proposal_revision,
+        )
+    except ProjectProposalError as exc:
+        raise HTTPException(status_code=409, headers=headers, detail={
+            "code": exc.code, "message": "The pending change review could not be verified.",
+        }) from None
+    except WorkContextUnavailableError:
+        raise HTTPException(status_code=409, headers=headers, detail={
+            "code": "proposal_data_unavailable", "message": "The pending change review could not be verified.",
+        }) from None
+    if review is None:
+        raise HTTPException(status_code=404, headers=headers, detail="Pending change review not found.")
+    base = review.proposal.base
+    workspace = conversation.workspace
+    message = store.message_link(run, conversation.messages)
+    if (conversation.version != run["base_version"] or message["user_index"] is None
+            or message["assistant_index"] is not None
+            or (workspace.root, workspace.session_id, workspace.revision,
+                workspace.read_options.ignore_hidden, workspace.read_options.use_gitignore) != base.workspace[:5]):
+        raise HTTPException(status_code=409, headers=headers, detail={
+            "code": "approval_context_changed", "message": "The conversation or Workspace changed since this review.",
+        })
+    return JSONResponse({
+        "run_id": run_id, "revision": proposal_revision, "approval_revision": approval_revision,
+        "approval_expires_at": run["approval_expires_at"], "created_at": review.created_at,
+        "review_sha256": review.identity["sha256"], "path": base.path,
+        "workspace_name": Path(base.workspace[0]).name or "Workspace", "status": "waiting_approval",
+        **review.proposal.diff,
+    }, headers=headers)
 
 
 def remove_saved_conversation(conversation_id: str, *, reviewed_revision: str | None = None) -> set[str] | None:
