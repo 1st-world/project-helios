@@ -81,6 +81,7 @@ class ConversationMemoryService:
         *, memory_generation_enabled: bool = True,
         memory_use_saved_summaries: bool | None = None,
         memory_background_enabled: bool = True,
+        can_compact_background: Callable[[str], bool] | None = None,
     ) -> None:
         """Bind services, validate token policy, and initialize summary coordination."""
         self.ai_service = ai_service
@@ -106,6 +107,7 @@ class ConversationMemoryService:
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be a boolean.")
         self._running: set[str] = set()
+        self._can_compact_background = can_compact_background
         self.background_updates = BackgroundMemoryUpdates()
         self._pending: dict[
             str, tuple[
@@ -487,6 +489,14 @@ class ConversationMemoryService:
                 "Conversation changed while preparing context. Please retry."
             )
 
+    def _check_background_allowed(self, conversation_id: str) -> None:
+        """Stop background compaction when an operation or unfinished work run owns the conversation."""
+        if (
+            self._can_compact_background is not None
+            and not self._can_compact_background(conversation_id)
+        ):
+            raise ContextChangedError("Conversation is busy or has unfinished work.")
+
     def _summary_size(
         self, previous: str, messages: list[Message],
         *, target_tokens: int | None = None,
@@ -589,11 +599,18 @@ class ConversationMemoryService:
         progress: MemoryPreparation | None = None,
         *,
         on_summary_submit: Callable[[], None] | None = None,
+        validate_input: Callable[[], None] | None = None,
     ) -> str:
         """Summarize a history range within call limits, shrinking chunks on context rejection."""
+        def validate() -> None:
+            """Recheck source version and caller constraints before and after summary calls."""
+            self._check_version(conversation, version)
+            if validate_input is not None:
+                validate_input()
+
         snapshot = self._pin_policy(
             snapshot, on_summary_submit=on_summary_submit,
-            validate_input=lambda: self._check_version(conversation, version),
+            validate_input=validate,
         )
         history = [
             *history[:start],
@@ -603,7 +620,7 @@ class ConversationMemoryService:
         offset = 0
         target_tokens = snapshot.policy["summary_target_tokens"]
         while start < end:
-            self._check_version(conversation, version)
+            validate()
             self._check_policy(snapshot)
             if work[0] >= self.context_budget.max_summary_calls:
                 raise SummaryUnavailableError(
@@ -627,7 +644,7 @@ class ConversationMemoryService:
                 self._check_policy(snapshot)
                 limit //= 2
                 continue
-            self._check_version(conversation, version)
+            validate()
             self._check_policy(snapshot)
             if not summary or not summary.strip():
                 raise SummaryUnavailableError(
@@ -956,37 +973,6 @@ class ConversationMemoryService:
         snapshot: MemoryPolicySnapshot,
     ) -> None:
         """Summarize eligible completed turns and save memory only if its version still matches."""
-        if (
-            not self.conversation_manager.is_active(conversation)
-            or not self.policy_is_current(snapshot)
-        ):
-            return
-        start_version = conversation.version
-        previous_summary = conversation.memory_summary
-        policy = snapshot.policy
-        trigger = policy["trigger_tokens"]
-        if not trigger:
-            return
-        history = [replace(message) for message in conversation.messages]
-        start = conversation.summarized_message_count
-        if not previous_summary.strip() or not 0 < start <= len(history):
-            previous_summary, start = "", 0
-        builder = self._prompt_builder(conversation.id)
-        instructions, inputs = builder.build(
-            history, "", memory_summary=previous_summary,
-            summarized_message_count=start,
-        )
-        original_estimate = self.context_budget.estimate(instructions, inputs[:-1])
-        if original_estimate <= trigger:
-            return
-        fixed_instructions, fixed_inputs = builder.build([], "")
-        cutoff = self._automatic_cutoff(
-            history, start, policy, conversation.id,
-            self.context_budget.estimate(fixed_instructions, fixed_inputs[:-1]),
-            original_estimate,
-        )
-        if cutoff <= start:
-            return
         submitted = False
         applied = False
 
@@ -998,6 +984,35 @@ class ConversationMemoryService:
                 submitted = True
 
         try:
+            if not self.conversation_manager.is_active(conversation) or not self.policy_is_current(snapshot):
+                return
+            self._check_background_allowed(conversation.id)
+            start_version = conversation.version
+            previous_summary = conversation.memory_summary
+            policy = snapshot.policy
+            trigger = policy["trigger_tokens"]
+            if not trigger:
+                return
+            history = [replace(message) for message in conversation.messages]
+            start = conversation.summarized_message_count
+            if not previous_summary.strip() or not 0 < start <= len(history):
+                previous_summary, start = "", 0
+            builder = self._prompt_builder(conversation.id)
+            instructions, inputs = builder.build(
+                history, "", memory_summary=previous_summary,
+                summarized_message_count=start,
+            )
+            original_estimate = self.context_budget.estimate(instructions, inputs[:-1])
+            if original_estimate <= trigger:
+                return
+            fixed_instructions, fixed_inputs = builder.build([], "")
+            cutoff = self._automatic_cutoff(
+                history, start, policy, conversation.id,
+                self.context_budget.estimate(fixed_instructions, fixed_inputs[:-1]),
+                original_estimate,
+            )
+            if cutoff <= start:
+                return
             summary = await self._summarize_prefix(
                 conversation,
                 start_version,
@@ -1010,6 +1025,7 @@ class ConversationMemoryService:
                 policy["summary_input_limit"],
                 snapshot,
                 on_summary_submit=summary_submitted,
+                validate_input=lambda: self._check_background_allowed(conversation.id),
             )
             if summary:
                 candidate_instructions, candidate_inputs = builder.build(
@@ -1022,6 +1038,7 @@ class ConversationMemoryService:
                     logger.warning("Background conversation summary did not reduce input; retaining existing memory.")
                     return
                 self._check_policy(snapshot)
+                self._check_background_allowed(conversation.id)
                 applied = (
                     self.conversation_manager.update_memory_if_version_matches(
                         conversation,

@@ -27,6 +27,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     stopping: false,
     pausedRun: null,
     approvalRun: null,
+    workContextUnavailable: false,
     resumePreparing: false,
     showConversationUsage: true,
     showResponseUsage: true,
@@ -140,12 +141,19 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   function hasSavedWait() {
-    return Boolean(state.pausedRun || state.approvalRun);
+    return Boolean(state.pausedRun || state.approvalRun || state.workContextUnavailable);
+  }
+
+  function waitMessage() {
+    if (state.workContextUnavailable) return 'Saved work could not be read. Review Storage diagnostics in Settings or start a new conversation.';
+    return state.approvalRun ? 'Review the pending read or discard this run before sending another message.'
+      : 'Resume or discard the paused run before sending another message.';
   }
 
   function updateComposerState() {
     const locked = hasSavedWait() && !state.generating;
-    const modelLocked = state.generating || state.conversationLoading || state.resumePreparing || Boolean(state.approvalRun);
+    const modelLocked = state.generating || state.conversationLoading || state.resumePreparing
+      || Boolean(state.approvalRun || state.workContextUnavailable);
     const optionsLocked = locked || modelLocked;
     const selection = getModelSelection();
     $('#composer-inputs').dataset.locked = String(locked);
@@ -155,9 +163,10 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     prompt.disabled = locked || state.conversationLoading;
     $('#composer-pause-notice').hidden = !locked;
     if (locked) {
-      const message = state.approvalRun ? 'Review the pending read next to Work process to continue.'
+      const message = state.workContextUnavailable ? waitMessage()
+        : state.approvalRun ? 'Review the pending read next to Work process to continue.'
         : `Paused on ${nameInText(state.pausedRun.profile?.name || state.pausedRun.profile?.deployment, 'the saved model')}. Choose a model to resume, or discard this run before sending another message.`;
-      setStatusMessage($('#composer-pause-notice'), message, state.approvalRun ? 'info' : 'paused');
+      setStatusMessage($('#composer-pause-notice'), message, state.workContextUnavailable ? 'warning' : state.approvalRun ? 'info' : 'paused');
     }
     document.querySelectorAll('#model-picker, #work-tools').forEach(details => {
       const disabled = details.id === 'model-picker' ? modelLocked : optionsLocked;
@@ -166,7 +175,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       summary.tabIndex = disabled ? -1 : 0;
       if (disabled) details.open = false;
     });
-    const action = state.generating ? 'stop' : locked && state.pausedRun ? 'resume' : 'send';
+    const action = state.generating ? 'stop' : locked && state.pausedRun && !state.workContextUnavailable ? 'resume' : 'send';
     const labels = { send: 'Send message', stop: 'Stop response', resume: describeResume(state.pausedRun || {}, selection).label };
     const icons = { send: 'arrow-up', stop: 'square', resume: 'play' };
     if (send.dataset.action !== action) {
@@ -176,7 +185,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     }
     send.setAttribute('aria-label', labels[action]);
     send.title = labels[action];
-    send.disabled = state.stopping || state.resumePreparing || (!state.generating && (state.conversationLoading || Boolean(state.approvalRun)))
+    send.disabled = state.stopping || state.resumePreparing
+      || (!state.generating && (state.conversationLoading || Boolean(state.approvalRun || state.workContextUnavailable)))
       || action === 'resume' && (!pausedSource() || state.pausedRun.resume_available === false || !selection.ready || selection.saving || selection.available === false || !selection.profile?.is_configured);
     if (action === 'resume' && send.disabled) send.title = state.resumePreparing || selection.saving ? 'Verifying the model selection...'
       : !selection.ready || selection.available === false || !selection.profile?.is_configured ? 'Choose an available, configured model before resuming.'
@@ -575,9 +585,12 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     state.conversationId = data.id;
     state.conversationVersion = data.version;
     state.conversationLoading = false;
+    state.workContextUnavailable = data.work_context_unavailable === true;
+    const pausedRun = state.workContextUnavailable ? null : data.paused_run;
+    const approvalRun = state.workContextUnavailable ? null : data.approval_run;
     selectModel?.(data.id, data);
-    setPausedRun(data.id, data.paused_run);
-    setApprovalRun(data.id, data.approval_run);
+    setPausedRun(data.id, pausedRun);
+    setApprovalRun(data.id, approvalRun);
     selectWorkspace?.(data.id, { ...data.workspace, available: data.workspace_available,
       work_tools: data.work_tools, effective_work_tools: data.effective_work_tools }, { preserveSelection: preserveScroll });
     const summaryStates = new Map();
@@ -609,7 +622,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       if (summary && summaryStates.has(summaryKey)) summary.el.open = summaryStates.get(summaryKey);
       return { ...message, index, element: view.el };
     });
-    exploration?.show(data.id, messageTargets, data.paused_run, data.approval_run);
+    exploration?.show(data.id, messageTargets, pausedRun, approvalRun);
     updateComposerState();
     renderRequestFeedback();
     updateConversationUsage();
@@ -629,6 +642,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     closeMobileSidebar();
     state.conversationId = null;
     state.conversationLoading = false;
+    state.workContextUnavailable = false;
     selectConversationNotices(null);
     startModelDraft?.();
     setPausedRun(null, null);
@@ -792,7 +806,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
   async function sendMessage(options = {}) {
     if (messageEditor) return toast('Save or cancel your message edit before sending.', 'info');
-    if (hasSavedWait() && !options.resumeRun) return toast(waitMessage(), 'info');
+    if (state.workContextUnavailable || (hasSavedWait() && !options.resumeRun)) return toast(waitMessage(), 'info');
     if (state.conversationLoading) return toast('Wait for the conversation to finish loading.', 'info');
     const text = options.prompt ?? prompt.value.trim();
     if ((!text && !options.approvalDecision) || state.generating) return;
@@ -1235,7 +1249,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     const version = state.conversationVersion;
     const viewVersion = state.conversationLoadVersion;
     const boundary = resumeBoundary(run);
-    const isCurrent = () => !state.generating && !messageEditor && state.conversationId === conversationId
+    const isCurrent = () => !state.generating && !state.workContextUnavailable && !messageEditor && state.conversationId === conversationId
       && state.conversationVersion === version && state.conversationLoadVersion === viewVersion
       && resumeBoundary(state.pausedRun || {}) === boundary;
     if (!isCurrent()) return;
@@ -1279,14 +1293,9 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       regenerateMessageIndex: regenerating ? source.index : undefined, previousReplyCreatedAt });
   }
 
-  function waitMessage() {
-    return state.approvalRun ? 'Review the pending read or discard this run before sending another message.'
-      : 'Resume or discard the paused run before sending another message.';
-  }
-
   async function decideWorkApproval({ conversationId, run, source }, decision) {
     const revision = run.pending_approval?.revision;
-    if (state.generating || state.conversationLoading || messageEditor || state.conversationId !== conversationId
+    if (state.generating || state.conversationLoading || state.workContextUnavailable || messageEditor || state.conversationId !== conversationId
       || state.approvalRun?.id !== run.id || state.approvalRun.pending_approval?.revision !== revision
       || !Number.isSafeInteger(revision) || revision < 1) return;
     await sendMessage({ prompt: source?.content || '', appendUser: false, preserveDraft: true, approvalDecision: decision,

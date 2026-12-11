@@ -98,6 +98,7 @@ export function describeRequestError(payload, fallback = 'Request failed.', stat
     : code === 'provider_context_length_exceeded' ? 'Provider context limit exceeded'
     : code === 'context_recovery_unavailable' ? 'One-time recovery unavailable'
     : code === 'conversation_request_in_progress' ? 'Conversation request in progress'
+    : code === 'work_context_unavailable' ? 'Saved work unavailable'
     : code === 'work_run_paused' ? 'Conversation paused'
     : code === 'work_run_waiting_approval' ? 'Conversation waiting for approval'
     : code === 'approval_unavailable' ? 'Read approval unavailable'
@@ -148,7 +149,7 @@ export function describeRequestError(payload, fallback = 'Request failed.', stat
   const statusAlreadyShown = status === `HTTP ${detail?.http_status}` && details.includes(`Provider HTTP status: ${detail?.http_status}`);
   if (status && !statusAlreadyShown) details.push(status);
   return { title, message: message || localTool?.[1] || fallback, details: details.filter(Boolean),
-    ...(blocked || ['work_run_paused', 'work_run_waiting_approval'].includes(code) || code.startsWith('handoff_') || code.startsWith('approval_') ? { tone: 'warning' } : {}),
+    ...(blocked || ['work_run_paused', 'work_run_waiting_approval', 'work_context_unavailable'].includes(code) || code.startsWith('handoff_') || code.startsWith('approval_') ? { tone: 'warning' } : {}),
     actions: localToolFailure ? ['workspace', 'usage'] : recoveryActions(code),
     ...(code === 'provider_context_length_exceeded' && detail.recovery?.available === true ? { recovery: detail.recovery } : {}) };
 }

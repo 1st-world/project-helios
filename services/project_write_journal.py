@@ -6,6 +6,7 @@ The journal retains verification evidence and digests without storing source or 
 import json
 import sqlite3
 import stat
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -42,7 +43,6 @@ JOURNAL_SCHEMA = (
 _BINDING_FIELDS = ("id", "conversation_id", "run_id", "segment_id", "response_id", "call_id",
                    "execution_revision", "target_key")
 _BINDING_SIZE = len(_BINDING_FIELDS)
-_PUBLISHING_STATES = "('preparing', 'model', 'tools', 'ready')"
 _STATE_COLUMNS = ", ".join((*_BINDING_FIELDS, "status", "created_at", "checked_at", "reason"))
 LEGACY_JOURNAL_COLUMNS = f"{_STATE_COLUMNS}, evidence, evidence_sha256"
 JOURNAL_COLUMNS = f"{_STATE_COLUMNS}, acknowledged_at, acknowledged_target_ref, evidence, evidence_sha256"
@@ -195,9 +195,10 @@ class ProjectWriteAttempt:
 class ProjectWriteJournal:
     """Use the owning work database for atomic claims and durable recovery evidence."""
 
-    def __init__(self, connection: sqlite3.Connection) -> None:
+    def __init__(self, connection: sqlite3.Connection, may_publish: Callable[[str], bool]) -> None:
         """Share the run store transaction for approval and write reservation."""
         self.connection = connection
+        self._may_publish = may_publish
 
     @staticmethod
     def migrate_legacy_rows(connection: sqlite3.Connection) -> None:
@@ -322,17 +323,13 @@ class ProjectWriteJournal:
 
     def unfinished(self) -> list[str]:
         """List recoverable attempts whose run can no longer be publishing a file."""
-        return [identity for (identity,) in self.connection.execute(
-            f"SELECT id FROM work_project_writes WHERE {_UNRESOLVED} "
-            "AND NOT EXISTS (SELECT 1 FROM work_runs WHERE id=work_project_writes.run_id "
-            f"AND status IN {_PUBLISHING_STATES}) ORDER BY rowid",
-        )]
+        return [identity for identity, run_id in self.connection.execute(
+            f"SELECT id, run_id FROM work_project_writes WHERE {_UNRESOLVED} ORDER BY rowid",
+        ) if not self._may_publish(run_id)]
 
     def has_live_run(self, attempt: ProjectWriteAttempt) -> bool:
         """Check whether the run may still be publishing this attempt."""
-        return self.connection.execute(
-            f"SELECT 1 FROM work_runs WHERE id=? AND status IN {_PUBLISHING_STATES}", (attempt.run_id,),
-        ).fetchone() is not None
+        return self._may_publish(attempt.run_id)
 
     def settle(
         self, attempt: ProjectWriteAttempt, outcome: WriteOutcome, reason: str, *, recovery: bool = False,

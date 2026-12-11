@@ -34,7 +34,7 @@ from services.token_estimator import VocabularyDownloadProgress, use_tokenizer_p
 from services.usage_service import UsageService
 from services.usage_store_calls import CallUsageStore
 from services.usage_store_summaries import SummaryUsageStore
-from services.work_run_store import WorkRunStore
+from services.work_run_store import WorkContextUnavailableError, WorkRunStore
 from services.workspace_service import WorkspaceService
 
 logger = logging.getLogger(__name__)
@@ -129,8 +129,18 @@ class AppRuntime:
             self.context_budget, memory_generation_enabled=policy.memory_generation_enabled,
             memory_use_saved_summaries=policy.memory_use_saved_summaries,
             memory_background_enabled=policy.memory_background_enabled,
+            can_compact_background=self.can_compact_background,
         )
         self.templates = Jinja2Templates(directory=settings.templates_root)
+
+    def can_compact_background(self, conversation_id: str) -> bool:
+        """Allow background compaction only while no request operation or unfinished work run exists."""
+        if self.context_recovery.is_busy(conversation_id):
+            return False
+        try:
+            return self.work_run_store.unfinished_status(conversation_id) is None
+        except WorkContextUnavailableError:
+            return False
 
     def default_profile_id(self) -> str | None:
         """Use the current default when a conversation is created."""
@@ -159,24 +169,34 @@ class AppRuntime:
                 logger.exception("Could not import historical conversation usage")
 
     async def expire_paused_runs(self) -> None:
-        """Release dormant work payloads at their exact deadline without periodic polling."""
+        """Wait for a checkpoint deadline or change notification and retry storage failures."""
         failures = 0
+        consecutive_due = 0
         while True:
             self.pause_deadline_changed.clear()
             try:
                 self.work_run_store.prune_paused()
                 deadline = self.work_run_store.next_pause_expiry()
                 failures = 0
-            except (sqlite3.Error, OSError):
+            except (sqlite3.Error, OSError, WorkContextUnavailableError):
                 failures += 1
-                logger.warning("Work checkpoint expiry was deferred because storage is unavailable.")
+                consecutive_due = 0
+                logger.warning("Work checkpoint expiry was deferred because storage is unavailable or damaged.")
                 deadline = datetime.now(timezone.utc).timestamp() + min(2 ** min(failures, 6), 60)
             if deadline is None:
+                consecutive_due = 0
                 await self.pause_deadline_changed.wait()
             else:
-                delay = max(0, deadline - datetime.now(timezone.utc).timestamp())
+                delay = max(0.0, deadline - datetime.now(timezone.utc).timestamp())
+                if delay == 0:
+                    consecutive_due += 1
+                    if consecutive_due > 1:
+                        delay = min(2 ** min(consecutive_due - 1, 6), 60)
+                else:
+                    consecutive_due = 0
                 try:
                     await asyncio.wait_for(self.pause_deadline_changed.wait(), timeout=delay)
+                    consecutive_due = 0
                 except asyncio.TimeoutError:
                     pass
 

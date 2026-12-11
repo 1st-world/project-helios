@@ -14,7 +14,10 @@ from typing import TypeGuard
 from models.attachment import ATTACHMENT_SOURCES
 from models.conversation import Conversation
 from services.json_storage import decode_storage_json
-from services.work_run_store import ACTIVE_STATES, DORMANT_DEADLINES, DORMANT_STATES, TERMINAL_STATES, WorkRunStore
+from services.work_run_store import (
+    ACTIVE_STATES, DORMANT_DEADLINES, DORMANT_STATES, WorkContextUnavailableError, WorkRunStore,
+    work_metadata_query,
+)
 
 
 CONVERSATIONS = "conversation"
@@ -250,17 +253,15 @@ def read_work(db: sqlite3.Connection | None) -> WorkReferences:
     tables = _tables(db)
     segmented = "work_execution_segments" in tables
     now = datetime.now(timezone.utc)
-    for identity, owner, status, raw in db.execute("SELECT id, conversation_id, status, data FROM work_runs"):
+    for identity, owner, status, raw, has_checkpoint, _ in db.execute(work_metadata_query(tables)):
         result.runs[identity] = None
         try:
-            run = _document(raw)
-            if (not _identifier(identity) or not _identifier(owner) or not isinstance(status, str)
-                    or status not in ACTIVE_STATES | TERMINAL_STATES | DORMANT_STATES
-                    or (run.get("id"), run.get("conversation_id"), run.get("status")) != (identity, owner, status)):
+            if not _identifier(identity) or not _identifier(owner):
                 raise ValueError("Work row identity or state is inconsistent.")
-        except (TypeError, ValueError, RecursionError):
+            run = WorkRunStore.decode_run(identity, owner, status, raw, has_checkpoint=bool(has_checkpoint))
+        except (ValueError, WorkContextUnavailableError):
             result.findings.add(Finding(WORK_RUNS, "invalid_data", "invalid_work_record",
-                                        "A work record disagrees with its stored identity, owner, or state."))
+                                        "A work record has invalid metadata or disagrees with its stored identity, owner, or state."))
             continue
         result.runs[identity] = Run(owner, status)
         if segmented:

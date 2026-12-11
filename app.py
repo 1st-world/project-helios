@@ -1179,8 +1179,11 @@ async def get_conversation(conversation_id: str):
     data = conversation.to_dict()
     data.update(selection)
     data["effective_work_tools"] = effective_saved_work_tools(conversation.work_tools)
-    data["paused_run"] = paused_work_metadata(conversation)
-    data["approval_run"] = approval_work_metadata(conversation)
+    try:
+        data.update(paused_run=paused_work_metadata(conversation), approval_run=approval_work_metadata(conversation))
+    except WorkContextUnavailableError:
+        logger.warning("Could not load saved work for conversation (conversation_id=%s)", conversation_id)
+        data.update(paused_run=None, approval_run=None, work_context_unavailable=True)
     for message in data["messages"]:
         if message["role"] != "assistant" or not message.get("run_id"):
             continue
@@ -1313,10 +1316,20 @@ def close_work_boundary(operation, conversation, event: dict) -> None:
     event["run"] = store.public_metadata(run, messages=conversation.messages)
 
 
+def read_work_wait(conversation_id: str) -> dict | None:
+    """Report unreadable unfinished work as a conflict without dropping its protection."""
+    try:
+        return current_runtime().work_run_store.dormant_run(conversation_id)
+    except WorkContextUnavailableError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "work_context_unavailable", "message": str(exc)},
+        ) from exc
+
+
 def require_resolved_work_wait(conversation_id: str) -> None:
     """Protect a saved continuation from a competing turn or branch edit."""
-    runtime = current_runtime()
-    run = runtime.work_run_store.dormant_run(conversation_id)
+    run = read_work_wait(conversation_id)
     if run is None:
         return
     waiting = run["status"] == "waiting_approval"
@@ -1633,9 +1646,12 @@ async def continue_work_run(
     approval = payload if isinstance(payload, WorkRunApprovalRequest) else None
     approved_read = None
     try:
-        run = require_work_run(payload.conversation_id, run_id)
         conversation = runtime.conversation_manager.get(payload.conversation_id)
+        if conversation is None:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
         store = runtime.work_run_store
+        read_work_wait(conversation.id)
+        run = require_work_run(conversation.id, run_id)
         strict_reads = project_reads_require_approval(run)
         approval_call = None
         if approval is not None:
@@ -1823,7 +1839,23 @@ async def continue_work_run(
                 nonlocal current_assessment
                 current_assessment = assessment
 
+            def failure_packet(error: dict) -> str:
+                """Send the continuation error even when optional saved work details cannot be read."""
+                event = {"type": "error", **error, "run_id": run_id, "run_status": "unavailable", "run_usage": None}
+                try:
+                    current = store.get(run_id, conversation.id)
+                    event["run_status"] = current["status"]
+                    event["run"] = store.public_metadata(current, messages=conversation.messages)
+                except Exception as exc:
+                    logger.warning("Could not read continuation status (error_type=%s)", type(exc).__name__)
+                try:
+                    event["run_usage"] = store.usage(run_id, runtime.call_usage_store)
+                except Exception as exc:
+                    logger.warning("Could not read continuation usage (error_type=%s)", type(exc).__name__)
+                return f"data: {json.dumps(event)}\n\n"
+
             try:
+                read_work_wait(conversation.id)
                 authority()
                 target_selection()
                 try:
@@ -1915,28 +1947,40 @@ async def continue_work_run(
                 )
                 error = (exc.detail() if isinstance(exc, (ProviderFailure, WorkspaceEvidenceChanged))
                          else {"code": code, "message": str(exc)})
-                current = runtime.work_run_store.get(run_id)
-                same_boundary = all(current.get(key) == run.get(key) for key in (
-                    "execution_segment_id", "execution_revision", "checkpoint_revision",
-                ))
-                if ((owns_claim(current) and current["status"] in ACTIVE_STATES)
-                        or (not claimed and same_boundary
-                            and isinstance(exc, ContextChangedError) and current["status"] == "paused")):
-                    runtime.work_run_store.finish(run_id, "stopped" if isinstance(exc, (ContextChangedError, ContextBudgetExceeded)) else "failed", reason=code)
-                if approval is None or (claimed and owns_claim(current)):
-                    runtime.work_run_store.record_failure(run_id, error)
-                yield f"data: {json.dumps({'type': 'error', **error, 'run_id': run_id, 'run_status': runtime.work_run_store.get(run_id)['status'], 'run_usage': runtime.work_run_store.usage(run_id, runtime.call_usage_store), 'run': runtime.work_run_store.public_metadata(runtime.work_run_store.get(run_id), messages=conversation.messages)})}\n\n"
+                try:
+                    current = store.get(run_id, conversation.id)
+                    same_boundary = all(current.get(key) == run.get(key) for key in (
+                        "execution_segment_id", "execution_revision", "checkpoint_revision",
+                    ))
+                    owned = owns_claim(current)
+                    stop_saved_pause = (
+                        not claimed and same_boundary and isinstance(exc, ContextChangedError)
+                        and current["status"] == "paused"
+                    )
+                    if (owned and current["status"] in ACTIVE_STATES) or stop_saved_pause:
+                        status = "stopped" if isinstance(exc, (ContextChangedError, ContextBudgetExceeded)) else "failed"
+                        store.finish(run_id, status, reason=code)
+                    if owned or stop_saved_pause:
+                        store.record_failure(run_id, error)
+                except Exception as storage_error:
+                    logger.warning("Could not retain continuation outcome (error_type=%s)", type(storage_error).__name__)
+                yield failure_packet(error)
             except HTTPException as exc:
                 detail = exc.detail if isinstance(exc.detail, dict) else {
                     "code": "handoff_conflict", "message": str(exc.detail),
                 }
-                yield f"data: {json.dumps({'type': 'error', **detail, 'run_id': run_id, 'run_status': runtime.work_run_store.get(run_id)['status']})}\n\n"
+                yield failure_packet(detail)
             except Exception as exc:
                 logger.error("Resumed work failed (error_type=%s)", type(exc).__name__)
-                current = runtime.work_run_store.get(run_id)
-                if owns_claim(current) and current["status"] in ACTIVE_STATES:
-                    runtime.work_run_store.finish(run_id, "failed", reason="request_failed")
-                yield f"data: {json.dumps({'type': 'error', 'code': 'request_failed', 'message': 'Saved work could not finish. Recorded usage is retained.', 'run_id': run_id, 'run_status': runtime.work_run_store.get(run_id)['status']})}\n\n"
+                try:
+                    current = store.get(run_id, conversation.id)
+                    if owns_claim(current) and current["status"] in ACTIVE_STATES:
+                        store.finish(run_id, "failed", reason="request_failed")
+                except Exception as storage_error:
+                    logger.warning("Could not finalize resumed work (error_type=%s)", type(storage_error).__name__)
+                yield failure_packet({
+                    "code": "request_failed", "message": "Saved work could not finish. Recorded usage is retained.",
+                })
             finally:
                 try:
                     current = runtime.work_run_store.get(run_id)
@@ -1996,14 +2040,19 @@ async def work_history(conversation_id: str, before: int | None = None):
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except WorkContextUnavailableError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     adopted = {
         message.run_id for message in conversation.messages if message.run_id
     }
     for run in page["runs"]:
         run["adopted"] = run["id"] in adopted
         run["usage"] = runtime.work_run_store.usage(run["id"], runtime.call_usage_store)
-    page["paused_run"] = paused_work_metadata(conversation)
-    page["approval_run"] = approval_work_metadata(conversation)
+    try:
+        page["paused_run"] = paused_work_metadata(conversation)
+        page["approval_run"] = approval_work_metadata(conversation)
+    except WorkContextUnavailableError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return page
 
 
@@ -2160,7 +2209,7 @@ def remove_saved_conversation(conversation_id: str, *, reviewed_revision: str | 
     runtime.context_recovery.forget_conversation(conversation_id)
     try:
         runtime.work_run_store.forget_conversation(conversation_id)
-    except sqlite3.Error:
+    except (sqlite3.Error, WorkContextUnavailableError):
         logger.exception("Could not release work checkpoints after deleting conversation: %s", conversation_id)
     return candidates
 
@@ -3104,7 +3153,7 @@ def conversation_cleanup_blocker(conversation_id: str) -> str | None:
         return "memory_update_in_progress"
     try:
         status = runtime.work_run_store.unfinished_status(conversation_id)
-    except sqlite3.Error:
+    except (sqlite3.Error, WorkContextUnavailableError):
         return "work_status_unavailable"
     if status in DORMANT_STATES:
         return f"work_run_{status}"
@@ -3498,7 +3547,10 @@ async def estimate_saved_context(payload: ContextEstimateRequest, request: Reque
     profile = runtime.profile_service.get_profile(payload.profile_id)
     if profile is None:
         raise HTTPException(status_code=404, detail="Profile not found.")
-    paused = runtime.work_run_store.paused_run(conversation.id) if conversation else None
+    try:
+        paused = runtime.work_run_store.paused_run(conversation.id) if conversation else None
+    except WorkContextUnavailableError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if payload.paused_run_id is not None and (not paused or paused["id"] != payload.paused_run_id):
         raise HTTPException(status_code=409, detail="The paused checkpoint changed. Reopen the conversation.")
     if paused:
@@ -3566,12 +3618,17 @@ async def estimate_saved_context(payload: ContextEstimateRequest, request: Reque
     except AttachmentError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
     require_workspace_revision(payload.workspace_revision, payload.workspace_session_id, live_workspace)
+    try:
+        paused_changed = (
+            conversation is not None and runtime.work_run_store.paused_run(conversation.id) is not None
+        )
+    except WorkContextUnavailableError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if (
         resolve_workspace(payload.conversation_id, payload.workspace_session_id) is not live_workspace
         or runtime.conversation_workspaces.work_tools(live_workspace) != choice
-        or (conversation is not None and (
-            conversation.version != version or runtime.work_run_store.paused_run(conversation.id) is not None
-        ))
+        or (conversation is not None and conversation.version != version)
+        or paused_changed
         or runtime.profile_service.get_profile(payload.profile_id) != profile
         or runtime.memory_service is not memory
     ):

@@ -4,6 +4,7 @@ Run content is durable application data, separate from the content-free usage le
 """
 
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -42,6 +43,31 @@ TERMINAL_STATES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
 DORMANT_DEADLINES = {"paused": "pause_expires_at", "waiting_approval": "approval_expires_at"}
 DORMANT_STATES = frozenset(DORMANT_DEADLINES)
 PAUSE_RETENTION = timedelta(hours=24)
+_TERMINAL_STATUS_SQL = ", ".join(f"'{status}'" for status in sorted(TERMINAL_STATES))
+
+logger = logging.getLogger(__name__)
+
+
+def work_metadata_query(tables: set[str] | None = None, *, include_inline: bool = True) -> str:
+    """Read run identity and check whether a terminal row still retains private input."""
+    checkpoint_tables = ("work_resume_contexts", "work_segment_contexts")
+    evidence = [
+        f"EXISTS (SELECT 1 FROM {table} WHERE run_id=work_runs.id)"
+        for table in checkpoint_tables if tables is None or table in tables
+    ]
+    if include_inline:
+        evidence.append(
+            "CASE WHEN json_valid(data) THEN json_type(data, '$.snapshot.resume_context') IS 'object' ELSE 0 END"
+        )
+    return (f"SELECT id, conversation_id, status, data, CASE WHEN status IN ({_TERMINAL_STATUS_SQL}) "
+            f"THEN ({' OR '.join(evidence) or '0'}) ELSE 0 END AS has_checkpoint, "
+            "rowid AS storage_order FROM work_runs")
+
+
+_WORK_PROTECTION_QUERY = (
+    f"SELECT *, (status NOT IN ({_TERMINAL_STATUS_SQL}) OR has_checkpoint) AS protected "
+    f"FROM ({work_metadata_query()})"
+)
 
 
 class WorkContextUnavailableError(ContextChangedError):
@@ -111,6 +137,7 @@ class WorkRunStore:
         self.on_pause_changed: Callable[[], None] | None = None
         self._attachment_lock = RLock()
         self._attachment_owners: dict[str, set[str]] = {}
+        self._unverified_attachment_owners: set[str] = set()
         self._active_segments: dict[str, float] = {}
         try:
             self.connection.execute("PRAGMA foreign_keys = ON")
@@ -168,12 +195,12 @@ class WorkRunStore:
                     "INSERT OR IGNORE INTO work_metadata VALUES (?, ?)",
                     ("schema_version", WORK_RUN_SCHEMA_VERSION),
                 )
-                self._migrate_resume_contexts()
                 schema_version = self.connection.execute(
                     "SELECT value FROM work_metadata WHERE key='schema_version'",
                 ).fetchone()[0]
                 if schema_version not in OLDER_WORK_RUN_SCHEMAS | {WORK_RUN_SCHEMA_VERSION}:
                     raise ValueError("Unsupported work run schema.")
+                self._migrate_resume_contexts(legacy_schema=schema_version in OLDER_WORK_RUN_SCHEMAS)
                 if schema_version == "0.1":
                     self._migrate_execution_segments()
                 else:
@@ -189,10 +216,17 @@ class WorkRunStore:
                     "SELECT id FROM work_runs WHERE status IN "
                     "('preparing', 'model', 'tools', 'ready')"
                 ).fetchall():
+                    try:
+                        self._read_run(run_id)
+                    except WorkContextUnavailableError:
+                        continue
                     self._stop(run_id, "interrupted", "process_exit")
             for (run_id,) in self.connection.execute("SELECT id FROM work_runs").fetchall():
-                self._index_attachments(self.get(run_id))
-            self.write_journal = ProjectWriteJournal(self.connection)
+                try:
+                    self._index_attachments(self.get(run_id))
+                except WorkContextUnavailableError:
+                    logger.warning("Preserved damaged work metadata during startup (run_id=%s)", run_id)
+            self.write_journal = ProjectWriteJournal(self.connection, self._may_publish)
         except Exception:
             self.connection.rollback()
             self.connection.close()
@@ -275,10 +309,20 @@ class WorkRunStore:
     def execution_segments(self, run_id: str) -> list[dict]:
         """Read ordered policy ownership without loading private resume or provider payloads."""
         self.get(run_id)
-        return [json.loads(raw) for (raw,) in self.connection.execute(
-            "SELECT data FROM work_execution_segments WHERE run_id=? ORDER BY position",
+        return self._read_execution_segments(run_id)
+
+    def _read_execution_segments(self, run_id: str) -> list[dict]:
+        """Read execution segments for a run whose metadata was already checked."""
+        segments = []
+        for segment_id, raw in self.connection.execute(
+            "SELECT id, data FROM work_execution_segments WHERE run_id=? ORDER BY position",
             (run_id,),
-        )]
+        ):
+            segment = json.loads(raw)
+            if not isinstance(segment, dict) or segment.get("id") != segment_id:
+                raise WorkContextUnavailableError("The saved model execution segment is unavailable.")
+            segments.append(segment)
+        return segments
 
     def current_segment(self, run_id: str) -> dict:
         """Read the claimed model policy without expanding its private prepared input."""
@@ -375,17 +419,25 @@ class WorkRunStore:
             raise WorkContextUnavailableError("The saved model execution segment is unavailable.")
         return identity
 
-    def _migrate_resume_contexts(self) -> None:
-        """Move earlier inline checkpoints without loading normal run metadata repeatedly."""
+    def _migrate_resume_contexts(self, *, legacy_schema: bool) -> None:
+        """Move old inline input and retire inline-only checkpoints on legacy terminal rows."""
         rows = self.connection.execute(
-            "SELECT id, data FROM work_runs "
-            "WHERE json_type(data, '$.snapshot.resume_context') IS NOT NULL",
+            f"SELECT * FROM ({work_metadata_query(include_inline=False)}) "
+            "WHERE CASE WHEN json_valid(data) "
+            "THEN json_type(data, '$.snapshot.resume_context') IS NOT NULL ELSE 0 END",
         ).fetchall()
-        for run_id, raw in rows:
-            run = json.loads(raw)
+        for run_id, owner, status, raw, has_separate_checkpoint, _ in rows:
+            if status in TERMINAL_STATES and not legacy_schema:
+                continue
+            try:
+                run = self.decode_run(run_id, owner, status, raw, has_checkpoint=bool(has_separate_checkpoint))
+            except WorkContextUnavailableError:
+                continue
             snapshot = run.get("snapshot", {})
             context = snapshot.pop("resume_context", None)
-            if isinstance(context, dict) and run["status"] in ACTIVE_STATES | DORMANT_STATES:
+            if status in TERMINAL_STATES:
+                self._clear_checkpoint_metadata(run)
+            elif isinstance(context, dict):
                 self.connection.execute(
                     "INSERT OR IGNORE INTO work_resume_contexts VALUES (?, ?)",
                     (run_id, _json(context)),
@@ -394,8 +446,6 @@ class WorkRunStore:
                     has_resume_context=True,
                     resume_attachment_sources=context.get("attachment_sources") or [],
                 )
-            elif run["status"] in TERMINAL_STATES:
-                self._clear_checkpoint(run)
             self.connection.execute(
                 "UPDATE work_runs SET data=? WHERE id=?", (_json(run), run_id),
             )
@@ -461,31 +511,83 @@ class WorkRunStore:
         self, run_id: str, conversation_id: str | None = None,
     ) -> tuple[dict, str]:
         """Read the run and its stored JSON without triggering expiry."""
-        row = self.connection.execute(
-            "SELECT data FROM work_runs WHERE id=?", (run_id,),
-        ).fetchone()
+        row = self.connection.execute(f"{_WORK_PROTECTION_QUERY} WHERE id=?", (run_id,)).fetchone()
         if row is None:
             raise WorkContextUnavailableError(
                 "Saved work context is missing. Restore its data or start a new conversation to explore again."
             )
-        data = json.loads(row[0])
-        if conversation_id is not None and data["conversation_id"] != conversation_id:
+        if conversation_id is not None and row[1] != conversation_id:
+            raise WorkContextUnavailableError("Work context belongs to another conversation.")
+        return self._decode_saved_run(row), row[3]
+
+    def _decode_saved_run(self, row: tuple) -> dict:
+        """Keep attachment copies protected when an unresolved run cannot be decoded."""
+        run_id, owner, status, raw, has_checkpoint, _, protected = row
+        try:
+            return self.decode_run(run_id, owner, status, raw, has_checkpoint=bool(has_checkpoint))
+        except WorkContextUnavailableError:
+            if protected:
+                with self._attachment_lock:
+                    self._unverified_attachment_owners.add(run_id)
+            raise
+
+    def _may_publish(self, run_id: str) -> bool:
+        """Keep write recovery from releasing a live or unreadable unfinished publisher."""
+        row = self.connection.execute(f"{_WORK_PROTECTION_QUERY} WHERE id=?", (run_id,)).fetchone()
+        if row is None:
+            return False
+        try:
+            return self._decode_saved_run(row)["status"] in ACTIVE_STATES
+        except WorkContextUnavailableError:
+            return bool(row[-1])
+
+    @staticmethod
+    def decode_run(run_id: str, conversation_id: str, status: str, raw: str, *, has_checkpoint: bool = False) -> dict:
+        """Validate saved metadata against the row that owns its state and private input."""
+        try:
+            data = decode_storage_json(raw)
+            if (not isinstance(data, dict) or data.get("id") != run_id
+                    or data.get("conversation_id") != conversation_id or data.get("status") != status
+                    or status not in ACTIVE_STATES | DORMANT_STATES | TERMINAL_STATES):
+                raise ValueError
+            if has_checkpoint and status in TERMINAL_STATES:
+                raise ValueError
+            snapshot = data.get("snapshot", {})
+            if not isinstance(snapshot, dict):
+                raise ValueError
+            sources = snapshot.get("resume_attachment_sources")
+            if sources is not None and not isinstance(sources, list):
+                raise ValueError
+            segment_id = data.get("execution_segment_id")
+            if segment_id is not None and not isinstance(segment_id, str):
+                raise ValueError
+            review_revision = data.get("action_review_revision")
+            if review_revision is not None and (type(review_revision) is not int or not 1 <= review_revision < 2 ** 63):
+                raise ValueError
+            if status in DORMANT_STATES and WorkRunStore._dormant_deadline(data) is None:
+                raise ValueError
+        except (TypeError, ValueError, RecursionError, OverflowError):
             raise WorkContextUnavailableError(
-                "Work context belongs to another conversation."
-            )
-        return data, row[0]
+                "Saved work context is damaged. Restore its data or start a new conversation to explore again."
+            ) from None
+        return data
+
+    @staticmethod
+    def _dormant_deadline(run: dict) -> datetime | None:
+        """Return a verified, timezone-aware checkpoint deadline."""
+        try:
+            deadline = datetime.fromisoformat(run.get(DORMANT_DEADLINES[run["status"]]))
+            return deadline if deadline.tzinfo is not None else None
+        except (TypeError, ValueError):
+            return None
 
     @staticmethod
     def _dormant_expired(run: dict, now: datetime) -> bool:
         """Check a dormant run's stored deadline without changing its state."""
-        deadline_field = DORMANT_DEADLINES.get(run["status"])
-        if deadline_field is None:
+        if run["status"] not in DORMANT_STATES:
             return False
-        try:
-            expires = datetime.fromisoformat(run.get(deadline_field))
-            return expires.tzinfo is None or expires <= now
-        except (TypeError, ValueError):
-            return True
+        deadline = WorkRunStore._dormant_deadline(run)
+        return deadline is not None and deadline <= now
 
     def get(self, run_id: str, conversation_id: str | None = None) -> dict:
         """Read one run and finalize expired checkpoints."""
@@ -630,6 +732,7 @@ class WorkRunStore:
         if run["status"] not in ACTIVE_STATES:
             self._active_segments.pop(run["id"], None)
         with self._attachment_lock:
+            self._unverified_attachment_owners.discard(run["id"])
             if identities:
                 self._attachment_owners[run["id"]] = identities
             else:
@@ -641,36 +744,49 @@ class WorkRunStore:
             return set().union(*self._attachment_owners.values())
 
     def attachment_is_referenced(self, identity: str) -> bool:
-        """Check upload ownership using the worker-safe committed reference index."""
+        """Protect copies while any unfinished checkpoint's references cannot be verified."""
         with self._attachment_lock:
-            return any(identity in identities for identities in self._attachment_owners.values())
+            return bool(self._unverified_attachment_owners) or any(
+                identity in identities for identities in self._attachment_owners.values()
+            )
 
     def next_pause_expiry(self) -> float | None:
         """Return the earliest pause or approval deadline for the main-loop scheduler."""
-        values = []
-        for (raw,) in self.connection.execute(
-            "SELECT json_extract(data, CASE status WHEN 'paused' THEN '$.pause_expires_at' "
-            "ELSE '$.approval_expires_at' END) FROM work_runs WHERE status IN ('paused', 'waiting_approval')",
+        now = datetime.now(timezone.utc)
+        earliest = None
+        for row in self.connection.execute(
+            f"{_WORK_PROTECTION_QUERY} WHERE status IN ('paused', 'waiting_approval')",
         ):
             try:
-                value = datetime.fromisoformat(raw)
-                if value.tzinfo is not None:
-                    values.append(value.timestamp())
-                else:
-                    return datetime.now(timezone.utc).timestamp()
-            except (KeyError, TypeError, ValueError):
-                return datetime.now(timezone.utc).timestamp()
-        return min(values) if values else None
+                run = self._decode_saved_run(row)
+            except WorkContextUnavailableError:
+                continue
+            deadline = self._dormant_deadline(run)
+            if deadline is None:
+                continue
+            if deadline <= now:
+                return now.timestamp()
+            if earliest is None or deadline < earliest:
+                earliest = deadline
+        return earliest.timestamp() if earliest is not None else None
 
     def prune_paused(self) -> set[str]:
         """Expire due dormant runs on the owning thread and report released upload owners."""
         released = set()
-        for (run_id,) in self.connection.execute(
-            "SELECT id FROM work_runs WHERE status IN ('paused', 'waiting_approval')",
-        ).fetchall():
-            with self._attachment_lock:
-                before = self._attachment_owners.get(run_id, set()).copy()
-            if self.get(run_id)["status"] not in DORMANT_STATES:
+        for row in self._protected_rows():
+            try:
+                run = self._decode_saved_run(row)
+                if run["status"] not in DORMANT_STATES:
+                    continue
+                run_id = run["id"]
+                with self._attachment_lock:
+                    before = self._attachment_owners.get(run_id, set()).copy()
+                run = self.get(run_id)
+            except WorkContextUnavailableError:
+                logger.warning("Skipped damaged unfinished work during expiry (run_id=%s)", row[0])
+                continue
+            self._index_attachments(run)
+            if run["status"] not in DORMANT_STATES:
                 released.update(before)
         return released
 
@@ -701,14 +817,17 @@ class WorkRunStore:
 
     def active_elapsed(self, run_id: str) -> float:
         """Return accumulated execution time while excluding completed paused intervals."""
-        run = self.get(run_id)
+        return self._active_elapsed(self.get(run_id))
+
+    def _active_elapsed(self, run: dict) -> float:
+        """Calculate elapsed time from an already loaded run."""
         elapsed = run.get("active_elapsed_seconds", 0.0)
         if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0:
             elapsed = 0.0
         if run["status"] not in ACTIVE_STATES:
             return float(elapsed)
-        if run_id in self._active_segments:
-            return float(elapsed + max(0.0, monotonic() - self._active_segments[run_id]))
+        if run["id"] in self._active_segments:
+            return float(elapsed + max(0.0, monotonic() - self._active_segments[run["id"]]))
         started = run.get("active_started_at")
         if started is None and "active_started_at" not in run:
             started = run.get("started_at") if run["status"] in ACTIVE_STATES else None
@@ -1254,10 +1373,21 @@ class WorkRunStore:
         self._notify_pause_changed()
 
     def pending_approval_call(self, run: dict) -> dict | None:
-        """Return the pending call for the read approval API."""
-        if not self.approval_matches(run) or "change_review" in run["pending_approval"]:
+        """Return the pending read, distinguishing an unreadable action from no pending read."""
+        if run["status"] != "waiting_approval":
             return None
-        return self._next_approval_call(run)
+        if self.approval_matches(run):
+            if "change_review" in run["pending_approval"]:
+                return None
+            try:
+                call = self._next_approval_call(run)
+                if call is not None and isinstance(call.get("name"), str) and isinstance(call.get("parsed_arguments"), dict):
+                    return call
+            except (KeyError, TypeError, ValueError, RecursionError):
+                pass
+        if self.get(run["id"], run["conversation_id"]) != run:
+            return None
+        raise WorkContextUnavailableError("The saved approval action could not be verified.")
 
     def _next_approval_call(self, run: dict) -> dict | None:
         """Match the recorded approval to the first unclaimed call in the current segment."""
@@ -1675,14 +1805,14 @@ class WorkRunStore:
                 or (before is not None and not 1 <= before < 2 ** 63)):
             raise ValueError("Invalid work history page.")
         rows = self.connection.execute(
-            "SELECT rowid, data FROM work_runs WHERE conversation_id=? "
+            "SELECT rowid, id FROM work_runs WHERE conversation_id=? "
             "AND (? IS NULL OR rowid < ?) ORDER BY rowid DESC LIMIT ?",
             (conversation_id, before, before, limit + 1),
         ).fetchall()
         return {
             "runs": [
-                self.public_metadata(json.loads(raw), messages=messages)
-                for _, raw in rows[:limit]
+                self._public_metadata(self.get(run_id, conversation_id), messages=messages)
+                for _, run_id in rows[:limit]
             ],
             "next_before": rows[limit - 1][0] if len(rows) > limit else None,
         }
@@ -1691,9 +1821,16 @@ class WorkRunStore:
         self, run: dict, *, messages: list[Message] | None = None,
     ) -> dict:
         """Project display metadata while omitting the host root and internal policies."""
-        run = self.get(run["id"])
+        return self._public_metadata(self.get(run["id"]), messages=messages)
+
+    def _public_metadata(self, run: dict, *, messages: list[Message] | None) -> dict:
+        """Project one validated run without reloading its metadata."""
         snapshot = run.get("snapshot", {})
-        profile = self.current_segment(run["id"]).get("profile", {})
+        segments = self._public_segments(run["id"])
+        current = next((segment for segment in segments
+                        if segment["id"] == run.get("execution_segment_id")), None)
+        if current is None:
+            raise WorkContextUnavailableError("The saved model execution segment is unavailable.")
         proposal = self.connection.execute(
             "SELECT revision FROM work_project_proposals WHERE run_id=? AND published_at IS NOT NULL",
             (run["id"],),
@@ -1732,7 +1869,7 @@ class WorkRunStore:
             )},
             "checkpoint_revision": run.get("checkpoint_revision", 0),
             **pending,
-            "active_elapsed_seconds": self.active_elapsed(run["id"]),
+            "active_elapsed_seconds": self._active_elapsed(run),
             "pause_available": (
                 run["status"] in {"preparing", "model", "tools"}
                 and snapshot.get("has_resume_context") is True
@@ -1742,12 +1879,10 @@ class WorkRunStore:
                 and self._checkpoint_matches(run)
             ),
             "workspace_name": _workspace_name(run),
-            "has_tool_activity": self.has_tool_activity(run["id"]),
+            "has_tool_activity": self._has_tool_activity(run["id"]),
             "has_approval_activity": type(approval_revision) is int and approval_revision > 0,
-            "profile": {
-                key: profile.get(key) for key in ("id", "name", "deployment")
-            },
-            "execution_segments": self._public_segments(run["id"]),
+            "profile": current["profile"],
+            "execution_segments": segments,
             **({"proposal_revision": proposal_revision} if proposal_revision is not None else {}),
             "goals": snapshot.get("goals", {}),
             "failure": WorkRunStore.failure_details(run.get("failure")),
@@ -1756,17 +1891,21 @@ class WorkRunStore:
 
     def _public_segments(self, run_id: str) -> list[dict]:
         """Expose model ownership and transition timing without policies or private input."""
+        calls = dict(self.connection.execute(
+            "SELECT segment_id, COUNT(*) FROM model_steps WHERE run_id=? GROUP BY segment_id",
+            (run_id,),
+        ))
         return [{
             **{key: segment.get(key) for key in (
                 "id", "position", "kind", "started_at", "committed_at",
                 "finished_at", "reason", "source_segment_id",
             )},
             "state": segment.get("state", "committed"),
-            "model_calls": self.model_call_count(run_id, segment_id=segment["id"]),
+            "model_calls": calls.get(segment["id"], 0),
             "profile": {key: segment.get("profile", {}).get(key) for key in (
                 "id", "name", "deployment",
             )},
-        } for segment in self.execution_segments(run_id)]
+        } for segment in self._read_execution_segments(run_id)]
 
     @staticmethod
     def failure_details(failure: dict | None) -> dict:
@@ -2050,16 +2189,15 @@ class WorkRunStore:
     def recover_project_proposals(self, conversation_id: str, messages: list[Message]) -> None:
         """Reconcile adopted proposals before the transcript loses their branch references."""
         rows = self.connection.execute(
-            "SELECT w.data FROM work_runs w JOIN work_project_proposals p ON p.run_id=w.id "
+            "SELECT w.id FROM work_runs w JOIN work_project_proposals p ON p.run_id=w.id "
             "WHERE w.conversation_id=? AND w.status='completed' AND p.published_at IS NULL",
             (conversation_id,),
         ).fetchall()
-        for (raw,) in rows:
+        for (run_id,) in rows:
             try:
-                run = json.loads(raw)
-                if isinstance(run, dict) and run.get("status") == "completed":
-                    self.publish_project_proposal(run, messages)
-            except (ProjectProposalError, json.JSONDecodeError):
+                run = self.get(run_id, conversation_id)
+                self.publish_project_proposal(run, messages)
+            except (ProjectProposalError, WorkContextUnavailableError):
                 continue
 
     def project_proposal(self, run: dict, messages: list[Message], *, revision: int | None) -> dict | None:
@@ -2218,6 +2356,10 @@ class WorkRunStore:
     def has_tool_activity(self, run_id: str) -> bool:
         """Detect claimed calls and legacy results without counting unstarted plans."""
         self.get(run_id)
+        return self._has_tool_activity(run_id)
+
+    def _has_tool_activity(self, run_id: str) -> bool:
+        """Check for claimed calls on an already validated run."""
         return bool(self.connection.execute(
             "SELECT EXISTS(SELECT 1 FROM tool_steps WHERE run_id=? AND ("
             "json_extract(data, '$.started')=1 OR status='in_progress' OR "
@@ -2455,6 +2597,7 @@ class WorkRunStore:
             self.connection.execute("DELETE FROM work_runs WHERE id=?", (run_id,))
         with self._attachment_lock:
             self._attachment_owners.pop(run_id, None)
+            self._unverified_attachment_owners.discard(run_id)
         self._active_segments.pop(run_id, None)
         self._notify_attachments(identities)
         if run["status"] in DORMANT_STATES:
@@ -2462,20 +2605,32 @@ class WorkRunStore:
 
     def forget_conversation(self, conversation_id: str) -> None:
         """Discard dormant checkpoints for a deleted conversation while retaining its history."""
-        for (run_id,) in self.connection.execute(
-            "SELECT id FROM work_runs WHERE conversation_id=? AND status IN ('paused', 'waiting_approval')",
-            (conversation_id,),
-        ).fetchall():
-            self.finish(run_id, "cancelled", reason="conversation_deleted")
+        for row in self._protected_rows(conversation_id):
+            try:
+                run = self._decode_saved_run(row)
+                if run["status"] in DORMANT_STATES:
+                    self.finish(run["id"], "cancelled", reason="conversation_deleted")
+            except WorkContextUnavailableError:
+                logger.warning("Skipped damaged unfinished work while forgetting conversation (run_id=%s)", row[0])
         with self.connection:
             self.connection.execute(
                 "DELETE FROM work_project_writes WHERE conversation_id=? AND status IN ('applied', 'unchanged')",
                 (conversation_id,),
             )
             self.connection.execute(
-                "DELETE FROM work_project_proposals WHERE run_id IN (SELECT id FROM work_runs WHERE conversation_id=?)",
+                "DELETE FROM work_project_proposals WHERE run_id IN ("
+                f"SELECT id FROM ({_WORK_PROTECTION_QUERY}) WHERE conversation_id=? AND NOT protected)",
                 (conversation_id,),
             )
+
+    def _protected_rows(self, conversation_id: str | None = None) -> list[tuple]:
+        """Find work whose state or private checkpoint keeps it from being treated as history."""
+        query = f"SELECT * FROM ({_WORK_PROTECTION_QUERY})"
+        if conversation_id is None:
+            return self.connection.execute(f"{query} WHERE protected ORDER BY storage_order DESC").fetchall()
+        return self.connection.execute(
+            f"{query} WHERE conversation_id=? AND protected ORDER BY storage_order DESC", (conversation_id,),
+        ).fetchall()
 
     def paused_run(self, conversation_id: str) -> dict | None:
         """Find unresolved paused work without discarding its input when the branch changes."""
@@ -2483,22 +2638,20 @@ class WorkRunStore:
 
     def dormant_run(self, conversation_id: str, *, status: str | None = None) -> dict | None:
         """Find an unresolved continuation after expiring any due checkpoint."""
-        for (run_id,) in self.connection.execute(
-            "SELECT id FROM work_runs WHERE conversation_id=? AND status IN ('paused', 'waiting_approval') "
-            "AND (? IS NULL OR status=?) ORDER BY rowid DESC", (conversation_id, status, status),
-        ).fetchall():
-            run = self.get(run_id, conversation_id)
+        selected = None
+        now = datetime.now(timezone.utc)
+        for row in self._protected_rows(conversation_id):
+            run = self._decode_saved_run(row)
+            if self._dormant_expired(run, now):
+                run = self.get(run["id"], conversation_id)
+            if run["status"] == "waiting_approval":
+                self.pending_approval_call(run)
             if run["status"] in DORMANT_STATES and (status is None or run["status"] == status):
-                return run
-        return None
+                if selected is None:
+                    selected = run
+        return selected
 
     def unfinished_status(self, conversation_id: str) -> str | None:
-        """Read a protection state without loading or expiring a resumable checkpoint."""
-        states = sorted(ACTIVE_STATES | DORMANT_STATES)
-        placeholders = ", ".join("?" for _ in states)
-        row = self.connection.execute(
-            f"SELECT status FROM work_runs WHERE conversation_id=? AND status IN ({placeholders}) "
-            "ORDER BY status IN ('paused', 'waiting_approval') DESC LIMIT 1",
-            (conversation_id, *states),
-        ).fetchone()
-        return row[0] if row is not None else None
+        """Return the current protection state without expiring or loading private input."""
+        states = [self._decode_saved_run(row)["status"] for row in self._protected_rows(conversation_id)]
+        return next((status for status in states if status in DORMANT_STATES), states[0] if states else None)

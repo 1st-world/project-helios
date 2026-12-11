@@ -186,6 +186,7 @@ class ProjectExplorer:
         """Pin one run, trusted boundaries, and callbacks that are checked before each action."""
         self.ai, self.store, self.run_id = ai, store, run_id
         run = store.get(run_id)
+        self._require_not_stopped(run)
         if run["status"] not in ({"preparing", "tools"} if resumed else {"preparing"}):
             raise ValueError("Exploration requires an exclusively claimed run.")
         self.conversation_id = run["conversation_id"]
@@ -221,11 +222,16 @@ class ProjectExplorer:
 
         return ProjectMCPClient(self.workspace, protected=self.protected)
 
+    @staticmethod
+    def _require_not_stopped(run: dict) -> None:
+        """Report explicit Stop consistently before setup and during execution."""
+        if run["status"] == "cancelled" and run.get("reason") == "user_stopped":
+            raise ExplorationError("request_cancelled", "This run was stopped. Recorded usage is retained.", stopped=True)
+
     def _guard(self) -> None:
         """Recheck current authority without adopting mutable connection or tool settings."""
         run = self.store.get(self.run_id)
-        if run["status"] == "cancelled" and run.get("reason") == "user_stopped":
-            raise ExplorationError("request_cancelled", "This run was stopped. Recorded usage is retained.", stopped=True)
+        self._require_not_stopped(run)
         if (run.get("execution_segment_id") != self.segment_id
                 or run.get("execution_revision") != self.execution_revision):
             restored = (

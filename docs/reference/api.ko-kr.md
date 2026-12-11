@@ -228,6 +228,8 @@ SSE의 `start`와 `done`은 `run_id`, `work_progress`는 단계와 도구 호출
 
 대기 중인 실행이 있는 대화에서 새 전송, 재생성, 메시지 편집은 체크포인트를 보존한 채 HTTP `409` (`work_run_paused` 또는 `work_run_waiting_approval`)로 거절합니다. 대화와 실행 이력 응답은 페이지네이션과 무관하게 일시 중지한 실행을 `paused_run`으로, 대기 중인 읽기 승인을 `approval_run`으로 반환합니다.
 
+미완료 작업을 검증할 수 없으면 대화 응답은 원문을 제공하고 `work_context_unavailable: true`를 반환하며 `paused_run`과 `approval_run`은 비웁니다. 종료 상태로 기록되어 있어도 비공개 재개 입력이 남아 있으면 같은 제한을 적용합니다. 저장된 작업을 복구하기 전에는 분기 변경과 작업 재개 요청에 HTTP `409` (`work_context_unavailable`)를 반환합니다.
+
 - **권한과 범위별 근거 검사**: 일시 중지는 권한과 명시적 Workspace 파일을 먼저 확인하고(실패 시 `authority_changed`), 재개 전에는 폴더 식별자와 제외 규칙을 제한된 메타데이터 목록과 별도로 검증하며 명시적 Workspace 파일과 업로드를 SHA-256으로 확인하고 기존 조회 범위 안에서 관찰 결과를 재검사합니다(범위 기록이 없는 구 체크포인트는 전체 목록 일치 필요). 체크포인트가 있는 Explore는 실행 중 매 모델 호출 전과 최종 답변 채택 전에도 다시 검사합니다.
 - **자동 갱신 및 재개 갱신**: 근거가 달라졌으면 재개(또는 활성 실행당 최대 1회 자동) 시 새 `refresh` 구간에서 현재 개요와 기존 조회 범위의 첫 페이지를 준비해 이어갈 수 있습니다(미리 보기와 재개 `start`의 `workspace_refreshed: true`, 실행 중 `work_progress`의 `phase: "workspace_refreshed"`). 누적 한도를 유지하며 교체된 구간의 출력, 추론, 결과, 커서(`cursor_expired`)는 제외합니다.
 - **근거 충돌과 권한 오류**: 접근 불가 누락(`inaccessible_entry`, `inaccessible_file`) 등으로 검증을 마칠 수 없거나 저장 입력 사용 불가(`evidence_issue: "saved_input_unavailable"`), 자동 갱신 후 재변경(`evidence_issue: "refresh_limit"`) 시 체크포인트를 보존한 채 HTTP `409` (`resume_evidence_changed`)를 반환합니다. 갱신 입력이 차단 예산을 넘으면 `detail.assessment`와 함께 HTTP `413` (`resume_refresh_input_blocked`)을 반환하며 체크포인트를 유지합니다. 제외 규칙 변경 등 검증된 권한 불일치는 HTTP `409` (`resume_context_changed`)를 반환하고 일시 중지 실행을 종료합니다.
