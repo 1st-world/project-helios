@@ -466,6 +466,7 @@ class WorkRunStore:
         run_id = str(uuid4())
         data = {
             "id": run_id, "conversation_id": conversation_id,
+            "work_control_id": str(uuid4()),
             "base_version": base_version, "kind": kind,
             "user_index": user_index, "status": "preparing",
             "started_at": _now(), "finished_at": None,
@@ -792,13 +793,13 @@ class WorkRunStore:
 
     def _state(self, run_id: str, status: str, **details: object) -> None:
         """Update run metadata within the caller's transaction."""
-        data = self.get(run_id)
+        data, _ = self._read_run(run_id)
         if status in DORMANT_STATES | TERMINAL_STATES:
             if details.get("reason") == "process_exit":
                 data["active_elapsed_seconds"] = data.get("active_elapsed_seconds", 0.0)
                 data["active_time_incomplete"] = True
             else:
-                data["active_elapsed_seconds"] = self.active_elapsed(run_id)
+                data["active_elapsed_seconds"] = self._active_elapsed(data)
             data["active_started_at"] = None
             data["pause_requested"] = False
         data.update(status=status, **details)
@@ -840,15 +841,16 @@ class WorkRunStore:
                 pass
         return float(elapsed)
 
-    def request_pause(self, run_id: str) -> bool:
+    def request_pause(self, run_id: str, *, work_control_id: str | None = None) -> bool:
         """Record intent to pause without cancelling an in-flight model or tool step."""
         if not self.get(run_id).get("snapshot", {}).get("has_resume_context"):
             return False
         with self.connection:
             changed = self.connection.execute(
                 "UPDATE work_runs SET data=json_set(data, '$.pause_requested', json('true')) "
-                "WHERE id=? AND status IN ('preparing', 'model', 'tools')",
-                (run_id,),
+                "WHERE id=? AND status IN ('preparing', 'model', 'tools') "
+                "AND (? IS NULL OR json_extract(data, '$.work_control_id')=?)",
+                (run_id, work_control_id, work_control_id),
             ).rowcount
         return bool(changed)
 
@@ -963,6 +965,7 @@ class WorkRunStore:
                 raise ValueError("This work run has no resumable checkpoint.")
             resumed = {
                 **run, "status": phase, "pause_requested": False,
+                "work_control_id": str(uuid4()),
                 "resumed_at": _now(), "active_started_at": _now(),
                 "execution_revision": run["execution_revision"] + 1,
             }
@@ -1016,6 +1019,7 @@ class WorkRunStore:
         run = {
             **original, "status": "preparing", "execution_segment_id": segment_id,
             "execution_revision": original["execution_revision"] + 1,
+            "work_control_id": str(uuid4()),
             "active_started_at": _now(), "resumed_at": _now(),
             "pause_requested": False,
             "pending_handoff": {
@@ -1125,6 +1129,7 @@ class WorkRunStore:
             pause_requested=False, finished_at=None, last_handoff_failure=reason,
         )
         run.pop("pending_handoff", None)
+        run.pop("work_control_id", None)
         segment.update(state="aborted", finished_at=_now(), reason=reason)
         changed = self.connection.execute(
             "UPDATE work_runs SET status='paused', data=? WHERE id=? "
@@ -1329,6 +1334,7 @@ class WorkRunStore:
         resumed = {
             **run, "status": "tools", "active_started_at": decided_at,
             "execution_revision": run["execution_revision"] + 1,
+            "work_control_id": str(uuid4()),
         }
         resumed.pop("pending_approval")
         resumed.pop("approval_expires_at")
@@ -1408,6 +1414,7 @@ class WorkRunStore:
             **current, "approval_revision": revision,
             "pending_approval": {**approval, "revision": revision, "fingerprint": intent.fingerprint(call)},
         }
+        updated.pop("work_control_id", None)
         with self.connection:
             changed = self.connection.execute(
                 "UPDATE work_runs SET data=? WHERE id=? AND status='waiting_approval' "
@@ -2533,11 +2540,15 @@ class WorkRunStore:
             if part["type"] in {"output_text", "refusal"}
         )
 
-    def finish(self, run_id: str, status: str, *, reason: str | None = None) -> None:
+    def finish(
+        self, run_id: str, status: str, *, reason: str | None = None, expected_run: dict | None = None,
+    ) -> None:
         """Finalize a run once, leaving recorded calls and original results intact."""
         if status not in TERMINAL_STATES:
             raise ValueError("Invalid terminal work run state.")
         run = self.get(run_id)
+        if expected_run is not None and run != expected_run:
+            raise ValueError("The work run changed before it could be stopped.")
         identities = self._run_attachment_ids(run)
         if run["status"] in TERMINAL_STATES:
             if run["status"] != status:
@@ -2548,6 +2559,11 @@ class WorkRunStore:
                 raise ValueError("The work run has no complete final answer.")
             self.context(run_id, run["conversation_id"], completed=False)
         with self.connection:
+            if expected_run is not None:
+                self.connection.execute("BEGIN IMMEDIATE")
+                current, _ = self._read_run(run_id)
+                if current != expected_run:
+                    raise ValueError("The work run changed before it could be stopped.")
             self._stop(run_id, status, reason)
         self._index_attachments(self.get(run_id))
         self._notify_attachments(identities)
@@ -2558,7 +2574,7 @@ class WorkRunStore:
         self, run_id: str, status: str, reason: str | None, *, failure: dict | None = None,
     ) -> None:
         """Close pending steps in the surrounding run-state transaction."""
-        run = self.get(run_id)
+        run, _ = self._read_run(run_id)
         if (status != "completed" and run.get("pending_handoff")
                 and reason not in {
                     "user_stopped", "authority_changed", "resume_context_changed",

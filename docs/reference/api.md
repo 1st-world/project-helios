@@ -222,11 +222,15 @@ Cancellation or disconnect stops work while holding the Workspace lease until lo
 
 | Endpoint | Request requirements | Behavior |
 | --- | --- | --- |
-| `POST /api/work-runs/{run_id}/pause` | `conversation_id` | Requests pause at a safe boundary (`paused` after cleanup, or `done` if finished first). Returns HTTP `409` (`pause_unavailable`) if no safe checkpoint exists. |
-| `POST /api/work-runs/{run_id}/resume` | `conversation_id`, `expected_conversation_version` | Resumes the same `run_id` over SSE using an atomic checkpoint claim and conversation request slot. Returns HTTP `409` if not `paused`. |
-| `POST /api/work-runs/{run_id}/stop` | `conversation_id` | Persists `cancelled` (`user_stopped`) on active or dormant runs without overwriting completed results. |
+| `POST /api/work-runs/{run_id}/pause` | `conversation_id`, `work_control_id` | Requests pause at a safe boundary (`paused` after cleanup, or `done` if finished first). Returns HTTP `409` (`pause_unavailable`) if no safe checkpoint exists. |
+| `POST /api/work-runs/{run_id}/resume` | `conversation_id`, `expected_conversation_version`, `expected_checkpoint_revision`, `expected_execution_revision` | Resumes the same `run_id` over SSE after claiming the displayed checkpoint and conversation request slot. Returns HTTP `409` if the checkpoint changed or is no longer paused. |
+| `POST /api/work-runs/{run_id}/stop` | `conversation_id` and a stream ID or saved boundary as described below | Persists `cancelled` (`user_stopped`) on the matching active or dormant run. Completed results are preserved. |
+
+For a stream, send the `work_control_id` returned in its Work SSE `start` event. The ID stays valid through automatic evidence refresh. Stop can also use it if that stream has just saved a pause or approval. Each claimed Resume or approval continuation issues a new ID. To discard a saved pause or approval, send `expected_conversation_version` and `expected_execution_revision`, plus `expected_checkpoint_revision` for a pause or `expected_approval_revision` for an approval. A stale Pause or Stop returns HTTP `409` (`work_control_changed`).
 
 New sends, regeneration, and message edits in a conversation with a dormant run return HTTP `409` (`work_run_paused` or `work_run_waiting_approval`) while preserving the checkpoint. Conversation and work history responses expose paused runs as `paused_run` and pending read approvals as `approval_run`, independently of pagination.
+
+While a conversation request is preparing, streaming, or cleaning up, message edits and conversation deletion in that conversation return HTTP `409` (`conversation_request_in_progress`). A message edit can also provide `expected_conversation_version`. It returns HTTP `409` (`conversation_changed`) if the saved branch changed before the edit.
 
 If unfinished work cannot be verified, the conversation response keeps the transcript available, sets `work_context_unavailable: true`, and suppresses `paused_run` and `approval_run`. The restriction also applies when private continuation input remains under a terminal status. Requests that change the branch or continue saved work return HTTP `409` (`work_context_unavailable`) while the saved work needs recovery.
 

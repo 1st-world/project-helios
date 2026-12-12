@@ -878,6 +878,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       return;
     }
     const conversationId = state.conversationId;
+    const conversationVersion = state.conversationVersion;
     const form = document.createElement('form');
     form.className = 'message-editor';
     form.innerHTML = `
@@ -936,7 +937,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       error.hidden = true;
       try {
         const response = await fetch(`/api/conversations/${conversationId}/messages/${messageIndex}`, {
-          method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content })
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content, expected_conversation_version: conversationVersion })
         });
         if (!response.ok) throw new Error((await readResponseError(response)).message);
       } catch (failure) {
@@ -1010,7 +1012,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       regenerateIndex: replacementIndex, appendUser: options.appendUser !== false,
       preserveDraft: Boolean(options.preserveDraft),
       answer: '', phase: 'preparing', meta: {}, view: null, workStartedAt: startedAt,
-      runId: options.resumeRun?.id || null, workStart: null, workStep: null, workOutput: null, workUpdate: null,
+      runId: options.resumeRun?.id || null, workControlId: null,
+      workStart: null, workStep: null, workOutput: null, workUpdate: null,
       submitted: false, settled: false, stopping: false, pauseRequested: false, pauseAvailable: false
     };
     activeRequest = request;
@@ -1045,14 +1048,15 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       request.stopping = true;
       if (visibleRequest(request)) updateComposerState();
       updateRequestPhase(request, 'stopping');
-      if (request.runId) {
+      if (request.runId && request.workControlId) {
         renderWorkEvent(request, { type: 'cancel_requested' });
         // A durable stop also closes a checkpoint committed just before this stream disconnects.
         stopRequest = (async () => {
           try {
             const response = await fetch(`/api/work-runs/${encodeURIComponent(request.runId)}/stop`, {
               method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
-              body: JSON.stringify({ conversation_id: request.conversationId }), signal: AbortSignal.timeout(10000)
+              body: JSON.stringify({ conversation_id: request.conversationId, work_control_id: request.workControlId }),
+              signal: AbortSignal.timeout(10000)
             });
             return response.ok;
           } catch { return false; }
@@ -1061,14 +1065,15 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       controller.abort();
     };
     request.pause = async () => {
-      if (!request.runId || !request.pauseAvailable || request.pauseRequested || controller.signal.aborted || request.settled) return;
+      if (!request.runId || !request.workControlId || !request.pauseAvailable || request.pauseRequested || controller.signal.aborted || request.settled) return;
       request.pauseRequested = true;
       if (visibleRequest(request)) updateComposerState();
       renderWorkEvent(request, { type: 'pause_requested' });
       try {
         const response = await fetch(`/api/work-runs/${encodeURIComponent(request.runId)}/pause`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ conversation_id: request.conversationId }), signal: AbortSignal.timeout(10000)
+          body: JSON.stringify({ conversation_id: request.conversationId, work_control_id: request.workControlId }),
+          signal: AbortSignal.timeout(10000)
         });
         if (!response.ok) throw new Error((await readResponseError(response)).message);
       } catch (error) {
@@ -1178,9 +1183,10 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
           }
           if (event.type === 'start') {
             request.runId = event.run_id || null;
+            request.workControlId = event.work_control_id || null;
             if (request.runId) {
               request.workStart = event;
-              request.pauseAvailable = event.pause_available !== false;
+              request.pauseAvailable = Boolean(request.workControlId) && event.pause_available !== false;
               if (options.resumeRun && Number.isFinite(event.active_elapsed_seconds)) request.workStartedAt = Date.now() - Math.max(0, event.active_elapsed_seconds) * 1000;
               updateRequestMeta(request, { run_id: request.runId });
               const view = request.view;
@@ -1497,11 +1503,12 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       && !discardingRuns.has(conversationId) && boundary(waiting ? state.approvalRun : state.pausedRun) === boundary(run);
     if (!isCurrent()) return;
     const viewVersion = state.conversationLoadVersion;
+    const conversationVersion = state.conversationVersion;
     if (!await showActionDialog({ title: waiting ? 'Discard this run?' : 'Discard this paused run?',
       description: waiting ? 'End this run and unlock the composer. The pending read is cancelled. Saved work and reported usage stay available.'
         : 'Remove this run’s resume checkpoint and unlock the composer. Saved work and reported usage stay available. This run cannot be resumed after discarding.',
       confirmLabel: 'Discard run', danger: true })) return;
-    if (!isCurrent() || viewVersion !== state.conversationLoadVersion) {
+    if (!isCurrent() || viewVersion !== state.conversationLoadVersion || conversationVersion !== state.conversationVersion) {
       if (state.conversationId === conversationId) toast('The saved run changed. Review it before discarding.', 'warning');
       return;
     }
@@ -1510,7 +1517,12 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     try {
       const response = await fetch(`/api/work-runs/${encodeURIComponent(run.id)}/stop`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ conversation_id: conversationId }), signal: AbortSignal.timeout(12000)
+        body: JSON.stringify({
+          conversation_id: conversationId, expected_conversation_version: conversationVersion,
+          expected_execution_revision: run.execution_revision,
+          ...(waiting ? { expected_approval_revision: run.pending_approval?.revision }
+            : { expected_checkpoint_revision: run.checkpoint_revision })
+        }), signal: AbortSignal.timeout(12000)
       });
       if (!response.ok) throw new Error((await readResponseError(response)).message);
     } catch (error) {

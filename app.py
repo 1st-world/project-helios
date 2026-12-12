@@ -680,33 +680,58 @@ class WorkToolsSelectionRequest(BaseModel):
 
 
 class WorkRunControlRequest(BaseModel):
-    """Authorize a saved run action against its conversation and visible version."""
+    """Identify the conversation that owns a work run."""
 
     model_config = ConfigDict(extra="forbid")
 
     conversation_id: str = Field(min_length=1)
+
+
+class WorkRunPauseRequest(WorkRunControlRequest):
+    """Pause the execution that issued the active stream's control ID."""
+
+    work_control_id: UUID
+
+
+class WorkRunStopRequest(WorkRunControlRequest):
+    """Stop one active stream or discard one reviewed dormant boundary."""
+
+    work_control_id: UUID | None = None
     expected_conversation_version: int | None = Field(default=None, ge=0, strict=True)
+    expected_execution_revision: int | None = Field(default=None, ge=0, strict=True)
+    expected_checkpoint_revision: int | None = Field(default=None, ge=0, strict=True)
+    expected_approval_revision: int | None = Field(default=None, gt=0, strict=True)
+
+    @model_validator(mode="after")
+    def validate_boundary(self) -> "WorkRunStopRequest":
+        """Require either a stream ID or all revisions for one dormant state."""
+        paused = self.expected_checkpoint_revision is not None
+        waiting = self.expected_approval_revision is not None
+        revisions = (self.expected_conversation_version, self.expected_execution_revision)
+        if self.work_control_id is not None:
+            valid = not paused and not waiting and all(value is None for value in revisions)
+        else:
+            valid = paused != waiting and all(value is not None for value in revisions)
+        if not valid:
+            raise ValueError("Stop requires a stream control ID or the revisions of one saved boundary.")
+        return self
 
 
 class WorkRunResumeRequest(WorkRunControlRequest):
     """Pin an optional model handoff to a confirmed selection and paused boundary."""
 
+    expected_conversation_version: int = Field(ge=0, strict=True)
+    expected_checkpoint_revision: int = Field(ge=0, strict=True)
+    expected_execution_revision: int = Field(ge=0, strict=True)
     target_profile_id: str | None = Field(default=None, min_length=1)
     report_input_context: bool = Field(default=False, strict=True)
     expected_profile_revision: int | None = Field(default=None, ge=0, strict=True)
-    expected_checkpoint_revision: int | None = Field(default=None, ge=0, strict=True)
-    expected_execution_revision: int | None = Field(default=None, ge=0, strict=True)
 
     @model_validator(mode="after")
     def validate_target(self) -> "WorkRunResumeRequest":
-        """Require all switch guards together while retaining the original Resume body."""
-        guards = (
-            self.expected_profile_revision, self.expected_checkpoint_revision,
-            self.expected_execution_revision,
-        )
-        if ((self.target_profile_id is not None and any(value is None for value in guards))
-                or (self.target_profile_id is None and any(value is not None for value in guards))):
-            raise ValueError("A target model requires selection, checkpoint, and execution revisions together.")
+        """Require the selection revision when resuming with an explicit model."""
+        if (self.target_profile_id is None) != (self.expected_profile_revision is None):
+            raise ValueError("An explicit target model requires its selection revision.")
         return self
 
 
@@ -771,6 +796,7 @@ class EditMessageRequest(BaseModel):
     """Validate replacement content for a user message."""
 
     content: str = Field(min_length=1)
+    expected_conversation_version: int | None = Field(default=None, ge=0, strict=True)
 
 
 WorkspaceFolderPath = Annotated[str, Field(min_length=1, max_length=4096)]
@@ -1342,6 +1368,15 @@ def require_resolved_work_wait(conversation_id: str) -> None:
     })
 
 
+def require_idle_conversation(conversation_id: str) -> None:
+    """Protect a conversation from mutations while its request owns the branch."""
+    if current_runtime().context_recovery.is_busy(conversation_id):
+        raise HTTPException(status_code=409, detail={
+            "code": "conversation_request_in_progress",
+            "message": "Wait for this conversation's active request to finish before trying again.",
+        })
+
+
 def work_resume_configuration(
     app_settings=None, *, recorded_tools: list[dict] | None = None,
     selected_tools: ResolvedWorkTools | None = None,
@@ -1594,17 +1629,26 @@ def work_workspace_checks(
     return recheck, refresh
 
 
+def work_control_conflict() -> HTTPException:
+    """Report a stale stream or saved-work action without changing its replacement."""
+    return HTTPException(status_code=409, detail={
+        "code": "work_control_changed", "message": "The work run changed. Reload the conversation before trying again.",
+    })
+
+
 @router.post("/api/work-runs/{run_id}/pause")
-async def pause_work_run(run_id: str, payload: WorkRunControlRequest):
+async def pause_work_run(run_id: str, payload: WorkRunPauseRequest):
     """Request a safe boundary while allowing the current paid step to finish."""
     runtime = current_runtime()
     run = require_work_run(payload.conversation_id, run_id)
+    if run.get("work_control_id") != str(payload.work_control_id) or run["status"] not in ACTIVE_STATES:
+        raise work_control_conflict()
     if not run.get("snapshot", {}).get("has_resume_context"):
         raise HTTPException(status_code=409, detail={
             "code": "pause_unavailable", "message": "A safe checkpoint is unavailable for this run. Stop remains available.",
         })
-    if not runtime.work_run_store.request_pause(run_id):
-        raise HTTPException(status_code=409, detail="This run is no longer accepting a pause request.")
+    if not runtime.work_run_store.request_pause(run_id, work_control_id=str(payload.work_control_id)):
+        raise work_control_conflict()
     conversation = runtime.conversation_manager.get(payload.conversation_id)
     return {"run": runtime.work_run_store.public_metadata(
         runtime.work_run_store.get(run_id), messages=conversation.messages,
@@ -1612,13 +1656,30 @@ async def pause_work_run(run_id: str, payload: WorkRunControlRequest):
 
 
 @router.post("/api/work-runs/{run_id}/stop")
-async def stop_work_run(run_id: str, payload: WorkRunControlRequest):
+async def stop_work_run(run_id: str, payload: WorkRunStopRequest):
     """Persist explicit Stop intent without releasing an active request's cleanup leases."""
     runtime = current_runtime()
     run = require_work_run(payload.conversation_id, run_id)
-    if run["status"] in ACTIVE_STATES | DORMANT_STATES:
-        runtime.work_run_store.finish(run_id, "cancelled", reason="user_stopped")
     conversation = runtime.conversation_manager.get(payload.conversation_id)
+    if payload.work_control_id is not None:
+        if run.get("work_control_id") != str(payload.work_control_id):
+            raise work_control_conflict()
+    else:
+        reviewed = (
+            (run["status"] == "paused"
+             and payload.expected_checkpoint_revision == run.get("checkpoint_revision", 0))
+            or (run["status"] == "waiting_approval"
+                and payload.expected_approval_revision is not None
+                and payload.expected_approval_revision == run.get("approval_revision"))
+        )
+        if (not reviewed or conversation.version != payload.expected_conversation_version
+                or run["execution_revision"] != payload.expected_execution_revision):
+            raise work_control_conflict()
+    if run["status"] in ACTIVE_STATES | DORMANT_STATES:
+        try:
+            runtime.work_run_store.finish(run_id, "cancelled", reason="user_stopped", expected_run=run)
+        except ValueError:
+            raise work_control_conflict() from None
     return {"run": runtime.work_run_store.public_metadata(
         runtime.work_run_store.get(run_id), messages=conversation.messages,
     ), "usage": runtime.work_run_store.usage(run_id, runtime.call_usage_store)}
@@ -1661,8 +1722,24 @@ async def continue_work_run(
                 raise HTTPException(status_code=409, detail={
                     "code": "approval_conflict", "message": "The pending approval changed or expired. Reload the run.",
                 })
-        elif run["status"] != "paused":
-            raise HTTPException(status_code=409, detail="This run has no paused checkpoint to resume.")
+
+        def check_resume_selection(boundary):
+            """Require the displayed checkpoint and optional profile selection until claim."""
+            if approval is not None:
+                return
+            if (boundary["status"] != "paused"
+                    or boundary.get("checkpoint_revision", 0) != payload.expected_checkpoint_revision
+                    or boundary["execution_revision"] != payload.expected_execution_revision
+                    or (payload.target_profile_id is not None and (
+                        conversation.profile_id != payload.target_profile_id
+                        or conversation.profile_revision != payload.expected_profile_revision
+                    ))):
+                raise HTTPException(status_code=409, detail={
+                    "code": "handoff_conflict",
+                    "message": "The selected model or paused boundary changed. Reload before resuming.",
+                })
+
+        check_resume_selection(run)
         if payload.expected_conversation_version != conversation.version:
             raise ContextChangedError("Conversation changed. Reload before resuming saved work.")
         workspace = runtime.conversation_workspaces.for_conversation(conversation)
@@ -1714,22 +1791,8 @@ async def continue_work_run(
         profile_id = target_profile_id or original_profile["id"]
         switching = profile_id != original_profile["id"]
 
-        def target_selection():
-            """Validate model intent only until claim, keeping later preferences independent."""
-            if target_profile_id is None:
-                return
-            latest = runtime.work_run_store.get(run_id, conversation.id)
-            if (latest["status"] != "paused"
-                    or latest.get("checkpoint_revision", 0) != payload.expected_checkpoint_revision
-                    or latest["execution_revision"] != payload.expected_execution_revision
-                    or conversation.profile_id != profile_id
-                    or conversation.profile_revision != payload.expected_profile_revision):
-                raise HTTPException(status_code=409, detail={
-                    "code": "handoff_conflict",
-                    "message": "The selected model or paused boundary changed. Reload before resuming.",
-                })
-
-        target_selection()
+        if approval is None:
+            check_resume_selection(store.get(run_id, conversation.id))
         profile = runtime.profile_service.get_profile(profile_id)
         if profile is None or not profile.is_configured:
             raise HTTPException(status_code=409, detail={
@@ -1857,7 +1920,8 @@ async def continue_work_run(
             try:
                 read_work_wait(conversation.id)
                 authority()
-                target_selection()
+                if approval is None:
+                    check_resume_selection(store.get(run_id, conversation.id))
                 try:
                     if approval is not None:
                         if approved_read is not None:
@@ -1889,7 +1953,13 @@ async def continue_work_run(
                         "The saved boundary changed before it could be claimed. Reload before continuing.",
                     ) from None
                 claimed = True
-                start = {'type': 'start', 'conversation_id': conversation.id, 'run_id': run_id, 'user_index': run['snapshot']['source_message']['user_index'], 'pause_available': True, 'active_elapsed_seconds': store.active_elapsed(run_id), 'run': store.public_metadata(claimed_run, messages=conversation.messages)}
+                start = {
+                    "type": "start", "conversation_id": conversation.id, "run_id": run_id,
+                    "work_control_id": claimed_run["work_control_id"],
+                    "user_index": run["snapshot"]["source_message"]["user_index"], "pause_available": True,
+                    "active_elapsed_seconds": store.active_elapsed(run_id),
+                    "run": store.public_metadata(claimed_run, messages=conversation.messages),
+                }
                 if refresh:
                     start['workspace_refreshed'] = True
                 yield f"data: {json.dumps(start)}\n\n"
@@ -2217,6 +2287,7 @@ def remove_saved_conversation(conversation_id: str, *, reviewed_revision: str | 
 @router.delete("/api/conversations/{conversation_id}")
 async def delete_conversation(conversation_id: str):
     """Delete a conversation from memory and disk, reporting storage failures."""
+    require_idle_conversation(conversation_id)
     try:
         candidates = remove_saved_conversation(conversation_id)
     except OSError:
@@ -2236,7 +2307,15 @@ async def edit_message(
 ):
     """Edit a user message and return the truncated conversation branch."""
     runtime = current_runtime()
+    require_idle_conversation(conversation_id)
     require_resolved_work_wait(conversation_id)
+    if payload.expected_conversation_version is not None:
+        current = runtime.conversation_manager.get(conversation_id)
+        if current is not None and current.version != payload.expected_conversation_version:
+            raise HTTPException(status_code=409, detail={
+                "code": "conversation_changed",
+                "message": "The conversation changed. Reload it before editing this message.",
+            })
     try:
         conversation = runtime.conversation_manager.edit_user_message(
             conversation_id, message_index, payload.content
@@ -4593,13 +4672,15 @@ async def prepare_chat(
                     reported_memory_source = "new_summary" if progress.selected_new_summary else "saved_summary"
                 start_event["memory_source"] = reported_memory_source
             if run_id is not None:
+                started_run = runtime.work_run_store.get(run_id)
                 start_event["work_tool_scope"] = active_tools.metadata()
                 start_event["run_id"] = run_id
+                start_event["work_control_id"] = started_run["work_control_id"]
                 start_event["user_index"] = source_user_index
                 start_event["pause_available"] = bool(resume_workspace)
                 start_event["active_elapsed_seconds"] = runtime.work_run_store.active_elapsed(run_id)
                 start_event["run"] = runtime.work_run_store.public_metadata(
-                    runtime.work_run_store.get(run_id), messages=conversation.messages,
+                    started_run, messages=conversation.messages,
                 )
             yield f"data: {json.dumps(start_event)}\n\n"
             if attachments.metadata:

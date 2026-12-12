@@ -222,11 +222,15 @@ SSE의 `start`와 `done`은 `run_id`, `work_progress`는 단계와 도구 호출
 
 | 엔드포인트 | 요청 조건 | 동작 |
 | --- | --- | --- |
-| `POST /api/work-runs/{run_id}/pause` | `conversation_id` | 안전한 단계 경계에서 일시 중지를 요청합니다(정리 후 `paused`, 먼저 완료되면 `done`). 안전한 체크포인트가 없으면 HTTP `409` (`pause_unavailable`)를 반환합니다. |
-| `POST /api/work-runs/{run_id}/resume` | `conversation_id`, `expected_conversation_version` | 원자적 체크포인트 소유권과 대화 요청 슬롯을 확인해 같은 `run_id`를 SSE로 이어갑니다. `paused` 상태가 아니면 HTTP `409`를 반환합니다. |
-| `POST /api/work-runs/{run_id}/stop` | `conversation_id` | 활성 또는 대기 상태 실행에 `cancelled` (`user_stopped`)를 기록하며 완료된 결과를 덮어쓰지 않습니다. |
+| `POST /api/work-runs/{run_id}/pause` | `conversation_id`, `work_control_id` | 안전한 단계 경계에서 일시 중지를 요청합니다(정리 후 `paused`, 먼저 완료되면 `done`). 안전한 체크포인트가 없으면 HTTP `409` (`pause_unavailable`)를 반환합니다. |
+| `POST /api/work-runs/{run_id}/resume` | `conversation_id`, `expected_conversation_version`, `expected_checkpoint_revision`, `expected_execution_revision` | 화면에 표시된 체크포인트와 대화 요청 슬롯을 점유한 뒤 같은 `run_id`를 SSE로 이어갑니다. 체크포인트가 바뀌었거나 일시 중지 상태가 아니면 HTTP `409`를 반환합니다. |
+| `POST /api/work-runs/{run_id}/stop` | `conversation_id`와 아래에서 설명하는 스트림 ID 또는 저장 상태의 리비전 | 일치하는 활성 또는 대기 상태 실행에 `cancelled` (`user_stopped`)를 기록합니다. 완료된 결과는 보존합니다. |
+
+스트림을 제어할 때는 작업 SSE의 `start` 이벤트에서 받은 `work_control_id`를 보냅니다. 같은 스트림에서 근거가 자동으로 갱신되어도 이 ID는 유효합니다. 스트림이 막 일시 중지나 승인 대기를 저장했다면 이 ID로 실행을 중지할 수 있습니다. 재개나 승인 결정으로 실행을 이어갈 때는 새 ID를 발급합니다. 저장된 실행을 폐기할 때는 `expected_conversation_version`과 `expected_execution_revision`에 더해 일시 중지에는 `expected_checkpoint_revision`, 승인 대기에는 `expected_approval_revision`을 보냅니다. 화면에 표시된 실행이나 저장 상태가 이미 바뀌었으면 일시 중지·중지 요청에 HTTP `409` (`work_control_changed`)를 반환합니다.
 
 대기 중인 실행이 있는 대화에서 새 전송, 재생성, 메시지 편집은 체크포인트를 보존한 채 HTTP `409` (`work_run_paused` 또는 `work_run_waiting_approval`)로 거절합니다. 대화와 실행 이력 응답은 페이지네이션과 무관하게 일시 중지한 실행을 `paused_run`으로, 대기 중인 읽기 승인을 `approval_run`으로 반환합니다.
+
+요청을 준비하거나 스트리밍하거나 정리하는 동안에는 해당 대화의 메시지 편집과 대화 삭제에 HTTP `409` (`conversation_request_in_progress`)를 반환합니다. 메시지 편집에 `expected_conversation_version`을 보내면 편집 전에 저장된 분기가 바뀌었을 때 HTTP `409` (`conversation_changed`)를 반환합니다.
 
 미완료 작업을 검증할 수 없으면 대화 응답은 원문을 제공하고 `work_context_unavailable: true`를 반환하며 `paused_run`과 `approval_run`은 비웁니다. 종료 상태로 기록되어 있어도 비공개 재개 입력이 남아 있으면 같은 제한을 적용합니다. 저장된 작업을 복구하기 전에는 분기 변경과 작업 재개 요청에 HTTP `409` (`work_context_unavailable`)를 반환합니다.
 
