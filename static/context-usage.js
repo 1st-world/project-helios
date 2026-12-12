@@ -4,7 +4,7 @@ import { $, setStatusMessage, setText } from './ui.js';
 
 const draftDelay = 1500;
 
-export function createContextUsage({ getWorkspace, getModelSelection, getAttachments, getPausedRun }) {
+export function createContextUsage({ getWorkspace, getModelSelection, getAttachments, getPausedRun, getActiveRequest }) {
   const details = $('#context-usage');
   const prompt = $('#prompt');
   const trigger = details.querySelector('summary');
@@ -15,6 +15,7 @@ export function createContextUsage({ getWorkspace, getModelSelection, getAttachm
   const savedScope = scope.textContent;
   const number = new Intl.NumberFormat();
   const percent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 });
+  const requestCalls = new WeakMap();
   let identity;
   let key;
   let draftText;
@@ -22,20 +23,13 @@ export function createContextUsage({ getWorkspace, getModelSelection, getAttachm
   let timer;
   let pending;
   let estimate;
-  let requestContext;
   let pausedPreview = false;
   let composing = false;
   let lastEdit = -Infinity;
 
-  function isRequestWorkspace(workspace) {
-    return requestContext && (requestContext.conversationId != null
-      ? requestContext.conversationId === workspace.conversationId
-      : workspace.conversationId == null && requestContext.sessionId === workspace.sessionId);
-  }
-
   function render(status = '', busy = false, tone = busy ? 'running' : null) {
-    const active = isRequestWorkspace(getWorkspace());
-    const call = active ? requestContext.call : null;
+    const request = getActiveRequest();
+    const call = requestCalls.get(request);
     if (call) {
       status = '';
       busy = false;
@@ -66,7 +60,7 @@ export function createContextUsage({ getWorkspace, getModelSelection, getAttachm
     setStatusMessage(secondary, status || detail, status ? tone : null);
     if (call?.finished) setText(scope, reported != null
       ? 'Input reported by the Provider for the latest model call.' : 'Estimated input for the latest model call.');
-    else if (active) setText(scope, 'Estimated input for the current model call.');
+    else if (request) setText(scope, 'Estimated input for the current model call.');
     else if (pausedPreview || estimate?.scope === 'resume') {
       const detail = estimate?.workspace_refreshed ? 'Includes refreshed Workspace evidence.'
         : estimate?.pending_tool_results ? 'Pending tool results can add tokens.' : '';
@@ -77,37 +71,25 @@ export function createContextUsage({ getWorkspace, getModelSelection, getAttachm
   }
 
   function updateCall(request, event) {
-    if (requestContext?.request !== request) return;
     if (event.type === 'start') {
-      const workspace = getWorkspace();
-      const wasActive = isRequestWorkspace(workspace);
-      requestContext.conversationId = event.conversation_id;
-      if (wasActive || isRequestWorkspace(workspace)) refresh({ force: true });
+      if (request === getActiveRequest()) refresh({ force: true });
       return;
     }
     if (!event.call_id) return;
-    const call = requestContext.call;
+    const call = requestCalls.get(request);
     if (event.type === 'call_context') {
-      requestContext.call = event;
+      requestCalls.set(request, event);
     } else if (call?.call_id === event.call_id) {
       const tokens = event.usage?.input_tokens;
-      requestContext.call = { ...call, finished: true, reportedInput: Number.isSafeInteger(tokens) && tokens >= 0 ? tokens : null };
+      requestCalls.set(request, { ...call, finished: true, reportedInput: Number.isSafeInteger(tokens) && tokens >= 0 ? tokens : null });
     } else return;
-    if (isRequestWorkspace(getWorkspace())) render();
+    if (request === getActiveRequest()) render();
   }
 
   function cancelEstimate() {
     clearTimeout(timer);
     pending?.abort();
     pending = null;
-  }
-
-  function setRequest(request) {
-    const workspace = getWorkspace();
-    const wasActive = isRequestWorkspace(workspace);
-    const { conversationId, sessionId } = workspace;
-    requestContext = request ? { request, conversationId, sessionId, call: null } : null;
-    if (request || wasActive) refresh({ force: true });
   }
 
   function refresh({ force = false, immediate = false } = {}) {
@@ -131,7 +113,7 @@ export function createContextUsage({ getWorkspace, getModelSelection, getAttachm
     attachmentKey = nextAttachments;
     pausedPreview = Boolean(paused);
     cancelEstimate();
-    if (isRequestWorkspace(workspace)) {
+    if (getActiveRequest()) {
       estimate = null;
       render('Preparing model input…', true);
       return;
@@ -199,5 +181,5 @@ export function createContextUsage({ getWorkspace, getModelSelection, getAttachm
     refresh();
   });
 
-  return { refresh, updateCall, setRequest };
+  return { refresh, updateCall };
 }

@@ -16,7 +16,7 @@ import { createConversationNotice } from './conversation-notice.js';
 import { createMemoryUpdates } from './memory-updates.js';
 import { describeResume, resumeBoundary, resumeSelection } from './work-resume.js';
 
-export function createChat({ getActiveProfileId, getModelSelection = () => ({}), onPausedModelChange = () => {}, prepareRequestProfile = async () => ({ profile_id: getActiveProfileId() }), selectModel, startModelDraft, adoptModel, refreshModelSelection, prepareAttachmentSelection, reuseAttachment, getWorkspaceContext = () => ({}), selectWorkspace, chooseWorkspace, startWorkspaceDraft, adoptWorkspace, clearFocusFiles, onGeneratingChange, onConversationChange, onMemoryUpdated = () => {}, onRequestChange = () => {}, onInputContextEvent = () => {}, onDraftChange = () => {}, openSettings, exploration }) {
+export function createChat({ getActiveProfileId, getModelSelection = () => ({}), onPausedModelChange = () => {}, prepareRequestProfile = async () => ({ profile_id: getActiveProfileId() }), selectModel, startModelDraft, adoptModel, refreshModelSelection, prepareAttachmentSelection, reuseAttachment, getWorkspaceContext = () => ({}), selectWorkspace, chooseWorkspace, startWorkspaceDraft, adoptWorkspace, clearFocusFiles, onGeneratingChange, onConversationChange, onMemoryUpdated = () => {}, onInputContextEvent = () => {}, onDraftChange = () => {}, openSettings, exploration }) {
   const state = {
     conversationId: null,
     conversationVersion: null,
@@ -26,14 +26,14 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     pausedRun: null,
     approvalRun: null,
     workContextUnavailable: false,
-    resumePreparing: false,
     showConversationUsage: true,
     showResponseUsage: true,
     draftText: new Map(),
     // Keep the latest request's feedback per conversation without storing estimates as transcript usage.
     requestFeedback: new Map()
   };
-  let activeRequest = null;
+  const activeRequests = new Map();
+  const resumePreparations = new Set();
   const discardingRuns = new Set();
   let conversationNavigation = null;
   let conversationListRevision = 0;
@@ -134,8 +134,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     return state.conversationId ?? state.draftKey;
   }
 
-  function visibleRequest(request = activeRequest) {
-    return request && request === activeRequest && request.key === viewKey() ? request : null;
+  function visibleRequest(request = activeRequests.get(viewKey())) {
+    return request && request === activeRequests.get(viewKey()) ? request : null;
   }
 
   function isGenerating() {
@@ -143,13 +143,14 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   function leaveRequestView(nextKey) {
-    if (!activeRequest) return;
-    activeRequest.view = null;
-    if (visibleRequest() && activeRequest.key !== nextKey && !activeRequest.submitted && !activeRequest.settled) {
-      if (activeRequest.conversationId && !activeRequest.preserveDraft && !prompt.value) {
-        state.draftText.set(activeRequest.key, activeRequest.text);
+    const request = visibleRequest();
+    if (!request) return;
+    request.view = null;
+    if (request.key !== nextKey && !request.submitted && !request.settled) {
+      if (request.conversationId && !request.preserveDraft && !prompt.value) {
+        state.draftText.set(request.key, request.text);
       }
-      activeRequest.controller.abort();
+      request.controller.abort();
     }
   }
 
@@ -184,7 +185,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     const request = visibleRequest();
     const locked = hasSavedWait() && !request;
     const discarding = discardingRuns.has(state.conversationId);
-    const modelLocked = Boolean(request) || state.conversationLoading || state.resumePreparing || discarding
+    const verifyingResume = resumePreparations.has(state.conversationId);
+    const modelLocked = Boolean(request) || state.conversationLoading || verifyingResume || discarding
       || Boolean(state.approvalRun || state.workContextUnavailable);
     const optionsLocked = locked || modelLocked;
     const selection = getModelSelection();
@@ -217,23 +219,21 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     }
     send.setAttribute('aria-label', labels[action]);
     send.title = labels[action];
-    const otherRequest = Boolean(activeRequest && !request);
     const finishing = Boolean(request?.settled || request?.stopping);
-    send.disabled = finishing || otherRequest || state.resumePreparing || discarding || state.conversationLoading
+    send.disabled = finishing || verifyingResume || discarding || state.conversationLoading
       || (!request && Boolean(state.approvalRun || state.workContextUnavailable))
       || action === 'resume' && (!pausedSource() || state.pausedRun.resume_available === false || !selection.ready || selection.saving || selection.available === false || !selection.profile?.is_configured);
-    if (otherRequest) send.title = 'A response is running in another conversation.';
-    else if (discarding) send.title = 'Discarding the saved run.';
-    else if (action === 'resume' && send.disabled) send.title = state.resumePreparing || selection.saving ? 'Verifying the model selection...'
+    if (discarding) send.title = 'Discarding the saved run.';
+    else if (action === 'resume' && send.disabled) send.title = verifyingResume || selection.saving ? 'Verifying the model selection...'
       : !selection.ready || selection.available === false || !selection.profile?.is_configured ? 'Choose an available, configured model before resuming.'
       : 'Resume unavailable. Review or discard the saved run.';
     pauseResponse.classList.toggle('hidden', !request?.pauseAvailable);
     pauseResponse.disabled = finishing || state.conversationLoading || Boolean(request?.pauseRequested);
     chat.querySelectorAll('[data-requires-resolved-work]').forEach(button => {
-      button.disabled = optionsLocked || (button.hasAttribute('data-starts-response') && Boolean(activeRequest));
+      button.disabled = optionsLocked;
     });
     chat.querySelectorAll('[data-recovers-response]').forEach(button => {
-      button.disabled = Boolean(activeRequest) || button.dataset.recoversResponse === 'true';
+      button.disabled = optionsLocked || button.dataset.recoversResponse === 'true';
     });
     messageEditor?.updateSave();
   }
@@ -349,7 +349,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         action.type = 'button';
         action.className = 'quiet-btn';
         action.dataset.mutatesConversation = '';
-        action.disabled = Boolean(activeRequest) || recovery.used === true;
+        action.disabled = isGenerating() || recovery.used === true;
         action.dataset.recoversResponse = String(recovery.used === true);
         action.textContent = 'Summarize once & retry…';
         action.onclick = () => recoverResponse(recovery);
@@ -439,7 +439,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     const textEl = el.querySelector('.message-text');
     const attachments = role === 'user' ? createMessageAttachments({
       onReuse: reuseAttachment,
-      isLocked: () => isGenerating() || state.conversationLoading || state.resumePreparing || hasSavedWait()
+      isLocked: () => isGenerating() || state.conversationLoading || resumePreparations.has(state.conversationId) || hasSavedWait()
     }) : null;
     if (attachments) {
       messageAttachments.set(el, attachments);
@@ -490,8 +490,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       edit.type = 'button';
       edit.dataset.mutatesConversation = '';
       edit.dataset.requiresResolvedWork = '';
-      edit.dataset.startsResponse = '';
-      edit.disabled = Boolean(activeRequest) || hasSavedWait();
+      edit.disabled = isGenerating() || hasSavedWait();
       edit.innerHTML = '<i data-lucide="pencil"></i>';
       edit.setAttribute('title', 'Edit message');
       edit.setAttribute('aria-label', 'Edit message');
@@ -504,8 +503,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       regenerate.type = 'button';
       regenerate.dataset.mutatesConversation = '';
       regenerate.dataset.requiresResolvedWork = '';
-      regenerate.dataset.startsResponse = '';
-      regenerate.disabled = Boolean(activeRequest) || hasSavedWait();
+      regenerate.disabled = isGenerating() || hasSavedWait();
       regenerate.innerHTML = '<i data-lucide="rotate-cw"></i>';
       regenerate.setAttribute('title', 'Regenerate response');
       regenerate.setAttribute('aria-label', 'Regenerate response');
@@ -548,15 +546,21 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     adoptModel?.(state.conversationId, preparedProfile);
   }
 
+  function bindRequestConversation(request, id) {
+    const previousKey = request.key;
+    request.conversationId = id;
+    if (previousKey === id || activeRequests.get(previousKey) !== request || activeRequests.has(id)) return false;
+    activeRequests.delete(previousKey);
+    request.key = id;
+    activeRequests.set(id, request);
+    state.requestFeedback.delete(previousKey);
+    if (request.items.length) state.requestFeedback.set(id, request.items);
+    return true;
+  }
+
   function assignRequestConversation(request, event, profile) {
     const wasVisible = visibleRequest(request);
-    const previousKey = request.key;
-    request.conversationId = request.key = event.conversation_id;
-    if (previousKey !== request.key) {
-      state.requestFeedback.delete(previousKey);
-      if (request.items.length) state.requestFeedback.set(request.key, request.items);
-    }
-    if (wasVisible && state.conversationId !== request.conversationId) onStart(event, profile);
+    if (bindRequestConversation(request, event.conversation_id) && wasVisible) onStart(event, profile);
   }
 
   function recordWorkEvent(request, event) {
@@ -708,8 +712,9 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   async function openConversation(id, preserveScroll = false) {
     if (messageEditor?.saving && !preserveScroll) return;
     const previousKey = viewKey();
-    const loadingRequest = activeRequest?.conversationId === id ? activeRequest : null;
-    const wasSettled = Boolean(loadingRequest?.settled);
+    const loading = [...activeRequests.values()]
+      .filter(request => request.key === id || (typeof request.key === 'symbol' && request.submitted))
+      .map(request => ({ request, settled: request.settled }));
     const loadVersion = ++state.conversationLoadVersion;
     conversationNavigation?.abort();
     const navigation = new AbortController();
@@ -719,12 +724,17 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     updateComposerState();
     closeMobileSidebar();
     let data;
+    let loadedRequest;
     try {
       const response = await fetch(`/api/conversations/${id}`, { signal });
       if (!response.ok) throw new Error('Could not open conversation.');
       data = await response.json();
-      if (loadingRequest && loadVersion === state.conversationLoadVersion
-        && ((!wasSettled && loadingRequest.settled) || loadingRequest !== activeRequest)) {
+      // A draft can be saved and listed before its stream delivers start.
+      loadedRequest = loading.find(({ request }) => request.key === id || (request.workspaceSessionId
+        && request.workspaceSessionId === data.workspace?.session_id));
+      const request = loadedRequest?.request;
+      if (request && loadVersion === state.conversationLoadVersion
+        && ((!loadedRequest.settled && request.settled) || activeRequests.get(request.key) !== request)) {
         const current = await fetch(`/api/conversations/${id}`, { signal });
         if (!current.ok) throw new Error('Could not refresh conversation.');
         data = await current.json();
@@ -742,6 +752,10 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     if (loadVersion !== state.conversationLoadVersion) return false;
     leaveRequestView(id);
     switchDraftText(id);
+    const savedDraft = loadedRequest?.request;
+    if (typeof savedDraft?.key === 'symbol' && savedDraft.workspaceSessionId === data.workspace?.session_id) {
+      bindRequestConversation(savedDraft, data.id);
+    }
     messageEditor = null;
     const sameConversation = state.conversationId === data.id;
     state.conversationId = data.id;
@@ -850,11 +864,11 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
   async function deleteConversation(item) {
     if (messageEditor?.saving) return;
-    if (activeRequest?.conversationId === item.id) return toast('Stop the response before deleting this conversation.', 'info');
+    if (activeRequests.has(item.id)) return toast('Stop the response before deleting this conversation.', 'info');
     const deleted = await showActionDialog({ title: 'Delete conversation?', description: `Delete ${nameInText(item.title, 'this conversation')}? This cannot be undone.`,
       confirmLabel: 'Delete conversation', danger: true,
       async onConfirm() {
-        if (activeRequest?.conversationId === item.id) throw new Error('Stop the response before deleting this conversation.');
+        if (activeRequests.has(item.id)) throw new Error('Stop the response before deleting this conversation.');
         const response = await fetch(`/api/conversations/${item.id}`, { method: 'DELETE' });
         if (!response.ok) throw new Error((await readResponseError(response)).message);
       }
@@ -872,7 +886,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   function editUserMessage(messageIndex, currentContent, message, editButton) {
-    if (activeRequest || state.resumePreparing || state.conversationLoading || hasSavedWait() || !state.conversationId) return;
+    if (isGenerating() || resumePreparations.has(state.conversationId) || state.conversationLoading || hasSavedWait() || !state.conversationId) return;
     if (messageEditor) {
       messageEditor.input.focus();
       return;
@@ -907,7 +921,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
     function updateSave() {
       const content = input.value.trim();
-      save.disabled = editor.saving || Boolean(activeRequest) || state.resumePreparing || state.conversationLoading
+      save.disabled = editor.saving || activeRequests.has(conversationId) || resumePreparations.has(conversationId) || state.conversationLoading
         || hasSavedWait() || !content || content === currentContent.trim();
     }
 
@@ -996,7 +1010,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     if (state.workContextUnavailable || (hasSavedWait() && !options.resumeRun)) return toast(waitMessage(), 'info');
     if (state.conversationLoading) return toast('Wait for the conversation to finish loading.', 'info');
     const text = options.prompt ?? prompt.value.trim();
-    if ((!text && !options.approvalDecision) || activeRequest || state.resumePreparing || discardingRuns.has(state.conversationId)) return;
+    if ((!text && !options.approvalDecision) || isGenerating() || resumePreparations.has(state.conversationId) || discardingRuns.has(state.conversationId)) return;
     chat.querySelectorAll('[data-transient-response]').forEach(message => {
       disposeMessageDisclosures(message);
       message.remove();
@@ -1016,13 +1030,12 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       workStart: null, workStep: null, workOutput: null, workUpdate: null,
       submitted: false, settled: false, stopping: false, pauseRequested: false, pauseAvailable: false
     };
-    activeRequest = request;
+    activeRequests.set(request.key, request);
     const atPreparationOrigin = () => requestViewVersion === state.conversationLoadVersion && Boolean(visibleRequest(request));
     state.requestFeedback.delete(request.key);
     mountRequest(request);
     renderRequestFeedback();
     syncRequestView();
-    onRequestChange(request);
     scrollDown(false);
     if (!options.preserveDraft) {
       prompt.value = '';
@@ -1108,6 +1121,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       if (!atPreparationOrigin()) throw new DOMException('Conversation changed during preparation.', 'AbortError');
       const workspaceContext = options.recoveryId || options.resumeRun ? {} : await prepare(getWorkspaceContext);
       requestScope = workspaceContext;
+      request.workspaceSessionId = workspaceContext.workspace_session_id;
       controller.signal.throwIfAborted();
       if (!atPreparationOrigin()) throw new DOMException('Conversation changed during preparation.', 'AbortError');
       const explorationContext = options.recoveryId || options.resumeRun || !exploration
@@ -1422,13 +1436,11 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
           toast('Could not refresh the saved conversation. Reopen it and review usage before continuing.', 'warning');
         }
       } finally {
-        if (activeRequest === request) {
+        if (activeRequests.get(request.key) === request) {
           const wasVisible = visibleRequest(request);
           const wasNearBottom = wasVisible && isNearBottom();
-          activeRequest = null;
-          onRequestChange(null);
+          activeRequests.delete(request.key);
           if (wasVisible) syncRequestView();
-          else updateComposerState();
           if (wasNearBottom) scrollDown(false);
         }
       }
@@ -1436,17 +1448,17 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   async function resumeWorkRun({ conversationId, run, source }) {
-    if (activeRequest || state.conversationLoading || state.resumePreparing || discardingRuns.has(conversationId) || messageEditor || run.status !== 'paused' || !source) return;
+    if (activeRequests.has(conversationId) || state.conversationLoading || resumePreparations.has(conversationId) || discardingRuns.has(conversationId) || messageEditor || run.status !== 'paused' || !source) return;
     const version = state.conversationVersion;
     const viewVersion = state.conversationLoadVersion;
     const boundary = resumeBoundary(run);
-    const isCurrent = () => !activeRequest && !state.conversationLoading && !state.workContextUnavailable && !messageEditor && state.conversationId === conversationId
+    const isCurrent = () => !activeRequests.has(conversationId) && !state.conversationLoading && !state.workContextUnavailable && !messageEditor && state.conversationId === conversationId
       && state.conversationVersion === version && state.conversationLoadVersion === viewVersion
       && resumeBoundary(state.pausedRun || {}) === boundary;
     if (!isCurrent()) return;
     const regenerating = run.kind === 'regeneration';
     let resumeTarget;
-    state.resumePreparing = true;
+    resumePreparations.add(conversationId);
     updateComposerState();
     try {
       await refreshModelSelection(conversationId);
@@ -1467,8 +1479,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       if (isCurrent()) toast(error.message || 'Could not verify the selected model. Review it in the model picker before resuming.', 'warning');
       return;
     } finally {
-      state.resumePreparing = false;
-      updateComposerState();
+      resumePreparations.delete(conversationId);
+      if (state.conversationId === conversationId) updateComposerState();
     }
     if (!resumeTarget || !isCurrent()) return;
     const previousReplyCreatedAt = regenerating
@@ -1486,7 +1498,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
   async function decideWorkApproval({ conversationId, run, source }, decision) {
     const revision = run.pending_approval?.revision;
-    if (activeRequest || state.resumePreparing || discardingRuns.has(conversationId) || state.conversationLoading || state.workContextUnavailable || messageEditor || state.conversationId !== conversationId
+    if (activeRequests.has(conversationId) || resumePreparations.has(conversationId) || discardingRuns.has(conversationId) || state.conversationLoading || state.workContextUnavailable || messageEditor || state.conversationId !== conversationId
       || state.approvalRun?.id !== run.id || state.approvalRun.pending_approval?.revision !== revision
       || !Number.isSafeInteger(revision) || revision < 1) return;
     await sendMessage({ prompt: source?.content || '', appendUser: false, preserveDraft: true, approvalDecision: decision,
@@ -1499,7 +1511,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   async function stopWorkRun({ conversationId, run }) {
     const waiting = run.status === 'waiting_approval';
     const boundary = saved => JSON.stringify([resumeBoundary(saved || {}), saved?.pending_approval?.revision]);
-    const isCurrent = () => !isGenerating() && !state.resumePreparing && !state.conversationLoading && state.conversationId === conversationId
+    const isCurrent = () => !isGenerating() && !resumePreparations.has(conversationId) && !state.conversationLoading && state.conversationId === conversationId
       && !discardingRuns.has(conversationId) && boundary(waiting ? state.approvalRun : state.pausedRun) === boundary(run);
     if (!isCurrent()) return;
     const viewVersion = state.conversationLoadVersion;
@@ -1566,16 +1578,18 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   async function regenerateResponse({ userIndex, content, sourceCreatedAt, hasFollowing }) {
-    if (activeRequest || state.resumePreparing || state.conversationLoading || hasSavedWait() || !state.conversationId || messageEditor) return;
+    if (isGenerating() || resumePreparations.has(state.conversationId) || state.conversationLoading || hasSavedWait() || !state.conversationId || messageEditor) return;
     const conversationId = state.conversationId;
     const version = state.conversationVersion;
+    const viewVersion = state.conversationLoadVersion;
     if (!await showActionDialog({ title: 'Regenerate response?',
       description: (hasFollowing ? 'Once successful, the new response will replace this response and remove all following messages.'
         : 'Once successful, the new response will replace this response.')
         + ' Uses the attachments saved with the original message.'
         + ` ${exploration?.describeSelection() || 'Work tools are off for this response.'}`,
       confirmLabel: 'Regenerate', danger: hasFollowing })) return;
-    if (activeRequest || state.resumePreparing || state.conversationLoading || hasSavedWait() || state.conversationId !== conversationId || state.conversationVersion !== version) return;
+    if (isGenerating() || resumePreparations.has(conversationId) || state.conversationLoading || hasSavedWait()
+      || messageEditor || state.conversationId !== conversationId || state.conversationVersion !== version || state.conversationLoadVersion !== viewVersion) return;
     // The server keeps the original branch until regeneration completes successfully.
     const previousReplyCreatedAt = messageMetadata.get([...chat.querySelectorAll('.message.user, .message.assistant')][userIndex + 1])?.created_at;
     [...chat.querySelectorAll('.message.user, .message.assistant')].slice(userIndex + 1).forEach((message) => {
@@ -1587,14 +1601,16 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   async function recoverResponse(recovery) {
-    if (activeRequest || state.resumePreparing || state.conversationLoading || hasSavedWait() || messageEditor || recovery.used || !state.conversationId) return;
+    if (isGenerating() || resumePreparations.has(state.conversationId) || state.conversationLoading || hasSavedWait() || messageEditor || recovery.used || !state.conversationId) return;
     const conversationId = state.conversationId;
     const version = state.conversationVersion;
+    const viewVersion = state.conversationLoadVersion;
     const calls = Number.isSafeInteger(recovery.summary_call_limit) ? recovery.summary_call_limit : 'the configured number of';
     if (!await showActionDialog({ title: 'Summarize once and retry?',
       description: `Use ${nameInText(recovery.profile_name, 'the failed connection')} to summarize older complete turns. This can make up to ${calls} paid summary calls and one paid reply request. Reuse the failed request's question, workspace, and attachments, and preserve its latest complete turn. The summary is used only for this attempt. Automatic memory and saved memory stay unchanged.${recovery.replaces_following ? ' If successful, the new response replaces the selected response and removes all following messages.' : ''}`,
       confirmLabel: 'Allow summary & retry', danger: recovery.replaces_following === true })) return;
-    if (activeRequest || state.resumePreparing || state.conversationLoading || hasSavedWait() || state.conversationId !== conversationId || state.conversationVersion !== version || recovery.used) return;
+    if (isGenerating() || resumePreparations.has(conversationId) || state.conversationLoading || hasSavedWait() || messageEditor
+      || state.conversationId !== conversationId || state.conversationVersion !== version || state.conversationLoadVersion !== viewVersion || recovery.used) return;
     recovery.used = true;
     const messages = [...chat.querySelectorAll('.message.user, .message.assistant')];
     const recoveryUserIndex = Number.isSafeInteger(recovery.user_index) && recovery.user_index >= 0 ? recovery.user_index : undefined;
@@ -1639,7 +1655,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     };
   }
 
-  return { init, newChat, forgetRemovedConversations, prepareExploration, resumeWorkRun, decideWorkApproval, stopWorkRun, setPausedRun, setApprovalRun, updateComposerState, setUsageVisibility, setResponseUsageVisibility, renderUsageContent, usageFooter, isGenerating, getPausedRun: () => state.pausedRun,
+  return { init, newChat, forgetRemovedConversations, prepareExploration, resumeWorkRun, decideWorkApproval, stopWorkRun, setPausedRun, setApprovalRun, updateComposerState, setUsageVisibility, setResponseUsageVisibility, renderUsageContent, usageFooter, isGenerating, getActiveRequest: visibleRequest, getPausedRun: () => state.pausedRun,
     setWorkspaceVersion(id, version, binding) {
       if (id !== state.conversationId || !Number.isSafeInteger(version)) return;
       state.conversationVersion = version;

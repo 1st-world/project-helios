@@ -14,7 +14,6 @@ const toolLabels = { helios_project_list_files: 'List files', helios_project_sea
 const toolIcons = { helios_project_list_files: 'folder', helios_project_search_filename: 'file-search', helios_project_search_text: 'search', helios_project_read_file: 'file-text' };
 const activeStates = new Set(['preparing', 'model', 'tools', 'ready']);
 const dormantStates = new Set(['paused', 'waiting_approval']);
-const responseActions = new Set(['resume-run', 'approve-read', 'deny-read']);
 const mutatingActions = new Set(['approve-read', 'deny-read', 'resume-run', 'stop-run', 'prepare-request']);
 const workScopeLabels = new Map([['workspace', 'Current workspace'], ['working_copy', 'Working copy only']]);
 
@@ -57,7 +56,6 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
   let conversationId = null;
   let generation = 0;
   let busy = false;
-  let responsePending = false;
   let composerLocked = false;
   let pageLoading = false;
   let approvalRefreshPending = false;
@@ -109,8 +107,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
   }
 
   function actionDisabled(card, action) {
-    return busy || (responsePending && responseActions.has(action))
-      || Boolean(card.pendingMutation || card.pendingActions?.has(action));
+    return busy || Boolean(card.pendingMutation || card.pendingActions?.has(action));
   }
 
   function updateActionControls(card) {
@@ -1245,7 +1242,6 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     },
     describeSelection: () => choice.checked ? 'Explore project is selected for this response.' : 'Work tools are off for this response.',
     setGenerating(value) { busy = value; updateChoice(); },
-    setResponsePending(value) { responsePending = value; cards.forEach(updateActionControls); },
     setComposerLocked(value) {
       if (composerLocked === value) return;
       composerLocked = value;

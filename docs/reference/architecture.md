@@ -14,7 +14,7 @@ Technical reference for Helios `0.6.0-alpha`, covering implementation boundaries
 4. Server-Sent Events stream progress, public summaries, answer text, and usage back to the browser.
 5. Completed replies are adopted into the conversation, raw activity and results stay in the run store, and per-call usage goes to the separate ledger. **Stop**, **Pause**, **Resume**, and model handoff preserve their ownership and cleanup checks.
 
-The browser keeps the response stream and its attachment references with the originating request when the visible conversation changes. Returning to that conversation combines the current transcript and run history with the in-flight response. A tab admits one active response request at a time, and the server serializes requests for each conversation independently. Closing the browser stream still triggers server-side cleanup.
+The browser keeps independent response requests for each conversation. Each stream retains its attachment references and model call input counts when the visible conversation changes. Returning to a conversation combines its saved transcript and run history with its in-flight response. The browser and server admit one active response request per conversation, so different conversations can run at the same time. Closing a stream triggers cleanup of that request on the server.
 
 ## Development and structure
 

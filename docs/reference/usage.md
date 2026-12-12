@@ -24,6 +24,7 @@ After you select **Send**, a status indicator tracks preparation, waiting for th
 
 - **Memory summary preparation**: When a separate summary call starts, the indicator shows **Generating memory summary · Additional model call**, which may incur charges. Once earlier messages are evaluated, **Waiting for model** adds **Using conversation memory** or **Using original history**. Stopping before the reply starts restores the question and keeps any reported usage.
 - **Stopping and controls**: During generation, the composer's **Send** button becomes **Stop** in the same position, and **Work tools** runs add **Pause after current step** to its left. In ordinary responses, stopped output stays visible as an explicitly incomplete result until you reopen the conversation or send another question, and is excluded from saved history. Cancelled regeneration keeps the previous answer. Cancellation never subtracts reported usage or costs, and calls without reported usage remain unknown rather than `0`.
+- **Concurrent conversations**: After sending a message, you can switch to another conversation or start a new one while the first response continues. Return to a conversation to see its progress or use **Stop** or **Pause after current step** for that response.
 
 ### Reasoning summary
 

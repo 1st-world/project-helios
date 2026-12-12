@@ -24,7 +24,7 @@ const profiles = createProfiles({ isGenerating: () => chat.isGenerating(), onMod
   } });
 const contextUsage = createContextUsage({ getWorkspace: workspace.getWorkspaceInfo,
   getModelSelection: profiles.getModelSelection, getAttachments: workspace.getAttachmentReferences,
-  getPausedRun: () => chat.getPausedRun() });
+  getPausedRun: () => chat.getPausedRun(), getActiveRequest: () => chat.getActiveRequest() });
 const exploration = createWorkRuns({
   getWorkspace: workspace.getWorkspaceInfo,
   chooseWorkspace: workspace.chooseWorkspace,
@@ -65,23 +65,17 @@ const chat = createChat({
   adoptWorkspace: workspace.adoptConversation,
   clearFocusFiles: workspace.clearFocusFiles,
   openSettings: profiles.openSettings,
-  onRequestChange(request) {
-    contextUsage.setRequest(request);
-    exploration.setResponsePending(Boolean(request));
-  },
   onInputContextEvent: contextUsage.updateCall,
   onDraftChange: contextUsage.refresh,
   onMemoryUpdated: () => contextUsage.refresh({ force: true }),
-  onConversationChange(id) {
-    usage.selectConversation(id);
-    contextUsage.refresh({ force: true });
-  },
+  onConversationChange: id => usage.selectConversation(id),
   onGeneratingChange(value) {
     workspace.setGenerating(value);
     profiles.setGenerating(value);
     usage.setGenerating(value);
     exploration.setGenerating(value);
     workToolSettings.updateState();
+    contextUsage.refresh({ force: true });
   }
 });
 const workToolSettings = createWorkToolSettings({ getWorkspace: workspace.getWorkspaceInfo, isGenerating: chat.isGenerating });
