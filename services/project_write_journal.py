@@ -24,6 +24,7 @@ from services.workspace_service import WorkspaceService
 
 JOURNAL_TABLE = "work_project_writes"
 _UNRESOLVED = "(status='pending' OR (status='needs_recovery' AND acknowledged_at IS NULL))"
+_EVIDENCE_TARGET_KEY = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.target_key') END"
 _ACKNOWLEDGED_TARGET_COLUMN = (
     "acknowledged_target_ref TEXT CHECK("
     "(acknowledged_at IS NULL AND acknowledged_target_ref IS NULL) OR "
@@ -62,6 +63,7 @@ def _directory_entry_key(parent: tuple | list, name: str) -> str:
             or not isinstance(name, str) or name in {"", ".", ".."}
             or any(character in name for character in ("/", "\\", "\0", ":"))):
         raise ValueError("Invalid write journal target key.")
+    name.encode("utf-8")
     return json.dumps(
         [parent, name.casefold()], ensure_ascii=False, allow_nan=False, separators=(",", ":"),
     )
@@ -214,24 +216,27 @@ class ProjectWriteJournal:
         )
         for row in connection.execute(f"SELECT {JOURNAL_COLUMNS} FROM work_project_writes").fetchall():
             binding = dict(zip(_BINDING_FIELDS, row[:_BINDING_SIZE], strict=True))
-            try:
-                key = decode_storage_json(binding["target_key"])
-                if not isinstance(key, list) or len(key) != 2:
-                    raise ValueError
-                binding["target_key"] = _directory_entry_key(*key)
-            except (TypeError, ValueError, RecursionError):
-                raise ValueError("Invalid legacy Workspace write journal target key.") from None
             raw, checksum = row[-2:]
+            target = None
             try:
                 evidence = _decode_evidence(raw, checksum)
                 if set(evidence) != _LEGACY_EVIDENCE_FIELDS:
                     raise ValueError
+                target = _target_key(read_project_target_revision(evidence["base"]))
+                binding["target_key"] = target
                 upgraded = _encode_evidence({**evidence, **binding})
                 ProjectWriteAttempt.from_row((*binding.values(), *row[_BINDING_SIZE:-2], *upgraded))
                 raw, checksum = upgraded
             except (ValueError, TypeError, RecursionError):
-                # Keep corrupt evidence intact and retain the entry's existing block under its normalized key.
-                pass
+                # Preserve damaged evidence and fall back to the old reservation if needed.
+                if target is None:
+                    try:
+                        key = decode_storage_json(binding["target_key"])
+                        if not isinstance(key, list) or len(key) != 2:
+                            raise ValueError
+                        binding["target_key"] = _directory_entry_key(*key)
+                    except (TypeError, ValueError, RecursionError):
+                        raise ValueError("Invalid legacy Workspace write journal target key.") from None
             connection.execute(
                 "UPDATE work_project_writes SET target_key=?, evidence=?, evidence_sha256=? WHERE id=?",
                 (binding["target_key"], raw, checksum, binding["id"]),
@@ -248,6 +253,10 @@ class ProjectWriteJournal:
             "CREATE INDEX IF NOT EXISTS work_project_writes_unresolved_target "
             f"ON work_project_writes(target_key) WHERE {_UNRESOLVED}",
         )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS work_project_writes_unresolved_evidence_target "
+            f"ON work_project_writes(({_EVIDENCE_TARGET_KEY})) WHERE {_UNRESOLVED}",
+        )
 
     def get(self, attempt_id: str) -> ProjectWriteAttempt:
         """Read a private attempt independently of the lifetime of its run."""
@@ -263,11 +272,16 @@ class ProjectWriteJournal:
     ) -> ProjectWriteAttempt | None:
         """Find the existing attempt for this exact dispatch, including resolved ones."""
         row = self.connection.execute(
-            f"SELECT {JOURNAL_COLUMNS} FROM work_project_writes WHERE run_id=? AND conversation_id=? "
+            f"SELECT {JOURNAL_COLUMNS} FROM work_project_writes WHERE run_id=? "
             "AND response_id=? AND call_id=? AND execution_revision=?",
-            (run_id, conversation_id, response_id, call_id, execution_revision),
+            (run_id, response_id, call_id, execution_revision),
         ).fetchone()
-        return ProjectWriteAttempt.from_row(row) if row else None
+        if row is None:
+            return None
+        attempt = ProjectWriteAttempt.from_row(row)
+        if attempt.conversation_id != conversation_id:
+            raise ProjectProposalError("project_write_journal_unavailable")
+        return attempt
 
     def record(
         self, run: dict, response_id: str, call_id: str, proposal: PreparedProjectProposal, *,
@@ -285,9 +299,13 @@ class ProjectWriteJournal:
             target = _target_key(base)
         except ValueError:
             raise ProjectProposalError("project_write_journal_unavailable") from None
+        # A mismatched row still reserves the target named in its evidence.
         blocking = self.connection.execute(
-            f"SELECT status FROM work_project_writes WHERE target_key=? AND {_UNRESOLVED} LIMIT 1",
-            (target,),
+            "SELECT status FROM ("
+            f"SELECT status FROM work_project_writes WHERE {_UNRESOLVED} AND target_key=? UNION ALL "
+            f"SELECT status FROM work_project_writes WHERE {_UNRESOLVED} AND {_EVIDENCE_TARGET_KEY}=?"
+            ") ORDER BY status='pending' DESC LIMIT 1",
+            (target, target),
         ).fetchone()
         if blocking:
             code = "project_write_target_busy" if blocking[0] == "pending" else "project_write_recovery_required"
