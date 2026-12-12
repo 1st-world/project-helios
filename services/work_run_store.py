@@ -2105,7 +2105,7 @@ class WorkRunStore:
     def begin_project_write(
         self, run_id: str, conversation_id: str, response_id: str, call_id: str, *,
         expected_conversation_version: int, expected_execution_revision: int,
-        staged_sha256: str, staged_identity: tuple,
+        staged_sha256: str, staged_identity: tuple, artifact_id: str | None = None,
     ) -> tuple[ProjectWriteAttempt, bool]:
         """Commit the approved attempt before publication and report repeated calls without reauthorizing them."""
         if type(expected_execution_revision) is not int:
@@ -2122,7 +2122,7 @@ class WorkRunStore:
             )
             attempt = self.write_journal.record(
                 run, response_id, call_id, proposal, review=review,
-                staged_sha256=staged_sha256, staged_identity=staged_identity,
+                staged_sha256=staged_sha256, staged_identity=staged_identity, artifact_id=artifact_id,
             )
         return attempt, True
 
@@ -2606,10 +2606,7 @@ class WorkRunStore:
             raise ValueError("Active work runs cannot be deleted.")
         identities = self._run_attachment_ids(run)
         with self.connection:
-            self.connection.execute(
-                "DELETE FROM work_project_writes WHERE run_id=? AND status IN ('applied', 'unchanged')",
-                (run_id,),
-            )
+            self.write_journal.forget_resolved(run_id)
             self.connection.execute("DELETE FROM work_runs WHERE id=?", (run_id,))
         with self._attachment_lock:
             self._attachment_owners.pop(run_id, None)
@@ -2629,10 +2626,7 @@ class WorkRunStore:
             except WorkContextUnavailableError:
                 logger.warning("Skipped damaged unfinished work while forgetting conversation (run_id=%s)", row[0])
         with self.connection:
-            self.connection.execute(
-                "DELETE FROM work_project_writes WHERE conversation_id=? AND status IN ('applied', 'unchanged')",
-                (conversation_id,),
-            )
+            self.write_journal.forget_resolved(conversation_id, conversation=True)
             self.connection.execute(
                 "DELETE FROM work_project_proposals WHERE run_id IN ("
                 f"SELECT id FROM ({_WORK_PROTECTION_QUERY}) WHERE conversation_id=? AND NOT protected)",

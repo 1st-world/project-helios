@@ -24,13 +24,19 @@ RECOVERY_DIRECTORY = re.compile(
     rf"(?:{re.escape(RECOVERY_COPY_PREFIX)}[0-9a-f]{{32}}|{re.escape(RECOVERY_STAGE_PREFIX)}[0-9a-z_]+)",
     re.IGNORECASE | re.ASCII,
 )
+PROJECT_WRITE_ARTIFACT_PREFIX = ".helios-write-"
+PROJECT_WRITE_ARTIFACT_ID = re.compile(r"[0-9a-f]{32}")
+_PROJECT_WRITE_ARTIFACT = re.compile(
+    rf"{re.escape(PROJECT_WRITE_ARTIFACT_PREFIX)}{PROJECT_WRITE_ARTIFACT_ID.pattern}\.(?:stage|original)",
+    re.IGNORECASE | re.ASCII,
+)
 SQLITE_SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
 REGISTRY_STAGE_PREFIXES = (".helios-profiles-", ".helios-settings-")
 
 
-def _is_recovery_path(path: Path) -> bool:
-    """Identify paths within app-generated staging or recovery folders."""
-    return any(RECOVERY_DIRECTORY.fullmatch(part) for part in path.parts)
+def _is_private_artifact_path(path: Path) -> bool:
+    """Identify paths reserved for application recovery folders and write artifacts."""
+    return any(RECOVERY_DIRECTORY.fullmatch(part) or _PROJECT_WRITE_ARTIFACT.fullmatch(part) for part in path.parts)
 
 
 class ProjectReadError(ValueError):
@@ -149,7 +155,7 @@ class ProjectAccess:
 
     def _runtime(self, path: Path) -> bool:
         """Protect host stores and their backups, staging files, and sidecars."""
-        if _is_recovery_path(path):
+        if _is_private_artifact_path(path):
             return True
         name = path.name.casefold()
         parent = path.parent

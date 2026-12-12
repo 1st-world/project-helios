@@ -12,12 +12,13 @@ import stat
 from dataclasses import dataclass, field
 from hashlib import sha256
 from itertools import chain, islice
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 from services.bounded_io import read_bounded
 from services.local_work import check_local_cancelled
 from services.project_access import (
+    PROJECT_WRITE_ARTIFACT_ID, PROJECT_WRITE_ARTIFACT_PREFIX,
     ProjectAccess, ProjectReadError, directory_identity, final_handle_path, is_link, signature,
 )
 from services.workspace_service import WorkspaceService
@@ -192,10 +193,10 @@ class ProjectTargetReader:
         return access
 
     def _check_open_file(
-        self, path: Path, source: BinaryIO, original: os.stat_result, parents: tuple, access: ProjectAccess,
+        self, path: Path, source: BinaryIO, original: os.stat_result, parents: tuple, *, access: ProjectAccess | None,
     ) -> None:
         """Require the open handle to still name the authorized regular file and parent chain."""
-        if (str(access.resolve(self.approved_path)) != str(path)
+        if ((access is not None and str(access.resolve(self.approved_path)) != str(path))
                 or directory_identity(path.parent) != parents
                 or str(final_handle_path(source.fileno(), path)) != str(path)):
             raise ProjectTargetConflict("path_changed")
@@ -206,6 +207,59 @@ class ProjectTargetReader:
                 or _file_identity(current) != _file_identity(original)
                 or signature(opened) != signature(original) or signature(current) != signature(original)):
             raise ProjectTargetConflict("file_changed")
+
+    def inspect_parked_original(self, expected: ProjectTargetRevision, artifact_id: str) -> tuple[bool, bool]:
+        """Verify the private original and report observed absence of the approved target."""
+        if not PROJECT_WRITE_ARTIFACT_ID.fullmatch(artifact_id) or self.approved_path != expected.path:
+            raise ProjectTargetConflict("path_changed")
+        if self.root_identity != expected.workspace[-1]:
+            raise ProjectTargetConflict("workspace_changed")
+        relative_parent = PurePosixPath(expected.path).parent.as_posix()
+
+        def checked_parent() -> Path:
+            """Recheck the owning directory and ignore policy at the recorded path."""
+            access = self._access()
+            try:
+                parent = access.resolve(relative_parent)
+                if (str(parent) != str(self.root / relative_parent) or directory_identity(parent) != expected.parents):
+                    raise ProjectTargetConflict("path_changed")
+                if access.policy_stamp(parent) != expected.policy:
+                    raise ProjectTargetConflict("access_changed")
+            except ProjectTargetConflict:
+                raise
+            except (OSError, ProjectReadError) as exc:
+                raise ProjectTargetConflict(_target_failure_reason(exc)) from None
+            return parent
+
+        parent = checked_parent()
+        parked = parent / f"{PROJECT_WRITE_ARTIFACT_PREFIX}{artifact_id}.original"
+        try:
+            original = parked.lstat()
+        except FileNotFoundError:
+            verified = False
+        else:
+            if (is_link(original) or _file_identity(original) != expected.file_identity
+                    or original.st_size > MAX_TARGET_BYTES):
+                raise ProjectTargetConflict("file_changed")
+            flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            # The journal can inspect this exact leaf after verifying the approved parent and original identity.
+            with open(parked, "rb", opener=lambda path, _: os.open(path, flags)) as source:
+                self._check_open_file(parked, source, original, expected.parents, access=None)
+                data = read_bounded(source, MAX_TARGET_BYTES)
+                self._check_open_file(parked, source, original, expected.parents, access=None)
+            if len(data) != original.st_size or sha256(data).hexdigest() != expected.content_sha256:
+                raise ProjectTargetConflict("file_changed")
+            verified = True
+
+        try:
+            (parent / PurePosixPath(expected.path).name).lstat()
+        except FileNotFoundError:
+            target_absent = True
+        else:
+            target_absent = False
+        checked_parent()
+        return verified, target_absent
 
     def read(self) -> ProjectTargetSnapshot:
         """Read a bounded byte snapshot under the current pinned Workspace authority."""
@@ -225,14 +279,14 @@ class ProjectTargetReader:
         try:
             policy = access.policy_stamp(path.parent)
             with access.open_file(path) as source:
-                self._check_open_file(path, source, original, parents, access)
+                self._check_open_file(path, source, original, parents, access=access)
                 if original.st_size > MAX_TARGET_BYTES:
                     raise ProjectReadError("project_target_too_large")
                 content = read_bounded(source, MAX_TARGET_BYTES)
                 current_access = self._access()
                 if current_access.policy_stamp(path.parent) != policy:
                     raise ProjectTargetConflict("access_changed")
-                self._check_open_file(path, source, original, parents, current_access)
+                self._check_open_file(path, source, original, parents, access=current_access)
                 if self._binding() != self.binding:
                     raise ProjectTargetConflict("workspace_changed")
                 if len(content) != original.st_size:

@@ -15,10 +15,10 @@ from typing import Literal, get_args
 from uuid import uuid4
 
 from services.json_storage import decode_storage_json
-from services.project_access import ProjectReadError
+from services.project_access import PROJECT_WRITE_ARTIFACT_ID, ProjectReadError
 from services.project_change_set import read_project_target_revision
 from services.project_proposal import PreparedProjectProposal, ProjectProposalError
-from services.project_target import ProjectTargetReader, ProjectTargetRevision
+from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision
 from services.workspace_service import WorkspaceService
 
 
@@ -54,6 +54,8 @@ _LEGACY_EVIDENCE_FIELDS = {
     "approval_revision", "review_revision", "review_sha256",
 }
 _EVIDENCE_FIELDS = _LEGACY_EVIDENCE_FIELDS | set(_BINDING_FIELDS)
+_PARKED_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {"artifact_id"}
+_RECOVERY_SCOPE_CONFLICTS = {"workspace_changed", "path_changed", "access_changed"}
 
 
 def _directory_entry_key(parent: tuple | list, name: str) -> str:
@@ -129,6 +131,12 @@ def _same_mode_and_attributes(identity: tuple, base: ProjectTargetRevision) -> b
     return (identity[3], identity[5]) == (base.file_identity[3], base.file_identity[5])
 
 
+def _valid_parked_evidence(artifact_id: object, base: ProjectTargetRevision, identity: tuple) -> bool:
+    """Require a private artifact name and both creation times for the NTFS publication method."""
+    return (isinstance(artifact_id, str) and PROJECT_WRITE_ARTIFACT_ID.fullmatch(artifact_id) is not None
+            and base.file_identity[2] is not None and identity[2] is not None)
+
+
 @dataclass(frozen=True)
 class ProjectWriteAttempt:
     """Keep the exact reviewed bases and staging evidence private to the writer."""
@@ -153,6 +161,7 @@ class ProjectWriteAttempt:
     base: ProjectTargetRevision = field(repr=False)
     result_sha256: str = field(repr=False)
     replacement_identity: tuple = field(repr=False)
+    artifact_id: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_row(cls, row: tuple) -> "ProjectWriteAttempt":
@@ -162,7 +171,7 @@ class ProjectWriteAttempt:
             status, created, checked, reason, acknowledged, acknowledged_ref, raw, checksum = row[_BINDING_SIZE:]
             evidence = _decode_evidence(raw, checksum)
             revision = binding["execution_revision"]
-            if (set(evidence) != _EVIDENCE_FIELDS
+            if (set(evidence) not in (_EVIDENCE_FIELDS, _PARKED_EVIDENCE_FIELDS)
                     or any(type(evidence[key]) is not type(value) or evidence[key] != value
                            for key, value in binding.items())
                     or type(revision) is not int or revision < 1
@@ -183,13 +192,14 @@ class ProjectWriteAttempt:
             digests = (evidence["review_sha256"], evidence["result_sha256"])
             if (not _valid_replacement_identity(identity, base)
                     or not _same_mode_and_attributes(identity, base)
+                    or ("artifact_id" in evidence and not _valid_parked_evidence(evidence["artifact_id"], base, identity))
                     or not all(map(_digest, digests))
                     or base.content_sha256 == digests[1]
                     or not all(type(evidence[key]) is int and evidence[key] > 0
                                for key in ("approval_revision", "review_revision"))):
                 raise ValueError
             return cls(*row[:-2], evidence["approval_revision"], evidence["review_revision"], digests[0],
-                       base, digests[1], identity)
+                       base, digests[1], identity, evidence.get("artifact_id"))
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError, OverflowError):
             raise ProjectProposalError("project_write_journal_unavailable") from None
 
@@ -285,7 +295,7 @@ class ProjectWriteJournal:
 
     def record(
         self, run: dict, response_id: str, call_id: str, proposal: PreparedProjectProposal, *,
-        review: dict, staged_sha256: str, staged_identity: tuple,
+        review: dict, staged_sha256: str, staged_identity: tuple, artifact_id: str | None = None,
     ) -> ProjectWriteAttempt:
         """Reserve one publication within the caller's approved and locked transaction."""
         if not self.connection.in_transaction:
@@ -293,7 +303,8 @@ class ProjectWriteJournal:
         base = proposal.base
         if (staged_sha256 != proposal.result_sha256
                 or not _valid_replacement_identity(staged_identity, base)
-                or not _same_mode_and_attributes(staged_identity, base)):
+                or not _same_mode_and_attributes(staged_identity, base)
+                or (artifact_id is not None and not _valid_parked_evidence(artifact_id, base, staged_identity))):
             raise ProjectProposalError("project_write_stage_changed")
         try:
             target = _target_key(base)
@@ -328,6 +339,7 @@ class ProjectWriteJournal:
             "approval_revision": run["approval_revision"],
             "review_revision": review["revision"],
             "review_sha256": review["sha256"],
+            **({"artifact_id": artifact_id} if artifact_id is not None else {}),
         })
         self.connection.execute(
             "INSERT INTO work_project_writes "
@@ -348,6 +360,25 @@ class ProjectWriteJournal:
     def has_live_run(self, attempt: ProjectWriteAttempt) -> bool:
         """Check whether the run may still be publishing this attempt."""
         return self._may_publish(attempt.run_id)
+
+    def forget_resolved(self, owner_id: str, *, conversation: bool = False) -> None:
+        """Remove resolved records whose cleanup does not depend on retained artifact evidence."""
+        owner_column = "conversation_id" if conversation else "run_id"
+        rows = self.connection.execute(
+            f"SELECT {JOURNAL_COLUMNS} FROM work_project_writes "
+            f"WHERE {owner_column}=? AND status IN ('applied', 'unchanged')",
+            (owner_id,),
+        ).fetchall()
+        for row in rows:
+            try:
+                attempt = ProjectWriteAttempt.from_row(row)
+            except ProjectProposalError:
+                continue
+            if attempt.artifact_id is None:
+                self.connection.execute(
+                    "DELETE FROM work_project_writes WHERE id=? AND status=? AND evidence=? AND evidence_sha256=?",
+                    (attempt.id, attempt.status, *row[-2:]),
+                )
 
     def settle(
         self, attempt: ProjectWriteAttempt, outcome: WriteOutcome, reason: str, *, recovery: bool = False,
@@ -382,6 +413,8 @@ class ProjectWriteJournal:
         if (current != attempt or current.status != "needs_recovery" or current.acknowledged_at is not None
                 or self.has_live_run(current)):
             raise ProjectProposalError("project_write_recovery_changed")
+        if current.artifact_id is not None:
+            raise ProjectProposalError("project_write_recovery_required")
 
     def acknowledge_recovery(
         self, attempt: ProjectWriteAttempt, *, verified_target: ProjectTargetRevision,
@@ -410,8 +443,12 @@ def inspect_project_write(
         reader = ProjectTargetReader(workspace, base.path, protected)
         if reader.root_identity != base.workspace[5]:
             return "needs_recovery", "workspace_changed"
+        if attempt.artifact_id is not None:
+            return _inspect_parked_write(attempt, reader, attempt.artifact_id)
         current = reader.read().revision
-    except (ProjectReadError, OSError, RuntimeError):
+    except (ProjectReadError, OSError, RuntimeError) as exc:
+        if isinstance(exc, ProjectTargetConflict) and exc.reason in _RECOVERY_SCOPE_CONFLICTS:
+            return "needs_recovery", exc.reason
         return "needs_recovery", "target_unverified"
     if current.path != base.path or current.parents != base.parents:
         return "needs_recovery", "path_changed"
@@ -426,3 +463,35 @@ def inspect_project_write(
             return "needs_recovery", "replacement_identity_unverified"
         return "applied", "replacement_verified"
     return "conflicted", "target_differs"
+
+
+def _inspect_parked_write(
+    attempt: ProjectWriteAttempt, reader: ProjectTargetReader, artifact_id: str,
+) -> tuple[WriteOutcome, str]:
+    """Classify a two-rename interruption while preserving custody of the original."""
+    base = attempt.base
+    try:
+        parked, target_absent = reader.inspect_parked_original(base, artifact_id)
+    except (OSError, ProjectReadError, RuntimeError) as exc:
+        if isinstance(exc, ProjectTargetConflict) and exc.reason in _RECOVERY_SCOPE_CONFLICTS:
+            raise
+        return "needs_recovery", "parked_original_unverified"
+    if target_absent:
+        return "needs_recovery", "original_parked" if parked else "target_unverified"
+    current = reader.read().revision
+    if current.path != base.path or current.parents != base.parents:
+        return "needs_recovery", "path_changed"
+    if current.policy != base.policy:
+        return "needs_recovery", "access_changed"
+    if not parked:
+        if (current.file_identity, current.content_sha256) == (base.file_identity, base.content_sha256):
+            return "unchanged", "base_verified"
+        return "needs_recovery", "parked_original_unverified"
+    staged = attempt.replacement_identity
+    actual = current.file_identity
+    if actual[:2] != staged[:2] or current.content_sha256 != attempt.result_sha256:
+        return "needs_recovery", "publication_target_occupied"
+    # NTFS can give the staged file the original creation time when reusing the target name.
+    if actual[2] not in (staged[2], base.file_identity[2]) or actual[3:] != staged[3:]:
+        return "needs_recovery", "replacement_identity_unverified"
+    return "applied", "replacement_verified"
