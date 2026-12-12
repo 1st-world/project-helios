@@ -19,6 +19,7 @@ from services.project_access import PROJECT_WRITE_ARTIFACT_ID, ProjectReadError
 from services.project_change_set import read_project_target_revision
 from services.project_proposal import PreparedProjectProposal, ProjectProposalError
 from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision
+from services.project_write_windows import ProjectWriteMetadataUnverified, WindowsProjectWrite
 from services.workspace_service import WorkspaceService
 
 
@@ -31,6 +32,7 @@ _ACKNOWLEDGED_TARGET_COLUMN = (
     "(status='needs_recovery' AND acknowledged_at IS NOT NULL AND acknowledged_target_ref IS NOT NULL "
     "AND length(acknowledged_target_ref)=64 AND acknowledged_target_ref NOT GLOB '*[^0-9a-f]*'))"
 )
+_CLEANUP_COLUMN = "artifacts_cleaned_at TEXT CHECK(artifacts_cleaned_at IS NULL OR status IN ('applied', 'unchanged'))"
 JOURNAL_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS work_project_writes ("
     "id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, run_id TEXT NOT NULL, segment_id TEXT NOT NULL, "
@@ -38,7 +40,7 @@ JOURNAL_SCHEMA = (
     "target_key TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN "
     "('pending', 'applied', 'unchanged', 'conflicted', 'needs_recovery')), "
     "created_at TEXT NOT NULL, checked_at TEXT, reason TEXT, evidence TEXT NOT NULL, evidence_sha256 TEXT NOT NULL, "
-    f"acknowledged_at TEXT, {_ACKNOWLEDGED_TARGET_COLUMN}, "
+    f"acknowledged_at TEXT, {_ACKNOWLEDGED_TARGET_COLUMN}, {_CLEANUP_COLUMN}, "
     "UNIQUE(run_id, response_id, call_id, execution_revision));"
 )
 _BINDING_FIELDS = ("id", "conversation_id", "run_id", "segment_id", "response_id", "call_id",
@@ -46,7 +48,9 @@ _BINDING_FIELDS = ("id", "conversation_id", "run_id", "segment_id", "response_id
 _BINDING_SIZE = len(_BINDING_FIELDS)
 _STATE_COLUMNS = ", ".join((*_BINDING_FIELDS, "status", "created_at", "checked_at", "reason"))
 LEGACY_JOURNAL_COLUMNS = f"{_STATE_COLUMNS}, evidence, evidence_sha256"
-JOURNAL_COLUMNS = f"{_STATE_COLUMNS}, acknowledged_at, acknowledged_target_ref, evidence, evidence_sha256"
+_ACKNOWLEDGED_COLUMNS = f"{_STATE_COLUMNS}, acknowledged_at, acknowledged_target_ref"
+PRE_CLEANUP_JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, evidence, evidence_sha256"
+JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, evidence, evidence_sha256"
 WriteOutcome = Literal["applied", "unchanged", "conflicted", "needs_recovery"]
 _WRITE_OUTCOMES = get_args(WriteOutcome)
 _LEGACY_EVIDENCE_FIELDS = {
@@ -155,6 +159,7 @@ class ProjectWriteAttempt:
     reason: str | None
     acknowledged_at: str | None
     acknowledged_target_ref: str | None = field(repr=False)
+    artifacts_cleaned_at: str | None
     approval_revision: int
     review_revision: int
     review_sha256: str = field(repr=False)
@@ -163,12 +168,19 @@ class ProjectWriteAttempt:
     replacement_identity: tuple = field(repr=False)
     artifact_id: str | None = field(default=None, repr=False)
 
+    def matches_replacement_identity(self, identity: tuple) -> bool:
+        """Match the staged file, allowing tunneling only for attempts with parked-original evidence."""
+        staged = self.replacement_identity
+        creation_times = (staged[2],) if self.artifact_id is None else (staged[2], self.base.file_identity[2])
+        return (staged[2] is not None and identity[:2] == staged[:2]
+                and identity[2] in creation_times and identity[3:] == staged[3:])
+
     @classmethod
     def from_row(cls, row: tuple) -> "ProjectWriteAttempt":
         """Reconstruct one durable attempt or fail closed on damaged evidence."""
         try:
             binding = dict(zip(_BINDING_FIELDS, row[:_BINDING_SIZE], strict=True))
-            status, created, checked, reason, acknowledged, acknowledged_ref, raw, checksum = row[_BINDING_SIZE:]
+            status, created, checked, reason, acknowledged, acknowledged_ref, cleaned, raw, checksum = row[_BINDING_SIZE:]
             evidence = _decode_evidence(raw, checksum)
             revision = binding["execution_revision"]
             if (set(evidence) not in (_EVIDENCE_FIELDS, _PARKED_EVIDENCE_FIELDS)
@@ -183,7 +195,9 @@ class ProjectWriteAttempt:
                                                 or not reason.strip()))
                     or (acknowledged is None and acknowledged_ref is not None)
                     or (acknowledged is not None and (status != "needs_recovery" or not _timestamp(acknowledged)
-                                                    or not _digest(acknowledged_ref)))):
+                                                    or not _digest(acknowledged_ref)))
+                    or (cleaned is not None and (status not in {"applied", "unchanged"}
+                                                 or "artifact_id" not in evidence or not _timestamp(cleaned)))):
                 raise ValueError
             base = read_project_target_revision(evidence["base"])
             if _target_key(base) != binding["target_key"] or not isinstance(evidence["replacement_identity"], list):
@@ -251,6 +265,11 @@ class ProjectWriteJournal:
                 "UPDATE work_project_writes SET target_key=?, evidence=?, evidence_sha256=? WHERE id=?",
                 (binding["target_key"], raw, checksum, binding["id"]),
             )
+
+    @staticmethod
+    def add_artifact_cleanup_column(connection: sqlite3.Connection) -> None:
+        """Keep prior outcomes unchanged while making retained artifacts discoverable."""
+        connection.execute(f"ALTER TABLE work_project_writes ADD COLUMN {_CLEANUP_COLUMN}")
 
     @staticmethod
     def ensure_indexes(connection: sqlite3.Connection) -> None:
@@ -361,6 +380,28 @@ class ProjectWriteJournal:
         """Check whether the run may still be publishing this attempt."""
         return self._may_publish(attempt.run_id)
 
+    def awaiting_artifact_cleanup(self) -> list[str]:
+        """Find settled attempts still responsible for one or both private artifact names."""
+        rows = self.connection.execute(
+            "SELECT id, run_id FROM work_project_writes WHERE status IN ('applied', 'unchanged') "
+            "AND artifacts_cleaned_at IS NULL AND CASE WHEN json_valid(evidence) "
+            "THEN json_type(evidence, '$.artifact_id') IS NOT NULL ELSE 0 END ORDER BY rowid",
+        )
+        return [identity for identity, run_id in rows if not self._may_publish(run_id)]
+
+    def mark_artifacts_cleaned(self, attempt: ProjectWriteAttempt) -> ProjectWriteAttempt:
+        """Record cleanup after both names are clear while keeping the dispatch receipt."""
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            current = self.get(attempt.id)
+            if (current == attempt and current.status in {"applied", "unchanged"}
+                    and current.artifact_id is not None and current.artifacts_cleaned_at is None):
+                self.connection.execute(
+                    "UPDATE work_project_writes SET artifacts_cleaned_at=? WHERE id=?", (_utc(), current.id),
+                )
+                return self.get(current.id)
+            return current
+
     def forget_resolved(self, owner_id: str, *, conversation: bool = False) -> None:
         """Remove resolved records whose cleanup does not depend on retained artifact evidence."""
         owner_column = "conversation_id" if conversation else "run_id"
@@ -374,10 +415,11 @@ class ProjectWriteJournal:
                 attempt = ProjectWriteAttempt.from_row(row)
             except ProjectProposalError:
                 continue
-            if attempt.artifact_id is None:
+            if attempt.artifact_id is None or attempt.artifacts_cleaned_at is not None:
                 self.connection.execute(
-                    "DELETE FROM work_project_writes WHERE id=? AND status=? AND evidence=? AND evidence_sha256=?",
-                    (attempt.id, attempt.status, *row[-2:]),
+                    "DELETE FROM work_project_writes WHERE id=? AND status=? AND artifacts_cleaned_at IS ? "
+                    "AND evidence=? AND evidence_sha256=?",
+                    (attempt.id, attempt.status, attempt.artifacts_cleaned_at, *row[-2:]),
                 )
 
     def settle(
@@ -458,7 +500,7 @@ def inspect_project_write(
         return "unchanged", "base_verified"
     if (current.content_sha256 == attempt.result_sha256
             and current.file_identity[:2] == attempt.replacement_identity[:2]):
-        if (current.file_identity != attempt.replacement_identity or attempt.replacement_identity[2] is None
+        if (not attempt.matches_replacement_identity(current.file_identity)
                 or not _same_mode_and_attributes(current.file_identity, base)):
             return "needs_recovery", "replacement_identity_unverified"
         return "applied", "replacement_verified"
@@ -491,7 +533,11 @@ def _inspect_parked_write(
     actual = current.file_identity
     if actual[:2] != staged[:2] or current.content_sha256 != attempt.result_sha256:
         return "needs_recovery", "publication_target_occupied"
-    # NTFS can give the staged file the original creation time when reusing the target name.
-    if actual[2] not in (staged[2], base.file_identity[2]) or actual[3:] != staged[3:]:
+    if not attempt.matches_replacement_identity(actual):
         return "needs_recovery", "replacement_identity_unverified"
+    try:
+        with WindowsProjectWrite(reader, base, artifact_id) as writer:
+            writer.verify_published_metadata(attempt)
+    except (OSError, ProjectProposalError):
+        return "needs_recovery", ProjectWriteMetadataUnverified.code
     return "applied", "replacement_verified"

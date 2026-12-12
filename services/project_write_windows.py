@@ -1,0 +1,482 @@
+"""Stage, rename, and remove verified Workspace files by handle on local NTFS."""
+
+import ctypes
+import os
+import stat
+from contextlib import ExitStack, contextmanager
+from ctypes import wintypes
+from hashlib import sha256
+from pathlib import Path
+from struct import Struct
+
+from services.bounded_io import read_bounded
+from services.local_work import check_local_cancelled
+from services.project_access import PROJECT_WRITE_ARTIFACT_PREFIX, ProjectReadError, final_handle_path, is_link, signature
+from services.project_proposal import ProjectProposalError
+from services.project_target import MAX_TARGET_BYTES, ProjectTargetConflict, ProjectTargetReader, file_identity
+
+
+_READ = 0x80000000
+_WRITE = 0x40000000
+_DELETE = 0x00010000
+_SYNCHRONIZE = 0x00100000
+_SHARE_READ = 1
+_SHARE_WRITE = 2
+_OPEN_EXISTING = 3
+_OPEN_REPARSE_POINT = 0x00200000
+_BACKUP_SEMANTICS = 0x02000000
+_INVALID_HANDLE = ctypes.c_void_p(-1).value
+_SUPPORTED_ATTRIBUTES = 0x20 | 0x80 | 0x2000  # Archive, normal, and not content indexed.
+_MAX_EA_BYTES = 64 * 1024
+_EA_HEADER = Struct("<IBBH")  # FILE_FULL_EA_INFORMATION through EaValueLength.
+_KERNEL_EA_PREFIX = b"$KERNEL."
+
+
+class ProjectWriteMetadataUnverified(ProjectProposalError):
+    """Retain the recovery lock when metadata cannot be verified after placement."""
+
+    code = "replacement_metadata_unverified"
+
+    def __init__(self) -> None:
+        """Expose the same recovery reason for publication and restart checks."""
+        super().__init__(self.code)
+
+
+class _UnicodeString(ctypes.Structure):
+    """Describe a counted UTF-16 leaf name for a native relative open."""
+
+    _fields_ = [("length", wintypes.USHORT), ("capacity", wintypes.USHORT), ("buffer", ctypes.c_void_p)]
+
+
+class _ObjectAttributes(ctypes.Structure):
+    """Anchor one native file operation to an open directory handle."""
+
+    _fields_ = [("length", wintypes.ULONG), ("root", wintypes.HANDLE),
+                ("name", ctypes.POINTER(_UnicodeString)), ("attributes", wintypes.ULONG),
+                ("security", ctypes.c_void_p), ("quality_of_service", ctypes.c_void_p)]
+
+
+class _IoStatus(ctypes.Structure):
+    """Receive the status and byte information returned by a native operation."""
+
+    _fields_ = [("status", ctypes.c_void_p), ("information", ctypes.c_size_t)]
+
+
+class _RenameInfo(ctypes.Structure):
+    """Lay out a native same-directory rename with replacement disabled."""
+
+    _fields_ = [("flags", wintypes.ULONG), ("root", wintypes.HANDLE),
+                ("name_length", wintypes.ULONG), ("name", wintypes.WCHAR * 1)]
+
+
+class _FileId(ctypes.Structure):
+    """Read the volume serial number and NTFS file ID from a directory handle."""
+
+    _fields_ = [("volume", ctypes.c_uint64), ("identifier", ctypes.c_ubyte * 16)]
+
+
+class _AttributeTag(ctypes.Structure):
+    """Read attributes and the reparse tag from an opened entry."""
+
+    _fields_ = [("attributes", wintypes.DWORD), ("tag", wintypes.DWORD)]
+
+
+class _BasicInfo(ctypes.Structure):
+    """Update Windows file attributes while leaving all timestamps unspecified."""
+
+    _fields_ = [(name, ctypes.c_int64) for name in ("creation", "access", "write", "change")] + [
+        ("attributes", wintypes.DWORD),
+    ]
+
+
+class _StreamInfo(ctypes.Structure):
+    """Identify the unnamed NTFS data stream and detect additional streams."""
+
+    _fields_ = [("next", wintypes.DWORD), ("length", wintypes.DWORD), ("size", ctypes.c_int64),
+                ("allocation", ctypes.c_int64), ("name", wintypes.WCHAR * 1)]
+
+
+def _bind(library, name, result, *arguments):
+    """Use the declared Windows ABI rather than ctypes' integer defaults."""
+    function = getattr(library, name)
+    function.restype = result
+    function.argtypes = arguments
+    return function
+
+
+def _leaf_bytes(name):
+    """Keep native relative opens and renames confined to one directory entry."""
+    if not name or name in {".", ".."} or any(char in name for char in "\\/:\0"):
+        raise ProjectTargetConflict("path_changed")
+    return name.encode("utf-16-le")
+
+
+def _require_kernel_eas(data: bytes) -> None:
+    """Accept a complete list containing only the kernel-managed EA namespace."""
+    offset = 0
+    while offset + _EA_HEADER.size <= len(data):
+        next_entry, _, name_length, value_length = _EA_HEADER.unpack_from(data, offset)
+        name_start = offset + _EA_HEADER.size
+        name_end = name_start + name_length
+        entry_end = name_end + 1 + value_length
+        name = data[name_start:name_end]
+        if (entry_end > len(data) or data[name_end] != 0 or b"\0" in name
+                or len(name) <= len(_KERNEL_EA_PREFIX) or not name.upper().startswith(_KERNEL_EA_PREFIX)):
+            break
+        if not next_entry and len(data) - entry_end < 4:
+            return
+        if next_entry % 4 or offset + next_entry < entry_end:
+            break
+        offset += next_entry
+    raise ProjectProposalError("project_write_metadata_unsupported")
+
+
+class _WindowsFiles:
+    """Expose the narrow set of Windows handle operations used by the publisher."""
+
+    def __init__(self):
+        """Load local filesystem APIs only when running on Windows."""
+        if os.name != "nt":
+            raise ProjectProposalError("project_write_platform_unsupported")
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        nt = ctypes.WinDLL("ntdll")
+        security = ctypes.WinDLL("advapi32", use_last_error=True)
+        handle, word, pointer = wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p
+        native_info = (handle, ctypes.POINTER(_IoStatus), pointer, wintypes.ULONG, ctypes.c_int)
+        self.create = _bind(kernel, "CreateFileW", handle, wintypes.LPCWSTR, word, word, pointer, word, word, handle)
+        self.close = _bind(kernel, "CloseHandle", wintypes.BOOL, handle)
+        self.get_info = _bind(kernel, "GetFileInformationByHandleEx", wintypes.BOOL, handle, ctypes.c_int, pointer, word)
+        self.set_info = _bind(kernel, "SetFileInformationByHandle", wintypes.BOOL, handle, ctypes.c_int, pointer, word)
+        self.drive_type = _bind(kernel, "GetDriveTypeW", wintypes.UINT, wintypes.LPCWSTR)
+        self.volume = _bind(kernel, "GetVolumeInformationByHandleW", wintypes.BOOL, handle, wintypes.LPWSTR,
+                            word, pointer, pointer, pointer, wintypes.LPWSTR, word)
+        self.nt_create = _bind(nt, "NtCreateFile", wintypes.LONG, ctypes.POINTER(handle), word,
+                               ctypes.POINTER(_ObjectAttributes), ctypes.POINTER(_IoStatus), pointer,
+                               word, word, word, word, pointer, word)
+        self.nt_set = _bind(nt, "NtSetInformationFile", wintypes.LONG, *native_info)
+        self.nt_query = _bind(nt, "NtQueryInformationFile", wintypes.LONG, *native_info)
+        self.nt_query_ea = _bind(nt, "NtQueryEaFile", wintypes.LONG, handle, ctypes.POINTER(_IoStatus), pointer,
+                                 word, wintypes.BOOLEAN, pointer, word, pointer, wintypes.BOOLEAN)
+        self.dos_error = _bind(nt, "RtlNtStatusToDosError", wintypes.ULONG, wintypes.LONG)
+        self.get_security = _bind(security, "GetKernelObjectSecurity", wintypes.BOOL, handle, word, pointer, word,
+                                  ctypes.POINTER(word))
+
+    def _check_native(self, status):
+        """Raise an OS error for a failed native call."""
+        if status < 0:
+            raise ctypes.WinError(self.dos_error(status))
+
+    @contextmanager
+    def directory(self, path):
+        """Keep a directory from being renamed through ordinary Windows sharing."""
+        handle = self.create(str(path), 0x80, _SHARE_READ | _SHARE_WRITE, None, _OPEN_EXISTING,
+                             _OPEN_REPARSE_POINT | _BACKUP_SEMANTICS, None)
+        if handle == _INVALID_HANDLE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield handle
+        finally:
+            self.close(handle)
+
+    def inspect_directory(self, handle, expected):
+        """Verify the opened directory identity without following a reparse point."""
+        attributes, identity = _AttributeTag(), _FileId()
+        self._get(handle, 9, attributes)  # FileAttributeTagInfo
+        self._get(handle, 18, identity)  # FileIdInfo
+        if (not attributes.attributes & 0x10 or attributes.attributes & 0x400
+                or (identity.volume, int.from_bytes(identity.identifier, "little")) != expected):
+            raise ProjectTargetConflict("path_changed")
+
+    def require_ntfs(self, anchor, parent):
+        """Admit only a fixed local NTFS volume."""
+        name = ctypes.create_unicode_buffer(32)
+        if (self.drive_type(anchor) != 3
+                or not self.volume(parent, None, 0, None, None, None, name, len(name))
+                or name.value != "NTFS"):
+            raise ProjectProposalError("project_write_platform_unsupported")
+
+    def file(self, parent, name, *, create=False, restore_times=False):
+        """Open an exact adjacent file or exclusively create a delete-on-close stage."""
+        import msvcrt
+
+        length = len(_leaf_bytes(name))
+        buffer = ctypes.create_unicode_buffer(name)
+        leaf = _UnicodeString(length, ctypes.sizeof(buffer), ctypes.addressof(buffer))
+        attributes = _ObjectAttributes(ctypes.sizeof(_ObjectAttributes), parent, ctypes.pointer(leaf), 0x40, None, None)
+        handle = wintypes.HANDLE()
+        options = _OPEN_REPARSE_POINT | 0x40 | 0x20  # Non-directory, synchronous I/O.
+        self._check_native(self.nt_create(
+            ctypes.byref(handle), _READ | _DELETE | _SYNCHRONIZE | (_WRITE if create else 0) | (0x100 if restore_times else 0),
+            ctypes.byref(attributes), ctypes.byref(_IoStatus()), None, 0x80 if create else 0,
+            _SHARE_READ, 2 if create else 1, options | (0x1000 if create else 0), None, 0,
+        ))
+        try:
+            descriptor = msvcrt.open_osfhandle(handle.value, os.O_BINARY | (os.O_RDWR if create else os.O_RDONLY))
+        except BaseException:
+            self.close(handle)
+            raise
+        try:
+            return os.fdopen(descriptor, "r+b" if create else "rb", buffering=0)
+        except BaseException:
+            os.close(descriptor)
+            raise
+
+    @staticmethod
+    def handle(file):
+        """Resolve the Windows handle owned by an open Python file."""
+        import msvcrt
+
+        return msvcrt.get_osfhandle(file.fileno())
+
+    def _get(self, handle, kind, value):
+        """Read bounded metadata for an open handle."""
+        if not self.get_info(handle, kind, ctypes.byref(value), ctypes.sizeof(value)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def _set(self, file, kind, value):
+        """Change metadata on a verified handle only."""
+        if not self.set_info(self.handle(file), kind, ctypes.byref(value), ctypes.sizeof(value)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def security(self, file):
+        """Read a bounded owner, group, discretionary ACL, and integrity label descriptor."""
+        descriptor = ctypes.create_string_buffer(64 * 1024)
+        length = wintypes.DWORD()
+        if not self.get_security(self.handle(file), 0x17, descriptor, len(descriptor), ctypes.byref(length)):
+            raise ProjectProposalError("project_write_metadata_unsupported")
+        return descriptor.raw[:length.value]
+
+    def require_plain_data(self, file):
+        """Reject named streams and non-kernel extended attributes a replacement would lose."""
+        handle = self.handle(file)
+        metadata = wintypes.ULONG()
+        stream_buffer = ctypes.create_string_buffer(256)
+        try:
+            self._check_native(self.nt_query(
+                handle, ctypes.byref(_IoStatus()), ctypes.byref(metadata), ctypes.sizeof(metadata), 7,
+            ))  # FileEaInformation
+            self._get(handle, 7, stream_buffer)  # FileStreamInfo
+        except OSError:
+            raise ProjectProposalError("project_write_metadata_unsupported") from None
+        if metadata.value:
+            self._require_only_kernel_eas(handle)
+        stream = _StreamInfo.from_buffer(stream_buffer)
+        name = stream_buffer.raw[_StreamInfo.name.offset:_StreamInfo.name.offset + stream.length]
+        if stream.next or name != "::$DATA".encode("utf-16-le"):
+            raise ProjectProposalError("project_write_metadata_unsupported")
+
+    def _require_only_kernel_eas(self, handle):
+        """Query all EA entries together and reject incomplete or failed enumeration."""
+        buffer = ctypes.create_string_buffer(_MAX_EA_BYTES)
+        io = _IoStatus()
+        status = self.nt_query_ea(handle, ctypes.byref(io), buffer, len(buffer), False, None, 0, None, True)
+        if status != 0 or not 0 < io.information <= len(buffer):
+            raise ProjectProposalError("project_write_metadata_unsupported")
+        _require_kernel_eas(buffer.raw[:io.information])
+
+    def set_attributes(self, file, attributes):
+        """Set the supported attributes after writing the new bytes."""
+        self._set(file, 0, _BasicInfo(attributes=attributes))
+
+    def set_creation_time(self, file, nanoseconds):
+        """Restore the approved creation time if a rollback reused another entry's name."""
+        windows_ticks = nanoseconds // 100 + 116_444_736_000_000_000
+        self._set(file, 0, _BasicInfo(creation=windows_ticks))
+
+    def keep_stage(self, file):
+        """Clear the kernel's delete-on-close flag once the journal owns the stage."""
+        self._set(file, 21, wintypes.DWORD(0x8))  # FileDispositionInfoEx, ON_CLOSE without DELETE.
+
+    def remove(self, file):
+        """Mark only the opened file for deletion when its handle closes."""
+        self._set(file, 4, wintypes.BOOL(True))  # FileDispositionInfo
+
+    def rename(self, file, name):
+        """Rename a verified source in its current parent without replacing a destination."""
+        encoded = _leaf_bytes(name)
+        buffer = ctypes.create_string_buffer(ctypes.sizeof(_RenameInfo) + len(encoded))
+        info = _RenameInfo.from_buffer(buffer)
+        info.name_length = len(encoded)
+        ctypes.memmove(ctypes.addressof(buffer) + _RenameInfo.name.offset, encoded, len(encoded))
+        self._check_native(self.nt_set(
+            self.handle(file), ctypes.byref(_IoStatus()), buffer, len(buffer), 10,
+        ))  # FileRenameInformation with NULL RootDirectory and one leaf.
+
+
+def _verify_open_file(file, path, expected, digest):
+    """Verify the exact directory entry, locked file identity, and bounded bytes before use."""
+    original = os.fstat(file.fileno())
+    if (is_link(original) or not stat.S_ISREG(original.st_mode) or original.st_nlink != 1
+            or (expected is not None and file_identity(original) != expected)
+            or original.st_size > MAX_TARGET_BYTES
+            or str(final_handle_path(file.fileno(), path)) != str(path)
+            or signature(path.lstat()) != signature(original)):
+        raise ProjectTargetConflict("file_changed")
+    file.seek(0)
+    data = read_bounded(file, MAX_TARGET_BYTES)
+    if (len(data) != original.st_size or sha256(data).hexdigest() != digest
+            or signature(os.fstat(file.fileno())) != signature(original)
+            or signature(path.lstat()) != signature(original)):
+        raise ProjectTargetConflict("file_changed")
+    return file_identity(original)
+
+
+class WindowsProjectWrite:
+    """Hold the verified parent and write handles across the journal reservation."""
+
+    def __init__(self, reader: ProjectTargetReader, base, artifact_id):
+        """Bind one NTFS operation to the approved target and adjacent artifact names."""
+        self.api = _WindowsFiles()
+        self.reader = reader
+        self.base = base
+        self.files = ExitStack()
+        self.target = reader.root / base.path
+        self.stage_path = self.target.with_name(f"{PROJECT_WRITE_ARTIFACT_PREFIX}{artifact_id}.stage")
+        self.parked = self.target.with_name(f"{PROJECT_WRITE_ARTIFACT_PREFIX}{artifact_id}.original")
+
+    def __enter__(self):
+        """Own all handles until publication or recovery exits."""
+        return self
+
+    def __exit__(self, *error):
+        """Close native handles and discard any stage that the journal did not adopt."""
+        return self.files.__exit__(*error)
+
+    def pin_parent(self):
+        """Hold and verify each ancestor before opening any file relative to its parent."""
+        paths = tuple(reversed(self.target.parents))
+        for path, expected in zip(paths, self.base.parents, strict=True):
+            parent = self.files.enter_context(self.api.directory(path))
+            self.api.inspect_directory(parent, expected)
+        self.parent = parent
+        self.api.require_ntfs(self.target.anchor, parent)
+        self.check_scope()
+
+    def check_scope(self):
+        """Recheck the approved parent and the policy without opening the target by path."""
+        self.reader.check_recovery_parent(self.base)
+
+    def stage_edit(self, replacement, result_sha256):
+        """Create and flush the replacement while holding the exact original file."""
+        self.pin_parent()
+        self.original = self.files.enter_context(self.api.file(self.parent, self.target.name, restore_times=True))
+        _verify_open_file(self.original, self.target, self.base.file_identity, self.base.content_sha256)
+        attributes = self.base.file_identity[5]
+        target_name = self.base.path.casefold()
+        if (not attributes or attributes & ~_SUPPORTED_ATTRIBUTES
+                or any(name.casefold() == target_name for name, _ in self.base.policy[2])):
+            raise ProjectProposalError("project_write_metadata_unsupported")
+        self.api.require_plain_data(self.original)
+        self.original_security = self.api.security(self.original)
+        check_local_cancelled()
+        self.stage = self.files.enter_context(self.api.file(self.parent, self.stage_path.name, create=True))
+        if self.stage.write(replacement) != len(replacement):
+            raise ProjectProposalError("project_write_stage_changed")
+        self.api.set_attributes(self.stage, attributes)
+        os.fsync(self.stage.fileno())
+        self._check_metadata(self.stage)
+        return _verify_open_file(self.stage, self.stage_path, None, result_sha256)
+
+    def _check_metadata(self, file):
+        """Require the stage and original to retain the supported security and stream metadata."""
+        self.api.require_plain_data(file)
+        if self.api.security(file) != self.original_security:
+            raise ProjectProposalError("project_write_metadata_unsupported")
+
+    def publish(self, attempt):
+        """Place and verify the replacement or restore the original into a vacant entry."""
+        self.check_scope()
+        _verify_open_file(self.original, self.target, self.base.file_identity, self.base.content_sha256)
+        _verify_open_file(self.stage, self.stage_path, attempt.replacement_identity, attempt.result_sha256)
+        self._check_metadata(self.original)
+        self._check_metadata(self.stage)
+        self.api.keep_stage(self.stage)
+        self.api.rename(self.original, self.parked.name)
+        try:
+            self.check_scope()
+            _verify_open_file(self.original, self.parked, self.base.file_identity, self.base.content_sha256)
+            self.api.rename(self.stage, self.target.name)
+        except (OSError, ProjectReadError):
+            self.restore(self.original)
+            raise
+        self.check_scope()
+        self._verify_placed(attempt, self.stage)
+        _verify_open_file(self.original, self.parked, self.base.file_identity, self.base.content_sha256)
+        try:
+            self._check_metadata(self.original)
+            self._check_metadata(self.stage)
+        except ProjectProposalError:
+            raise ProjectWriteMetadataUnverified() from None
+
+    def verify_published_metadata(self, attempt):
+        """Reopen the exact placed pair and verify the metadata before recovering an applied result."""
+        self.pin_parent()
+        with (self.api.file(self.parent, self.target.name) as destination,
+              self.api.file(self.parent, self.parked.name) as original):
+            self._verify_placed(attempt, destination)
+            _verify_open_file(original, self.parked, self.base.file_identity, self.base.content_sha256)
+            self.api.require_plain_data(original)
+            self.api.require_plain_data(destination)
+            if self.api.security(destination) != self.api.security(original):
+                raise ProjectWriteMetadataUnverified()
+            self.check_scope()
+
+    def _verify_placed(self, attempt, file):
+        """Match the staged result while allowing the recorded NTFS creation-time tunnel."""
+        current = _verify_open_file(file, self.target, None, attempt.result_sha256)
+        if not attempt.matches_replacement_identity(current):
+            raise ProjectTargetConflict("file_changed")
+
+    def restore(self, original):
+        """Restore a verified parked original only if the kernel finds the original name vacant."""
+        self.check_scope()
+        _verify_open_file(original, self.parked, self.base.file_identity, self.base.content_sha256)
+        self.api.rename(original, self.target.name)
+        expected = self.base.file_identity
+        restored = _verify_open_file(original, self.target, None, self.base.content_sha256)
+        if restored[:2] == expected[:2] and restored[3:] == expected[3:] and restored[2] != expected[2]:
+            self.api.set_creation_time(original, expected[2])
+        _verify_open_file(original, self.target, expected, self.base.content_sha256)
+
+    def open_parked(self):
+        """Hold and verify the journal's original before committing a restore decision."""
+        self.pin_parent()
+        original = self.files.enter_context(self.api.file(self.parent, self.parked.name, restore_times=True))
+        _verify_open_file(original, self.parked, self.base.file_identity, self.base.content_sha256)
+        return original
+
+    def clean(self, attempt):
+        """Remove verified private files after settlement without touching the destination."""
+        self.pin_parent()
+        self._clean_file(self.stage_path, attempt.replacement_identity, attempt.result_sha256)
+        if attempt.status == "applied" and not self._absent(self.parked):
+            with self.api.file(self.parent, self.target.name) as destination:
+                self._verify_placed(attempt, destination)
+                self.api.require_plain_data(destination)
+                self._clean_file(self.parked, self.base.file_identity, self.base.content_sha256,
+                                 security=self.api.security(destination))
+        self.check_scope()
+        return self._absent(self.stage_path) and self._absent(self.parked)
+
+    @staticmethod
+    def _absent(path):
+        """Distinguish a vacant name from an inaccessible or substituted entry."""
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return True
+        return False
+
+    def _clean_file(self, path, identity, digest, *, security=None):
+        """Verify a private file by handle and leave a replaced entry untouched."""
+        try:
+            file = self.api.file(self.parent, path.name)
+        except FileNotFoundError:
+            return
+        with file:
+            _verify_open_file(file, path, identity, digest)
+            self.api.require_plain_data(file)
+            if security is not None and self.api.security(file) != security:
+                raise ProjectProposalError("project_write_metadata_unsupported")
+            self.check_scope()
+            self.api.remove(file)

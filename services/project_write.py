@@ -1,18 +1,23 @@
-"""Prepare authorized edits and inspect interrupted publication attempts without modifying the Workspace."""
+"""Prepare approved edits, publish them on supported NTFS volumes, and reconcile interrupted writes."""
 
 import logging
 import sqlite3
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import uuid4
+
+import anyio
 
 from services.conversation_workspaces import ConversationWorkspaces
 from services.local_work import run_local
+from services.project_access import ProjectReadError
 from services.project_proposal import PreparedProjectProposal, ProjectProposalError, verify_project_edit
 from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision
 from services.project_write_journal import ProjectWriteAttempt, ProjectWriteJournal, inspect_project_write
+from services.project_write_windows import ProjectWriteMetadataUnverified, WindowsProjectWrite
 from services.work_run_store import WorkRunStore
 from services.workspace_service import WorkspaceService
 
@@ -75,6 +80,120 @@ async def prepare_claimed_project_edit(
     return VerifiedProjectEdit(proposal, replacement)
 
 
+async def publish_claimed_project_edit(
+    store: WorkRunStore, workspace: WorkspaceService, protected: list[Path], *,
+    run_id: str, conversation_id: str, response_id: str, call_id: str,
+    expected_conversation_version: int, expected_execution_revision: int,
+) -> ProjectWriteAttempt:
+    """Publish an approved call under its conversation request lease and return its durable outcome."""
+    journal = store.write_journal
+    previous = journal.previous(run_id, conversation_id, response_id, call_id, expected_execution_revision)
+    if previous is not None:
+        return previous
+    claim = {"run_id": run_id, "conversation_id": conversation_id, "response_id": response_id, "call_id": call_id,
+             "expected_conversation_version": expected_conversation_version,
+             "expected_execution_revision": expected_execution_revision}
+    edit = await prepare_claimed_project_edit(store, workspace, protected, **claim)
+    artifact_id = uuid4().hex
+    with ExitStack() as resources:
+        with _checked_workspace_snapshot(lambda: workspace) as snapshot:
+            reader = ProjectTargetReader(snapshot, edit.proposal.base.path, protected)
+            writer = resources.enter_context(WindowsProjectWrite(reader, edit.proposal.base, artifact_id))
+            try:
+                identity = await run_local(writer.stage_edit, edit.replacement, edit.proposal.result_sha256)
+                await anyio.lowlevel.checkpoint()
+            except OSError:
+                raise ProjectProposalError("project_write_target_unavailable") from None
+        attempt, acquired = store.begin_project_write(
+            **claim, staged_sha256=edit.proposal.result_sha256, staged_identity=identity, artifact_id=artifact_id,
+        )
+        if not acquired:
+            return attempt
+        # After reservation, finish this bounded local operation before releasing the conversation lease.
+        with anyio.CancelScope(shield=True):
+            try:
+                await run_local(writer.publish, attempt)
+            except ProjectWriteMetadataUnverified as exc:
+                outcome, reason = "needs_recovery", exc.code
+            except (OSError, ProjectReadError, ProjectProposalError):
+                resources.close()
+                try:
+                    with _checked_workspace_snapshot(lambda: workspace) as snapshot:
+                        outcome, reason = await run_local(inspect_project_write, attempt, snapshot, protected)
+                except _WorkspaceBindingConflict as exc:
+                    outcome, reason = "needs_recovery", exc.recovery_reason
+            else:
+                outcome, reason = "applied", "replacement_verified"
+            settled = journal.settle(attempt, outcome, reason)
+            resources.close()
+            return await cleanup_project_write_artifacts(journal, settled, lambda: workspace, protected)
+
+
+def _write_from_evidence(
+    workspace: WorkspaceService, attempt: ProjectWriteAttempt, protected: list[Path],
+) -> WindowsProjectWrite:
+    """Reopen a journaled operation under the same saved root and read options."""
+    base = attempt.base
+    if (attempt.artifact_id is None or
+            (str(workspace.root), workspace.read_options.ignore_hidden, workspace.read_options.use_gitignore)
+            != (base.workspace[0], *base.workspace[3:5])):
+        raise ProjectTargetConflict("workspace_changed")
+    reader = ProjectTargetReader(workspace, base.path, protected)
+    return WindowsProjectWrite(reader, base, attempt.artifact_id)
+
+
+async def cleanup_project_write_artifacts(
+    journal: ProjectWriteJournal, attempt: ProjectWriteAttempt, workspace_for: Callable[[], WorkspaceService | None],
+    protected: list[Path],
+) -> ProjectWriteAttempt:
+    """Finish idempotent artifact cleanup while preserving a settled result on every failure."""
+    if attempt.status not in {"applied", "unchanged"} or attempt.artifact_id is None or attempt.artifacts_cleaned_at:
+        return attempt
+
+    def clean(snapshot: WorkspaceService) -> bool:
+        """Remove exact artifacts using handles with the current Workspace authority."""
+        with _write_from_evidence(snapshot, attempt, protected) as writer:
+            return writer.clean(attempt)
+
+    try:
+        current = journal.get(attempt.id)
+        if current != attempt:
+            return current
+        with _checked_workspace_snapshot(workspace_for) as snapshot:
+            removed = await run_local(clean, snapshot)
+        if removed:
+            return journal.mark_artifacts_cleaned(attempt)
+    except (OSError, ProjectReadError, ProjectProposalError, sqlite3.Error):
+        logger.warning("Workspace write artifacts remain pending cleanup.")
+    return attempt
+
+
+async def restore_interrupted_project_write(
+    journal: ProjectWriteJournal, attempt: ProjectWriteAttempt, workspace_for: Callable[[], WorkspaceService | None],
+    protected: list[Path],
+) -> ProjectWriteAttempt:
+    """Restore a reviewed parked original only into a vacant name and reconcile the result."""
+    if (attempt.status != "needs_recovery" or attempt.artifact_id is None or attempt.acknowledged_at is not None
+            or journal.get(attempt.id) != attempt or journal.has_live_run(attempt)):
+        raise ProjectProposalError("project_write_recovery_changed")
+
+    try:
+        with ExitStack() as resources:
+            with _checked_workspace_snapshot(workspace_for) as snapshot:
+                writer = resources.enter_context(_write_from_evidence(snapshot, attempt, protected))
+                original = await run_local(writer.open_parked)
+                await anyio.lowlevel.checkpoint()
+            if journal.get(attempt.id) != attempt or journal.has_live_run(attempt):
+                raise ProjectProposalError("project_write_recovery_changed")
+            with anyio.CancelScope(shield=True):
+                await run_local(writer.restore, original)
+    except (OSError, ProjectReadError):
+        pass  # Even a raced restore must retain the observed outcome and any competing file.
+    with anyio.CancelScope(shield=True):
+        recovered = await recheck_project_write(journal, attempt, workspace_for, protected)
+        return await cleanup_project_write_artifacts(journal, recovered, workspace_for, protected)
+
+
 async def acknowledge_project_write_recovery(
     journal: ProjectWriteJournal, attempt: ProjectWriteAttempt, reviewed_target: ProjectTargetRevision,
     workspace_for: Callable[[], WorkspaceService | None], protected: list[Path],
@@ -122,3 +241,14 @@ async def reconcile_interrupted_project_writes(
             await recheck_project_write(journal, attempt, lambda: workspace_for(attempt.conversation_id), protected)
         except (ProjectProposalError, sqlite3.Error):
             logger.warning("Could not reconcile a Workspace write attempt.")
+    try:
+        cleanup = journal.awaiting_artifact_cleanup()
+    except sqlite3.Error:
+        logger.warning("Could not read settled Workspace writes awaiting cleanup.")
+        return
+    for attempt_id in cleanup:
+        try:
+            attempt = journal.get(attempt_id)
+            await cleanup_project_write_artifacts(journal, attempt, lambda: workspace_for(attempt.conversation_id), protected)
+        except (ProjectProposalError, sqlite3.Error):
+            logger.warning("Could not resume Workspace write artifact cleanup.")

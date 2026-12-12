@@ -60,7 +60,7 @@ def _target_failure_reason(error: OSError | ProjectReadError) -> str:
     return "path_changed"
 
 
-def _file_identity(info: os.stat_result) -> tuple:
+def file_identity(info: os.stat_result) -> tuple:
     """Identify the file and metadata that a future writer must preserve."""
     return (info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", None),
             info.st_mode, info.st_nlink, getattr(info, "st_file_attributes", 0))
@@ -203,42 +203,43 @@ class ProjectTargetReader:
         opened = os.fstat(source.fileno())
         current = path.lstat()
         if (is_link(current) or not stat.S_ISREG(current.st_mode)
-                or _file_identity(opened) != _file_identity(original)
-                or _file_identity(current) != _file_identity(original)
+                or file_identity(opened) != file_identity(original)
+                or file_identity(current) != file_identity(original)
                 or signature(opened) != signature(original) or signature(current) != signature(original)):
             raise ProjectTargetConflict("file_changed")
 
-    def inspect_parked_original(self, expected: ProjectTargetRevision, artifact_id: str) -> tuple[bool, bool]:
-        """Verify the private original and report observed absence of the approved target."""
-        if not PROJECT_WRITE_ARTIFACT_ID.fullmatch(artifact_id) or self.approved_path != expected.path:
+    def check_recovery_parent(self, expected: ProjectTargetRevision) -> Path:
+        """Verify parent spelling, identity, and access even when the target name is vacant."""
+        if self.approved_path != expected.path:
             raise ProjectTargetConflict("path_changed")
         if self.root_identity != expected.workspace[-1]:
             raise ProjectTargetConflict("workspace_changed")
         relative_parent = PurePosixPath(expected.path).parent.as_posix()
+        access = self._access()
+        try:
+            parent = access.resolve(relative_parent)
+            if (str(parent) != str(self.root / relative_parent) or directory_identity(parent) != expected.parents):
+                raise ProjectTargetConflict("path_changed")
+            if access.policy_stamp(parent) != expected.policy:
+                raise ProjectTargetConflict("access_changed")
+        except ProjectTargetConflict:
+            raise
+        except (OSError, ProjectReadError) as exc:
+            raise ProjectTargetConflict(_target_failure_reason(exc)) from None
+        return parent
 
-        def checked_parent() -> Path:
-            """Recheck the owning directory and ignore policy at the recorded path."""
-            access = self._access()
-            try:
-                parent = access.resolve(relative_parent)
-                if (str(parent) != str(self.root / relative_parent) or directory_identity(parent) != expected.parents):
-                    raise ProjectTargetConflict("path_changed")
-                if access.policy_stamp(parent) != expected.policy:
-                    raise ProjectTargetConflict("access_changed")
-            except ProjectTargetConflict:
-                raise
-            except (OSError, ProjectReadError) as exc:
-                raise ProjectTargetConflict(_target_failure_reason(exc)) from None
-            return parent
-
-        parent = checked_parent()
+    def inspect_parked_original(self, expected: ProjectTargetRevision, artifact_id: str) -> tuple[bool, bool]:
+        """Verify the private original and report observed absence of the approved target."""
+        if not PROJECT_WRITE_ARTIFACT_ID.fullmatch(artifact_id):
+            raise ProjectTargetConflict("path_changed")
+        parent = self.check_recovery_parent(expected)
         parked = parent / f"{PROJECT_WRITE_ARTIFACT_PREFIX}{artifact_id}.original"
         try:
             original = parked.lstat()
         except FileNotFoundError:
             verified = False
         else:
-            if (is_link(original) or _file_identity(original) != expected.file_identity
+            if (is_link(original) or file_identity(original) != expected.file_identity
                     or original.st_size > MAX_TARGET_BYTES):
                 raise ProjectTargetConflict("file_changed")
             flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0)
@@ -258,7 +259,7 @@ class ProjectTargetReader:
             target_absent = True
         else:
             target_absent = False
-        checked_parent()
+        self.check_recovery_parent(expected)
         return verified, target_absent
 
     def read(self) -> ProjectTargetSnapshot:
@@ -310,7 +311,7 @@ class ProjectTargetReader:
             raise ProjectReadError("unsupported_text_encoding") from None
         revision = ProjectTargetRevision(
             path.relative_to(self.root).as_posix(), sha256(content).hexdigest(),
-            (*self.binding, self.root_identity), parents, _file_identity(original), policy,
+            (*self.binding, self.root_identity), parents, file_identity(original), policy,
         )
         return ProjectTargetSnapshot(revision, content, content.startswith(codecs.BOM_UTF8), _line_endings(content))
 
