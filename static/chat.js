@@ -16,24 +16,27 @@ import { createConversationNotice } from './conversation-notice.js';
 import { createMemoryUpdates } from './memory-updates.js';
 import { describeResume, resumeBoundary, resumeSelection } from './work-resume.js';
 
-export function createChat({ getActiveProfileId, getModelSelection = () => ({}), onPausedModelChange = () => {}, prepareRequestProfile = async () => ({ profile_id: getActiveProfileId() }), selectModel, startModelDraft, adoptModel, refreshModelSelection, getAttachmentSelection, reuseAttachment, getWorkspaceContext = () => ({}), selectWorkspace, chooseWorkspace, startWorkspaceDraft, adoptWorkspace, clearFocusFiles, onGeneratingChange, onConversationChange, onMemoryUpdated = () => {}, onInputContextEvent = () => {}, onDraftChange = () => {}, openSettings, exploration }) {
+export function createChat({ getActiveProfileId, getModelSelection = () => ({}), onPausedModelChange = () => {}, prepareRequestProfile = async () => ({ profile_id: getActiveProfileId() }), selectModel, startModelDraft, adoptModel, refreshModelSelection, prepareAttachmentSelection, reuseAttachment, getWorkspaceContext = () => ({}), selectWorkspace, chooseWorkspace, startWorkspaceDraft, adoptWorkspace, clearFocusFiles, onGeneratingChange, onConversationChange, onMemoryUpdated = () => {}, onRequestChange = () => {}, onInputContextEvent = () => {}, onDraftChange = () => {}, openSettings, exploration }) {
   const state = {
     conversationId: null,
     conversationVersion: null,
     conversationLoadVersion: 0,
     conversationLoading: false,
-    controller: null,
-    generating: false,
-    stopping: false,
+    draftKey: Symbol(),
     pausedRun: null,
     approvalRun: null,
     workContextUnavailable: false,
     resumePreparing: false,
     showConversationUsage: true,
     showResponseUsage: true,
+    draftText: new Map(),
     // Keep the latest request's feedback per conversation without storing estimates as transcript usage.
     requestFeedback: new Map()
   };
+  let activeRequest = null;
+  const discardingRuns = new Set();
+  let conversationNavigation = null;
+  let conversationListRevision = 0;
 
   const chat = $('#chat');
   const messageTables = createMessageTableLayout();
@@ -127,17 +130,44 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     prompt.style.height = `${Math.min(prompt.scrollHeight, 180)}px`;
   }
 
-  function setGenerating(value) {
-    const wasNearBottom = isNearBottom();
-    state.generating = value;
-    state.stopping = false;
-    pauseResponse.classList.add('hidden');
-    pauseResponse.disabled = false;
+  function viewKey() {
+    return state.conversationId ?? state.draftKey;
+  }
+
+  function visibleRequest(request = activeRequest) {
+    return request && request === activeRequest && request.key === viewKey() ? request : null;
+  }
+
+  function isGenerating() {
+    return Boolean(visibleRequest());
+  }
+
+  function leaveRequestView(nextKey) {
+    if (!activeRequest) return;
+    activeRequest.view = null;
+    if (visibleRequest() && activeRequest.key !== nextKey && !activeRequest.submitted && !activeRequest.settled) {
+      if (activeRequest.conversationId && !activeRequest.preserveDraft && !prompt.value) {
+        state.draftText.set(activeRequest.key, activeRequest.text);
+      }
+      activeRequest.controller.abort();
+    }
+  }
+
+  function switchDraftText(nextKey) {
+    const previous = viewKey();
+    if (previous === nextKey) return;
+    if (typeof previous !== 'symbol' && prompt.value) state.draftText.set(previous, prompt.value);
+    prompt.value = state.draftText.get(nextKey) || '';
+    state.draftText.delete(nextKey);
+    autoResize();
+  }
+
+  function syncRequestView() {
+    const value = isGenerating();
     onGeneratingChange(value);
     chat.querySelectorAll('[data-mutates-conversation]').forEach((button) => { button.disabled = value; });
     updateComposerState();
     updateConversationUsage();
-    if (!value && wasNearBottom) scrollDown(false);
   }
 
   function hasSavedWait() {
@@ -151,8 +181,10 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   function updateComposerState() {
-    const locked = hasSavedWait() && !state.generating;
-    const modelLocked = state.generating || state.conversationLoading || state.resumePreparing
+    const request = visibleRequest();
+    const locked = hasSavedWait() && !request;
+    const discarding = discardingRuns.has(state.conversationId);
+    const modelLocked = Boolean(request) || state.conversationLoading || state.resumePreparing || discarding
       || Boolean(state.approvalRun || state.workContextUnavailable);
     const optionsLocked = locked || modelLocked;
     const selection = getModelSelection();
@@ -175,7 +207,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       summary.tabIndex = disabled ? -1 : 0;
       if (disabled) details.open = false;
     });
-    const action = state.generating ? 'stop' : locked && state.pausedRun && !state.workContextUnavailable ? 'resume' : 'send';
+    const action = request ? 'stop' : locked && state.pausedRun && !state.workContextUnavailable ? 'resume' : 'send';
     const labels = { send: 'Send message', stop: 'Stop response', resume: describeResume(state.pausedRun || {}, selection).label };
     const icons = { send: 'arrow-up', stop: 'square', resume: 'play' };
     if (send.dataset.action !== action) {
@@ -185,15 +217,25 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     }
     send.setAttribute('aria-label', labels[action]);
     send.title = labels[action];
-    send.disabled = state.stopping || state.resumePreparing
-      || (!state.generating && (state.conversationLoading || Boolean(state.approvalRun || state.workContextUnavailable)))
+    const otherRequest = Boolean(activeRequest && !request);
+    const finishing = Boolean(request?.settled || request?.stopping);
+    send.disabled = finishing || otherRequest || state.resumePreparing || discarding || state.conversationLoading
+      || (!request && Boolean(state.approvalRun || state.workContextUnavailable))
       || action === 'resume' && (!pausedSource() || state.pausedRun.resume_available === false || !selection.ready || selection.saving || selection.available === false || !selection.profile?.is_configured);
-    if (action === 'resume' && send.disabled) send.title = state.resumePreparing || selection.saving ? 'Verifying the model selection...'
+    if (otherRequest) send.title = 'A response is running in another conversation.';
+    else if (discarding) send.title = 'Discarding the saved run.';
+    else if (action === 'resume' && send.disabled) send.title = state.resumePreparing || selection.saving ? 'Verifying the model selection...'
       : !selection.ready || selection.available === false || !selection.profile?.is_configured ? 'Choose an available, configured model before resuming.'
       : 'Resume unavailable. Review or discard the saved run.';
+    pauseResponse.classList.toggle('hidden', !request?.pauseAvailable);
+    pauseResponse.disabled = finishing || state.conversationLoading || Boolean(request?.pauseRequested);
     chat.querySelectorAll('[data-requires-resolved-work]').forEach(button => {
-      button.disabled = optionsLocked;
+      button.disabled = optionsLocked || (button.hasAttribute('data-starts-response') && Boolean(activeRequest));
     });
+    chat.querySelectorAll('[data-recovers-response]').forEach(button => {
+      button.disabled = Boolean(activeRequest) || button.dataset.recoversResponse === 'true';
+    });
+    messageEditor?.updateSave();
   }
 
   function pausedSource() {
@@ -218,7 +260,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   function updateConversationUsage() {
-    usageFooter.hidden = !state.showConversationUsage || !state.conversationId || state.generating || !chat.querySelector('.message');
+    usageFooter.hidden = !state.showConversationUsage || !state.conversationId || isGenerating() || !chat.querySelector('.message');
     if (usageFooter.hidden) {
       footerDisclosure.finish();
     } else {
@@ -249,7 +291,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   function renderRequestFeedback() {
-    const items = state.requestFeedback.get(state.conversationId) || [];
+    const items = state.requestFeedback.get(viewKey()) || [];
     feedbackRegion.replaceChildren();
     if (!items.length) {
       feedbackRegion.remove();
@@ -281,10 +323,10 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         button.type = 'button';
         button.className = 'quiet-btn';
         button.dataset.mutatesConversation = '';
-        button.disabled = state.generating;
+        button.disabled = isGenerating();
         button.textContent = labels[action];
         button.onclick = () => {
-          if (state.generating) return;
+          if (isGenerating()) return;
           if (action === 'attachments') $('#load-file').click();
           else if (action === 'workspace') chooseWorkspace?.();
           else if (action === 'model') {
@@ -307,7 +349,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         action.type = 'button';
         action.className = 'quiet-btn';
         action.dataset.mutatesConversation = '';
-        action.disabled = state.generating || recovery.used === true;
+        action.disabled = Boolean(activeRequest) || recovery.used === true;
+        action.dataset.recoversResponse = String(recovery.used === true);
         action.textContent = 'Summarize once & retry…';
         action.onclick = () => recoverResponse(recovery);
         controls.append(action);
@@ -321,8 +364,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   function addRequestFeedback(request, type, feedback) {
     const wasNearBottom = isNearBottom();
     request.items.push({ type, ...feedback, sourceCreatedAt: request.sourceCreatedAt });
-    state.requestFeedback.set(request.conversationId, request.items);
-    if (request.conversationId === state.conversationId) {
+    if (request.conversationId != null || request.key === viewKey()) state.requestFeedback.set(request.key, request.items);
+    if (request.key === viewKey()) {
       renderRequestFeedback();
       if (wasNearBottom) scrollDown(false);
     }
@@ -396,7 +439,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     const textEl = el.querySelector('.message-text');
     const attachments = role === 'user' ? createMessageAttachments({
       onReuse: reuseAttachment,
-      isLocked: () => state.generating || state.conversationLoading || state.resumePreparing || hasSavedWait()
+      isLocked: () => isGenerating() || state.conversationLoading || state.resumePreparing || hasSavedWait()
     }) : null;
     if (attachments) {
       messageAttachments.set(el, attachments);
@@ -447,7 +490,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       edit.type = 'button';
       edit.dataset.mutatesConversation = '';
       edit.dataset.requiresResolvedWork = '';
-      edit.disabled = state.generating || hasSavedWait();
+      edit.dataset.startsResponse = '';
+      edit.disabled = Boolean(activeRequest) || hasSavedWait();
       edit.innerHTML = '<i data-lucide="pencil"></i>';
       edit.setAttribute('title', 'Edit message');
       edit.setAttribute('aria-label', 'Edit message');
@@ -460,7 +504,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       regenerate.type = 'button';
       regenerate.dataset.mutatesConversation = '';
       regenerate.dataset.requiresResolvedWork = '';
-      regenerate.disabled = state.generating || hasSavedWait();
+      regenerate.dataset.startsResponse = '';
+      regenerate.disabled = Boolean(activeRequest) || hasSavedWait();
       regenerate.innerHTML = '<i data-lucide="rotate-cw"></i>';
       regenerate.setAttribute('title', 'Regenerate response');
       regenerate.setAttribute('aria-label', 'Regenerate response');
@@ -503,24 +548,123 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     adoptModel?.(state.conversationId, preparedProfile);
   }
 
-  function onDelta(event, assistant, answer) {
+  function assignRequestConversation(request, event, profile) {
+    const wasVisible = visibleRequest(request);
+    const previousKey = request.key;
+    request.conversationId = request.key = event.conversation_id;
+    if (previousKey !== request.key) {
+      state.requestFeedback.delete(previousKey);
+      if (request.items.length) state.requestFeedback.set(request.key, request.items);
+    }
+    if (wasVisible && state.conversationId !== request.conversationId) onStart(event, profile);
+  }
+
+  function recordWorkEvent(request, event) {
+    if (!request.runId || event.type === 'call_context') return;
+    if (event.type === 'work_progress' && event.phase !== 'tool_progress') {
+      request.workStep = event;
+      request.workUpdate = null;
+      if (event.phase === 'model') request.workOutput = null;
+    } else if (event.type === 'work_output') {
+      const prior = request.workOutput;
+      const text = prior?.call_id === event.call_id ? prior?.text || '' : '';
+      request.workOutput = { ...event, text: event.text ?? `${text}${event.delta || ''}` };
+      request.workUpdate = request.workOutput;
+    } else if (['work_progress', 'work_usage', 'reasoning_summary'].includes(event.type)) {
+      request.workUpdate = event;
+    }
+    renderWorkEvent(request, event);
+  }
+
+  function renderRequestAnswer(request) {
+    const assistant = request.view?.assistant;
+    if (!assistant) return;
     const wasNearBottom = isNearBottom();
-    answer.value += event.text;
-    assistant.render(answer.value);
+    responseSummaries.get(assistant.el)?.answerStarted();
+    assistant.render(request.answer);
     if (wasNearBottom) { scrollDown(false); }
   }
 
-  function onFinish() {
-    loadConversations();
+  function updateRequestPhase(request, phase) {
+    request.phase = phase;
+    request.view?.progress?.update(phase);
+  }
+
+  function updateRequestMeta(request, meta) {
+    Object.assign(request.meta, meta);
+    request.view?.assistant.setMeta(meta);
+  }
+
+  function renderWorkEvent(request, event) {
+    if (!request.view || !request.runId) return;
+    exploration?.progress({ ...event, run_id: event.run_id || request.runId }, {
+      user: request.view.source, assistant: request.view.assistant.el, startedAt: request.workStartedAt
+    });
+  }
+
+  function mountRequest(request, messages = []) {
+    const source = messages.find(message => message.role === 'user' && (
+      request.clientMessageId && message.client_message_id === request.clientMessageId
+      || message.index === request.userIndex && (!request.sourceCreatedAt || message.created_at === request.sourceCreatedAt)
+    ))?.element
+      || [...chat.querySelectorAll('.message.user')].find(element => Number(element.dataset.messageIndex) === request.userIndex
+        && (!request.sourceCreatedAt || messageMetadata.get(element)?.created_at === request.sourceCreatedAt));
+    const user = request.appendUser && !source ? appendMessage('user', request.text, null, false) : null;
+    if (user && request.userMeta) user.setMeta(request.userMeta);
+    if (user && Number.isInteger(request.userIndex)) user.el.dataset.messageIndex = String(request.userIndex);
+    const assistant = appendMessage('assistant', request.answer, null, false);
+    const view = { user, source: source || user?.el, assistant, progress: null };
+    request.view = view;
+    assistant.el.querySelector('.message-text').setAttribute('aria-busy', 'true');
+    if (!request.workStart) {
+      view.progress = createResponseProgress({ startedAt: request.startedAt });
+      assistant.el.querySelector('.message-body').insertBefore(view.progress.el, assistant.el.querySelector('.message-footer'));
+      responseProgress.set(assistant.el, view.progress);
+      if (request.phase !== 'preparing') view.progress.update(request.phase);
+    }
+    assistant.setMeta(request.meta);
+    if (request.workStart) {
+      assistant.el.hidden = !request.answer;
+      renderWorkEvent(request, request.workStart);
+      if (request.workOutput && request.workOutput !== request.workUpdate) renderWorkEvent(request, request.workOutput);
+      if (request.workStep) renderWorkEvent(request, request.workStep);
+      if (request.workUpdate) renderWorkEvent(request, request.workUpdate);
+      if (request.answer) renderWorkEvent(request, { type: 'delta' });
+      if (request.stopping || request.pauseRequested) renderWorkEvent(request, {
+        type: request.stopping ? 'cancel_requested' : 'pause_requested'
+      });
+    }
+  }
+
+  function finishRequestView(request, { remove = false, reveal = false } = {}) {
+    const view = request.view;
+    if (!view) return;
+    view.progress?.destroy();
+    view.progress = null;
+    responseProgress.delete(view.assistant.el);
+    responseSummaries.get(view.assistant.el)?.setProgress(null);
+    view.assistant.el.querySelector('.message-text').setAttribute('aria-busy', 'false');
+    if (remove) {
+      disposeMessageDisclosures(view.assistant.el);
+      view.assistant.el.remove();
+      request.view = null;
+    } else if (reveal) view.assistant.el.hidden = false;
   }
 
   function onAbort(assistant, answer) {
     assistant.el.dataset.transientResponse = '';
-    assistant.render(answer.value ? `_Stopped response (not saved)._\n\n${answer.value}` : '_Stopped before a final answer._');
+    assistant.render(answer ? `_Stopped response (not saved)._\n\n${answer}` : '_Stopped before a final answer._');
   }
 
   async function loadConversations() {
-    const items = await fetch('/api/conversations').then((response) => response.json());
+    const revision = ++conversationListRevision;
+    let items;
+    try {
+      const response = await fetch('/api/conversations');
+      if (!response.ok) return;
+      items = await response.json();
+    } catch { return; }
+    if (revision !== conversationListRevision) return;
     const list = $('#conversation-list');
     list.innerHTML = '';
     items.forEach((item) => {
@@ -563,15 +707,28 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
   async function openConversation(id, preserveScroll = false) {
     if (messageEditor?.saving && !preserveScroll) return;
+    const previousKey = viewKey();
+    const loadingRequest = activeRequest?.conversationId === id ? activeRequest : null;
+    const wasSettled = Boolean(loadingRequest?.settled);
     const loadVersion = ++state.conversationLoadVersion;
+    conversationNavigation?.abort();
+    const navigation = new AbortController();
+    conversationNavigation = navigation;
+    const signal = AbortSignal.any([navigation.signal, AbortSignal.timeout(12000)]);
     state.conversationLoading = true;
     updateComposerState();
     closeMobileSidebar();
     let data;
     try {
-      const response = await fetch(`/api/conversations/${id}`);
+      const response = await fetch(`/api/conversations/${id}`, { signal });
       if (!response.ok) throw new Error('Could not open conversation.');
       data = await response.json();
+      if (loadingRequest && loadVersion === state.conversationLoadVersion
+        && ((!wasSettled && loadingRequest.settled) || loadingRequest !== activeRequest)) {
+        const current = await fetch(`/api/conversations/${id}`, { signal });
+        if (!current.ok) throw new Error('Could not refresh conversation.');
+        data = await current.json();
+      }
     } catch {
       if (loadVersion === state.conversationLoadVersion) {
         state.conversationLoading = false;
@@ -579,9 +736,14 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         toast('Could not open conversation.', 'error');
       }
       return false;
+    } finally {
+      if (conversationNavigation === navigation) conversationNavigation = null;
     }
     if (loadVersion !== state.conversationLoadVersion) return false;
+    leaveRequestView(id);
+    switchDraftText(id);
     messageEditor = null;
+    const sameConversation = state.conversationId === data.id;
     state.conversationId = data.id;
     state.conversationVersion = data.version;
     state.conversationLoading = false;
@@ -592,9 +754,9 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     setPausedRun(data.id, pausedRun);
     setApprovalRun(data.id, approvalRun);
     selectWorkspace?.(data.id, { ...data.workspace, available: data.workspace_available,
-      work_tools: data.work_tools, effective_work_tools: data.effective_work_tools }, { preserveSelection: preserveScroll });
+      work_tools: data.work_tools, effective_work_tools: data.effective_work_tools }, { preserveSelection: preserveScroll && sameConversation });
     const summaryStates = new Map();
-    if (state.conversationId === id) {
+    if (sameConversation) {
       for (const [message, summary] of responseSummaries) {
         summary.finish();
         const meta = messageMetadata.get(message);
@@ -609,10 +771,15 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     exploration?.prepareRender();
     chat.innerHTML = '';
     const attachmentWorkspace = { ...data.workspace, available: data.workspace_available };
-    const messageTargets = data.messages.map((message, index) => {
+    const request = visibleRequest();
+    const replacementSource = data.messages[request?.regenerateIndex];
+    const activeReplacement = request && !request.settled && replacementSource?.role === 'user'
+      && typeof request.sourceCreatedAt === 'string' && replacementSource.created_at === request.sourceCreatedAt;
+    const messages = activeReplacement ? data.messages.slice(0, request.regenerateIndex + 1) : data.messages;
+    const messageTargets = messages.map((message, index) => {
       const source = data.messages[index - 1];
       const regeneration = message.role === 'assistant' && source?.role === 'user'
-        ? { userIndex: index - 1, content: source.content, hasFollowing: index < data.messages.length - 1 }
+        ? { userIndex: index - 1, content: source.content, sourceCreatedAt: source.created_at, hasFollowing: index < data.messages.length - 1 }
         : null;
       const meta = message.role === 'user'
         ? { ...message, attachment_files: data.attachment_files, attachment_workspace: attachmentWorkspace } : message;
@@ -623,9 +790,10 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       return { ...message, index, element: view.el };
     });
     exploration?.show(data.id, messageTargets, pausedRun, approvalRun);
-    updateComposerState();
+    if (request && !request.settled) mountRequest(request, messageTargets);
+    if (typeof previousKey === 'symbol' && previousKey !== viewKey()) state.requestFeedback.delete(previousKey);
+    syncRequestView();
     renderRequestFeedback();
-    updateConversationUsage();
     selectConversationNotices(state.conversationId);
     onConversationChange(state.conversationId);
     if (preserveScroll && !wasNearBottom) { chat.scrollTop = savedScrollTop; }
@@ -637,10 +805,17 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
   function newChat() {
     if (messageEditor?.saving) return;
+    conversationNavigation?.abort();
+    const draftKey = Symbol();
+    leaveRequestView(draftKey);
+    switchDraftText(draftKey);
     ++state.conversationLoadVersion;
     messageEditor = null;
     closeMobileSidebar();
+    if (state.conversationId === null) state.requestFeedback.delete(state.draftKey);
     state.conversationId = null;
+    state.conversationVersion = null;
+    state.draftKey = draftKey;
     state.conversationLoading = false;
     state.workContextUnavailable = false;
     selectConversationNotices(null);
@@ -648,12 +823,12 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     setPausedRun(null, null);
     setApprovalRun(null, null);
     onConversationChange(null);
-    state.requestFeedback.delete(null);
     clearFocusFiles();
     exploration?.show(null);
     footerDisclosure.finish();
     disposeMessageDisclosures();
     chat.innerHTML = emptyChatMarkup;
+    syncRequestView();
     loadConversations();
     prompt.focus();
     return startWorkspaceDraft?.();
@@ -675,9 +850,11 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
   async function deleteConversation(item) {
     if (messageEditor?.saving) return;
+    if (activeRequest?.conversationId === item.id) return toast('Stop the response before deleting this conversation.', 'info');
     const deleted = await showActionDialog({ title: 'Delete conversation?', description: `Delete ${nameInText(item.title, 'this conversation')}? This cannot be undone.`,
       confirmLabel: 'Delete conversation', danger: true,
       async onConfirm() {
+        if (activeRequest?.conversationId === item.id) throw new Error('Stop the response before deleting this conversation.');
         const response = await fetch(`/api/conversations/${item.id}`, { method: 'DELETE' });
         if (!response.ok) throw new Error((await readResponseError(response)).message);
       }
@@ -686,13 +863,16 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   function forgetRemovedConversations(ids) {
-    for (const id of ids) state.requestFeedback.delete(id);
+    for (const id of ids) {
+      state.requestFeedback.delete(id);
+      state.draftText.delete(id);
+    }
     if (ids.includes(state.conversationId)) newChat();
     else loadConversations();
   }
 
   function editUserMessage(messageIndex, currentContent, message, editButton) {
-    if (state.generating || hasSavedWait() || !state.conversationId) return;
+    if (activeRequest || state.resumePreparing || state.conversationLoading || hasSavedWait() || !state.conversationId) return;
     if (messageEditor) {
       messageEditor.input.focus();
       return;
@@ -711,7 +891,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     const error = form.querySelector('[role="alert"]');
     const save = form.querySelector('[type="submit"]');
     const cancel = form.querySelector('[type="button"]');
-    const editor = { input, saving: false };
+    const editor = { input, saving: false, updateSave };
     messageEditor = editor;
     input.value = currentContent;
     message.classList.add('editing');
@@ -725,12 +905,13 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     }
 
     function updateSave() {
-      save.disabled = !input.value.trim() || input.value.trim() === currentContent.trim();
-      error.hidden = true;
+      const content = input.value.trim();
+      save.disabled = editor.saving || Boolean(activeRequest) || state.resumePreparing || state.conversationLoading
+        || hasSavedWait() || !content || content === currentContent.trim();
     }
 
     cancel.onclick = closeEditor;
-    input.oninput = updateSave;
+    input.oninput = () => { error.hidden = true; updateSave(); };
     form.onkeydown = event => {
       if (event.isComposing) return;
       if (event.key === 'Escape') {
@@ -745,7 +926,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     form.onsubmit = async event => {
       event.preventDefault();
       const content = input.value.trim();
-      if (editor.saving || state.generating || hasSavedWait() || !content || content === currentContent.trim()) return;
+      updateSave();
+      if (save.disabled) return;
       if (state.conversationId !== conversationId || !form.isConnected) return;
       editor.saving = true;
       input.disabled = save.disabled = cancel.disabled = true;
@@ -759,8 +941,9 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         if (!response.ok) throw new Error((await readResponseError(response)).message);
       } catch (failure) {
         editor.saving = false;
-        input.disabled = save.disabled = cancel.disabled = false;
+        input.disabled = cancel.disabled = false;
         save.textContent = 'Save & regenerate';
+        updateSave();
         form.setAttribute('aria-busy', 'false');
         setStatusMessage(error, failure.message || 'Could not save your message. Your edits are kept.', 'error');
         error.hidden = false;
@@ -768,10 +951,12 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         return;
       }
       try {
-        if (!await openConversation(conversationId, true)) throw new Error('Could not reload the saved message.');
+        const saved = await openConversation(conversationId, true);
+        if (!saved) throw new Error('Could not reload the saved message.');
         closeEditor();
         if (state.conversationId === conversationId) {
-          sendMessage({ prompt: content, regenerateMessageIndex: messageIndex, appendUser: false,
+          sendMessage({ prompt: content, regenerateMessageIndex: messageIndex,
+            sourceCreatedAt: saved.messages[messageIndex]?.created_at, appendUser: false,
             preserveDraft: true, expectedConversationVersion: state.conversationVersion });
         }
       } catch {
@@ -809,66 +994,65 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     if (state.workContextUnavailable || (hasSavedWait() && !options.resumeRun)) return toast(waitMessage(), 'info');
     if (state.conversationLoading) return toast('Wait for the conversation to finish loading.', 'info');
     const text = options.prompt ?? prompt.value.trim();
-    if ((!text && !options.approvalDecision) || state.generating) return;
+    if ((!text && !options.approvalDecision) || activeRequest || state.resumePreparing || discardingRuns.has(state.conversationId)) return;
     chat.querySelectorAll('[data-transient-response]').forEach(message => {
       disposeMessageDisclosures(message);
       message.remove();
     });
-    const requestFeedback = { conversationId: state.conversationId, items: [], sourceCreatedAt: options.sourceCreatedAt };
-    state.requestFeedback.delete(state.conversationId);
+    const requestConversationId = state.conversationId;
+    const requestViewVersion = state.conversationLoadVersion;
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    const replacementIndex = options.regenerateMessageIndex ?? options.recoveryUserIndex;
+    const request = {
+      key: viewKey(), conversationId: requestConversationId, text, items: [], controller, startedAt,
+      sourceCreatedAt: options.sourceCreatedAt, userIndex: replacementIndex ?? options.resumeUserIndex,
+      regenerateIndex: replacementIndex, appendUser: options.appendUser !== false,
+      preserveDraft: Boolean(options.preserveDraft),
+      answer: '', phase: 'preparing', meta: {}, view: null, workStartedAt: startedAt,
+      runId: options.resumeRun?.id || null, workStart: null, workStep: null, workOutput: null, workUpdate: null,
+      submitted: false, settled: false, stopping: false, pauseRequested: false, pauseAvailable: false
+    };
+    activeRequest = request;
+    const atPreparationOrigin = () => requestViewVersion === state.conversationLoadVersion && Boolean(visibleRequest(request));
+    state.requestFeedback.delete(request.key);
+    mountRequest(request);
     renderRequestFeedback();
-    const user = options.appendUser !== false ? appendMessage('user', text) : null;
+    syncRequestView();
+    onRequestChange(request);
+    scrollDown(false);
     if (!options.preserveDraft) {
       prompt.value = '';
       autoResize();
     }
-    const requestConversationId = state.conversationId;
-    const requestViewVersion = state.conversationLoadVersion;
-    setGenerating(true);
-    const assistant = appendMessage('assistant', '');
-    const progressStartedAt = Date.now();
-    const progress = createResponseProgress({ startedAt: progressStartedAt });
-    assistant.el.querySelector('.message-body').insertBefore(progress.el, assistant.el.querySelector('.message-footer'));
-    assistant.el.querySelector('.message-text').setAttribute('aria-busy', 'true');
-    responseProgress.set(assistant.el, progress);
-    const answer = { value: '' };
     let contextPolicy = null;
     let requestProfile = null;
     let requestStarted = false;
     let memorySummaryStarted = false;
-    let requestSubmitted = false;
-    let responseCompleted = false;
     let interrupted = false;
     let requestScope = {};
     let submittedFiles = [];
-    let clientMessageId;
     let receiptUncertain = false;
     let sendFailedBeforeStart = false;
-    let attachmentTurnSaved = false;
+    let userTurnSaved = false;
     const newTurn = options.regenerateMessageIndex == null && !options.recoveryId && !options.resumeRun;
     let reader = null;
     const summaryCalls = new Map();
-    let workRunId = options.resumeRun?.id || null;
-    let workStartedAt = progressStartedAt;
-    let pauseRequested = false;
-    let pauseAvailable = false;
     let stopRequest = null;
-    const controller = new AbortController();
-    state.controller = controller;
-    state.cancelRequest = () => {
-      if (controller.signal.aborted || responseCompleted) return;
-      state.stopping = true;
-      send.disabled = true;
-      pauseResponse.disabled = true;
-      progress.update('stopping');
-      if (workRunId) {
-        exploration?.progress({ type: 'cancel_requested', run_id: workRunId });
+    let attachmentSelection;
+    request.cancel = () => {
+      if (controller.signal.aborted || request.settled) return;
+      request.stopping = true;
+      if (visibleRequest(request)) updateComposerState();
+      updateRequestPhase(request, 'stopping');
+      if (request.runId) {
+        renderWorkEvent(request, { type: 'cancel_requested' });
         // A durable stop also closes a checkpoint committed just before this stream disconnects.
         stopRequest = (async () => {
           try {
-            const response = await fetch(`/api/work-runs/${encodeURIComponent(workRunId)}/stop`, {
+            const response = await fetch(`/api/work-runs/${encodeURIComponent(request.runId)}/stop`, {
               method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
-              body: JSON.stringify({ conversation_id: requestFeedback.conversationId }), signal: AbortSignal.timeout(10000)
+              body: JSON.stringify({ conversation_id: request.conversationId }), signal: AbortSignal.timeout(10000)
             });
             return response.ok;
           } catch { return false; }
@@ -876,23 +1060,26 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       }
       controller.abort();
     };
-    state.pauseRequest = async () => {
-      if (!workRunId || !pauseAvailable || pauseRequested || controller.signal.aborted || responseCompleted) return;
-      pauseRequested = true;
-      pauseResponse.disabled = true;
-      exploration?.progress({ type: 'pause_requested', run_id: workRunId });
+    request.pause = async () => {
+      if (!request.runId || !request.pauseAvailable || request.pauseRequested || controller.signal.aborted || request.settled) return;
+      request.pauseRequested = true;
+      if (visibleRequest(request)) updateComposerState();
+      renderWorkEvent(request, { type: 'pause_requested' });
       try {
-        const response = await fetch(`/api/work-runs/${encodeURIComponent(workRunId)}/pause`, {
+        const response = await fetch(`/api/work-runs/${encodeURIComponent(request.runId)}/pause`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ conversation_id: requestFeedback.conversationId }), signal: AbortSignal.timeout(10000)
+          body: JSON.stringify({ conversation_id: request.conversationId }), signal: AbortSignal.timeout(10000)
         });
         if (!response.ok) throw new Error((await readResponseError(response)).message);
       } catch (error) {
-        if (responseCompleted || controller.signal.aborted) return;
-        pauseRequested = false;
-        pauseResponse.disabled = false;
-        exploration?.progress({ type: 'pause_failed', run_id: workRunId });
-        toast(`Could not confirm the pause. Work may still be running. ${error.message || 'Review the saved state or use Stop.'}`, 'warning');
+        if (request.settled || controller.signal.aborted) return;
+        request.pauseRequested = false;
+        renderWorkEvent(request, { type: 'pause_failed' });
+        const message = `Work may still be running. ${error.message || 'Review the saved state or use Stop.'}`;
+        if (visibleRequest(request)) {
+          updateComposerState();
+          toast(`Could not confirm the pause. ${message}`, 'warning');
+        } else addRequestFeedback(request, 'warning', { title: 'Could not confirm the pause', message, details: [] });
       }
     };
 
@@ -913,21 +1100,24 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
     try {
       requestProfile = options.recoveryId || options.resumeRun ? null : await prepare(prepareRequestProfile);
-      if (requestViewVersion !== state.conversationLoadVersion || requestConversationId !== state.conversationId) throw new DOMException('Conversation changed during preparation.', 'AbortError');
+      if (!atPreparationOrigin()) throw new DOMException('Conversation changed during preparation.', 'AbortError');
       const workspaceContext = options.recoveryId || options.resumeRun ? {} : await prepare(getWorkspaceContext);
       requestScope = workspaceContext;
       controller.signal.throwIfAborted();
-      if (requestViewVersion !== state.conversationLoadVersion) throw new DOMException('Conversation changed during preparation.', 'AbortError');
+      if (!atPreparationOrigin()) throw new DOMException('Conversation changed during preparation.', 'AbortError');
       const explorationContext = options.recoveryId || options.resumeRun || !exploration
         ? {} : await prepare(exploration.selection);
       if (newTurn) {
-        submittedFiles = await prepare(getAttachmentSelection);
-        if (submittedFiles.length) clientMessageId = crypto.randomUUID();
+        controller.signal.throwIfAborted();
+        attachmentSelection = prepareAttachmentSelection();
+        if (attachmentSelection.ready) await prepare(() => attachmentSelection.ready);
+        submittedFiles = attachmentSelection.files;
+        request.clientMessageId = crypto.randomUUID();
       }
       controller.signal.throwIfAborted();
-      if (requestViewVersion !== state.conversationLoadVersion) throw new DOMException('Conversation changed during preparation.', 'AbortError');
-      requestSubmitted = true;
-      receiptUncertain = Boolean(clientMessageId);
+      if (!atPreparationOrigin()) throw new DOMException('Conversation changed during preparation.', 'AbortError');
+      request.submitted = true;
+      receiptUncertain = Boolean(request.clientMessageId);
       const continuation = options.approvalDecision ? 'approval' : 'resume';
       const response = await fetch(options.resumeRun ? `/api/work-runs/${encodeURIComponent(options.resumeRun.id)}/${continuation}` : '/api/chat', {
         method: 'POST',
@@ -942,7 +1132,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
           stream_preparation: true,
           report_input_context: true,
           conversation_id: requestConversationId,
-          ...(newTurn ? { attachment_sources: submittedFiles.map(file => file.reference), client_message_id: clientMessageId } : {}),
+          ...(newTurn ? { attachment_sources: submittedFiles.map(file => file.reference), client_message_id: request.clientMessageId } : {}),
           ...workspaceContext,
           ...explorationContext,
           profile_id: requestProfile?.profile_id,
@@ -957,17 +1147,17 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       if (!response.ok) {
         receiptUncertain = false;
         const feedback = await readResponseError(response);
-        if (feedback.workTools && requestViewVersion === state.conversationLoadVersion) exploration?.restoreSelection(feedback.workTools);
-        if (feedback.approvalRun && requestViewVersion === state.conversationLoadVersion) {
+        if (feedback.workTools && visibleRequest(request)) exploration?.restoreSelection(feedback.workTools);
+        if (feedback.approvalRun && visibleRequest(request)) {
           exploration?.progress({ type: 'approval_required', run_id: feedback.approvalRun.id, run: feedback.approvalRun });
         }
-        if (feedback.code?.startsWith('conversation_profile_') || feedback.code?.startsWith('handoff_')) await refreshModelSelection?.(requestConversationId);
+        if (visibleRequest(request) && (feedback.code?.startsWith('conversation_profile_') || feedback.code?.startsWith('handoff_'))) await refreshModelSelection?.(requestConversationId);
         throw Object.assign(new Error(feedback.message), { feedback });
       }
       reader = response.body.getReader();
       const decoder = new TextDecoder();
       const buffer = { value: '' };
-      while (!responseCompleted) {
+      while (!request.completion) {
         controller.signal.throwIfAborted();
         const { done, value } = await reader.read();
         if (done) break;
@@ -981,85 +1171,84 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
           if (event.type === 'memory_preparation') {
             if (event.phase === 'summary_started') {
               memorySummaryStarted = true;
-              progress.update('summarizing');
-            } else if (event.phase === 'ready' && !workRunId) {
-              progress.update(memoryWaitingLabel(event.source));
+              updateRequestPhase(request, 'summarizing');
+            } else if (event.phase === 'ready' && !request.runId) {
+              updateRequestPhase(request, memoryWaitingLabel(event.source));
             }
           }
           if (event.type === 'start') {
-            workRunId = event.run_id || null;
-            if (workRunId) {
-              pauseAvailable = event.pause_available !== false;
-              pauseResponse.classList.toggle('hidden', !pauseAvailable);
-              if (options.resumeRun && Number.isFinite(event.active_elapsed_seconds)) workStartedAt = Date.now() - Math.max(0, event.active_elapsed_seconds) * 1000;
-              assistant.setMeta({ run_id: workRunId });
-              assistant.el.hidden = true;
-              progress.destroy();
-              responseProgress.delete(assistant.el);
-            } else progress.update(event.memory_source ? memoryWaitingLabel(event.memory_source) : 'waiting');
-            requestStarted = true;
-            requestFeedback.conversationId = event.conversation_id;
-            requestFeedback.sourceCreatedAt = event.user_created_at || requestFeedback.sourceCreatedAt;
-            if (requestViewVersion === state.conversationLoadVersion) {
-              onStart(event, requestProfile);
-              if (clientMessageId) {
-                attachmentTurnSaved = true;
-                clearFocusFiles();
+            request.runId = event.run_id || null;
+            if (request.runId) {
+              request.workStart = event;
+              request.pauseAvailable = event.pause_available !== false;
+              if (options.resumeRun && Number.isFinite(event.active_elapsed_seconds)) request.workStartedAt = Date.now() - Math.max(0, event.active_elapsed_seconds) * 1000;
+              updateRequestMeta(request, { run_id: request.runId });
+              const view = request.view;
+              if (view) {
+                view.assistant.el.hidden = true;
+                view.progress?.destroy();
+                view.progress = null;
+                responseProgress.delete(view.assistant.el);
               }
+            } else updateRequestPhase(request, event.memory_source ? memoryWaitingLabel(event.memory_source) : 'waiting');
+            requestStarted = true;
+            request.sourceCreatedAt = event.user_created_at || request.sourceCreatedAt;
+            request.userIndex = event.user_index ?? request.userIndex;
+            assignRequestConversation(request, event, requestProfile);
+            if (request.clientMessageId) {
+              userTurnSaved = true;
+              if (submittedFiles.length && visibleRequest(request) && requestViewVersion === state.conversationLoadVersion) clearFocusFiles();
             }
-            onInputContextEvent(event);
-            const attachmentFiles = Object.fromEntries(submittedFiles.filter(file => file.reference.source === 'upload')
-              .map(file => [file.reference.attachment_id, { filename: file.path, size_bytes: file.size_bytes, available: true }]));
-            if (event.user_created_at) user?.setMeta({ created_at: event.user_created_at,
-              attachment_sources: submittedFiles.map(file => file.reference), attachment_files: attachmentFiles });
-            if (user && Number.isInteger(event.user_index)) user.el.dataset.messageIndex = String(event.user_index);
+            if (event.user_created_at) request.userMeta = { created_at: event.user_created_at,
+              attachment_sources: submittedFiles.map(file => file.reference),
+              attachment_files: Object.fromEntries(submittedFiles.filter(file => file.reference.source === 'upload')
+                .map(file => [file.reference.attachment_id, { filename: file.path, size_bytes: file.size_bytes, available: true }])) };
+            const user = request.view?.user;
+            if (user && request.userMeta) user.setMeta(request.userMeta);
+            if (user && Number.isInteger(request.userIndex)) user.el.dataset.messageIndex = String(request.userIndex);
+            if (visibleRequest(request)) updateComposerState();
+            if (requestConversationId === null) loadConversations();
           }
-          if (event.type === 'done' && workRunId) {
-            assistant.setMeta({ run_id: workRunId, reasoning_summary: [...summaryCalls.values()].flat() });
+          if (event.type === 'done' && request.runId) {
+            updateRequestMeta(request, { run_id: request.runId, reasoning_summary: [...summaryCalls.values()].flat() });
           }
-          if (['call_context', 'usage', 'work_usage'].includes(event.type)) onInputContextEvent(event);
-          if (state.conversationId === requestFeedback.conversationId) {
-            if (event.type !== 'call_context') exploration?.progress(workRunId ? { ...event, run_id: event.run_id || workRunId } : event, {
-              user: user?.el || [...chat.querySelectorAll('.message.user')].find(message => Number(message.dataset.messageIndex) === (event.user_index ?? options.regenerateMessageIndex ?? options.resumeUserIndex)),
-              assistant: assistant.el, startedAt: workStartedAt
-            });
-          }
+          if (['start', 'call_context', 'usage', 'work_usage'].includes(event.type)) onInputContextEvent(request, event);
+          recordWorkEvent(request, event);
           if (event.type === 'context_policy') contextPolicy = event;
           if (event.type === 'attachments' && Array.isArray(event.files)) {
             const notes = describeAttachmentNotes(event.files);
-            if (notes) addRequestFeedback(requestFeedback, 'info', notes);
+            if (notes) addRequestFeedback(request, 'info', notes);
           }
           if (event.type === 'history_attachments' && (event.limited || event.unavailable)) {
             const details = [];
             if (event.limited) details.push(`${event.limited} reached the input or file limits.`);
             if (event.unavailable) details.push(`${event.unavailable} could not be reopened as saved copies.`);
-            addRequestFeedback(requestFeedback, 'info', {
+            addRequestFeedback(request, 'info', {
               title: 'Earlier attachments skipped',
               message: 'This reply may have only the conversation text for some earlier files.',
               details,
             });
           }
           if (event.type === 'context_warning') {
-            addRequestFeedback(requestFeedback, 'warning', describeContextWarning(event, contextPolicy));
+            addRequestFeedback(request, 'warning', describeContextWarning(event, contextPolicy));
           }
           if (event.type === 'delta') {
-            if (!workRunId) progress.update('receiving');
-            responseSummaries.get(assistant.el)?.answerStarted();
-            onDelta(event, assistant, answer);
+            if (!request.runId) updateRequestPhase(request, 'receiving');
+            request.answer += event.text;
+            renderRequestAnswer(request);
           }
           if (event.type === 'reasoning_summary') {
-            const wasNearBottom = isNearBottom();
+            const wasNearBottom = request.view && isNearBottom();
             summaryCalls.set(event.call_id, event.parts || []);
-            if (!workRunId) {
-              assistant.setMeta({ reasoning_summary: [...summaryCalls.values()].flat() });
-              progress.update(event.parts?.some(part => part.status === 'in_progress') ? 'reasoning' : answer.value ? 'finalizing' : 'waiting');
+            if (!request.runId) {
+              updateRequestMeta(request, { reasoning_summary: [...summaryCalls.values()].flat() });
+              updateRequestPhase(request, event.parts?.some(part => part.status === 'in_progress') ? 'reasoning' : request.answer ? 'finalizing' : 'waiting');
             }
             if (wasNearBottom) scrollDown(false);
           }
           if (event.type === 'usage') {
-            if (!workRunId) progress.update('finalizing');
-            if (assistant.setMeta) {
-              assistant.setMeta({
+            if (!request.runId) updateRequestPhase(request, 'finalizing');
+            updateRequestMeta(request, {
                 profile_id: event.profile?.id,
                 profile_name: event.profile?.name,
                 deployment: event.profile?.deployment,
@@ -1075,29 +1264,20 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
                 reasoning_tokens: event.usage.reasoning_tokens,
                 usage_status: event.usage.usage_status,
                 cost_status: event.usage.cost_status,
-              });
-            }
+            });
           }
           if (event.type === 'done') {
-            responseCompleted = true;
-            send.disabled = true;
-            pauseResponse.disabled = true;
-            progress.destroy();
-            responseProgress.delete(assistant.el);
-            responseSummaries.get(assistant.el)?.setProgress(null);
-            assistant.el.querySelector('.message-text').setAttribute('aria-busy', 'false');
-            assistant.el.hidden = false;
-            if (event.created_at || event.response_metadata) assistant.setMeta({ created_at: event.created_at, response_metadata: event.response_metadata });
-            onFinish();
+            request.completion = event.type;
+            request.settled = true;
+            if (visibleRequest(request)) updateComposerState();
+            finishRequestView(request, { reveal: true });
+            if (event.created_at || event.response_metadata) updateRequestMeta(request, { created_at: event.created_at, response_metadata: event.response_metadata });
           }
           if (event.type === 'paused' || event.type === 'approval_required') {
-            responseCompleted = true;
-            send.disabled = true;
-            pauseResponse.disabled = true;
-            progress.destroy();
-            responseProgress.delete(assistant.el);
-            disposeMessageDisclosures(assistant.el);
-            assistant.el.remove();
+            request.completion = event.type;
+            request.settled = true;
+            if (visibleRequest(request)) updateComposerState();
+            finishRequestView(request, { remove: true });
           }
           if (event.type === 'error') {
             if (event.preparation_status) receiptUncertain = false;
@@ -1105,123 +1285,118 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
             const feedback = describeRequestError(event, 'Unable to generate a response.', status);
             throw Object.assign(new Error(feedback.message), { feedback, workRun: event.run_id ? { status: event.run_status, reason: event.code, failure: event } : null });
           }
-          if (responseCompleted) break;
+          if (request.completion) break;
         }
       }
-      if (!responseCompleted) throw new Error('The response stream ended before completion. Review the saved conversation before trying again.');
+      if (!request.completion) throw new Error('The response stream ended before completion. Review the saved conversation before trying again.');
     } catch (error) {
-      if (responseCompleted) {
+      const visible = visibleRequest(request);
+      if (request.completion) {
         // A transport failure after the saved completion cannot undo the answer or its usage.
-      } else if (!requestSubmitted) {
-        disposeMessageDisclosures(assistant.el);
-        assistant.el.remove();
-        user?.el.remove();
-        if (!options.preserveDraft && requestViewVersion === state.conversationLoadVersion && state.conversationId === requestConversationId && !prompt.value) {
+      } else if (!request.submitted) {
+        const user = request.view?.user;
+        finishRequestView(request, { remove: true });
+        if (user) {
+          disposeMessageDisclosures(user.el);
+          user.el.remove();
+        }
+        if (!options.preserveDraft && visible && !prompt.value) {
           prompt.value = text;
           autoResize();
         }
-        if (error.name !== 'AbortError') toast(error.message || 'Review the workspace before sending.', 'error');
+        if (visible && error.name !== 'AbortError') toast(error.message || 'Review the workspace before sending.', 'error');
       } else if (error.name === 'AbortError') {
         interrupted = true;
-        if (workRunId) {
-          disposeMessageDisclosures(assistant.el);
-          assistant.el.remove();
-          exploration?.progress({ type: 'cancel_requested', run_id: workRunId });
+        if (request.runId) {
+          renderWorkEvent(request, { type: 'cancel_requested' });
+          finishRequestView(request, { remove: true });
         }
       } else {
         sendFailedBeforeStart = !requestStarted;
-        if ((error.workRun || workRunId) && exploration) {
-          disposeMessageDisclosures(assistant.el);
-          assistant.el.remove();
+        if ((error.workRun || request.runId) && exploration) {
+          finishRequestView(request, { remove: true });
           if (error.feedback && (!error.workRun || error.workRun.status === 'waiting_approval')) {
-            addRequestFeedback(requestFeedback, error.feedback.tone || 'warning', error.feedback);
-            toast(error.feedback.title, error.feedback.tone || 'warning');
+            addRequestFeedback(request, error.feedback.tone || 'warning', error.feedback);
+            if (visible) toast(error.feedback.title, error.feedback.tone || 'warning');
           } else {
             const outcome = describeWorkRun(error.workRun || { status: 'unavailable' });
-            toast(outcome.label, outcome.tone === 'neutral' ? 'info' : outcome.tone);
+            if (visible) toast(outcome.label, outcome.tone === 'neutral' ? 'info' : outcome.tone);
           }
         } else {
-          assistant.render(answer.value || '_Unable to generate a response._');
+          request.view?.assistant.render(request.answer || '_Unable to generate a response._');
           const feedback = error.feedback || describeRequestError({ message: error.message });
           const type = feedback.tone || 'error';
-          addRequestFeedback(requestFeedback, type, feedback);
-          toast(feedback.title, type);
+          addRequestFeedback(request, type, feedback);
+          if (visible) toast(feedback.title, type);
         }
       }
     } finally {
+      request.settled = true;
+      if (visibleRequest(request)) updateComposerState();
       reader?.releaseLock();
       let stopState = null;
       const stopConfirmed = stopRequest ? await stopRequest : null;
-      if (interrupted && workRunId && stopConfirmed === false) {
-        addRequestFeedback(requestFeedback, 'warning', { title: 'Stop could not be confirmed',
+      if (interrupted && request.runId && stopConfirmed === false) {
+        addRequestFeedback(request, 'warning', { title: 'Stop could not be confirmed',
           message: 'The stream disconnected, but the app could not confirm the saved stop request. Review this run’s saved state before continuing.',
           details: ['A saved paused checkpoint may still be available. Use Discard run to end it.'], actions: ['usage'] });
       }
       if (interrupted || (!requestStarted && receiptUncertain)) {
         try {
           const scope = new URLSearchParams();
-          if (requestFeedback.conversationId) scope.set('conversation_id', requestFeedback.conversationId);
+          if (request.conversationId) scope.set('conversation_id', request.conversationId);
           else if (requestScope.workspace_session_id) scope.set('workspace_session_id', requestScope.workspace_session_id);
           if (scope.size) {
             const response = await fetch(`/api/chat/status?${scope}`, { signal: AbortSignal.timeout(12000) });
             if (!response.ok) throw new Error('Unable to confirm request cleanup.');
             stopState = await response.json();
-            if (stopState.conversation_id && requestViewVersion === state.conversationLoadVersion) {
-              requestFeedback.conversationId = stopState.conversation_id;
-              onStart({ conversation_id: stopState.conversation_id }, requestProfile);
-            }
+            if (stopState.conversation_id) assignRequestConversation(request, stopState, requestProfile);
           }
         } catch {
           // The server still serializes paid work when cleanup cannot be confirmed by this tab.
         }
       }
-      progress.destroy();
-      responseProgress.delete(assistant.el);
-      responseSummaries.get(assistant.el)?.setProgress(null);
-      assistant.el.querySelector('.message-text').setAttribute('aria-busy', 'false');
-      state.controller = null;
-      state.cancelRequest = null;
-      state.pauseRequest = null;
+      attachmentSelection?.release?.();
+      finishRequestView(request);
       try {
         let saved = null;
-        const isCurrent = requestViewVersion === state.conversationLoadVersion && state.conversationId === requestFeedback.conversationId;
-        if ((requestSubmitted || options.preserveDraft) && state.conversationId && isCurrent) {
-          saved = await openConversation(state.conversationId, true);
+        let reloadVersion = state.conversationLoadVersion;
+        if ((request.submitted || options.preserveDraft) && request.conversationId && visibleRequest(request) && !state.conversationLoading) {
+          const reload = openConversation(request.conversationId, true);
+          reloadVersion = state.conversationLoadVersion;
+          saved = await reload;
         } else {
           loadConversations();
         }
-        const committedTurn = !attachmentTurnSaved && clientMessageId
-          ? saved?.messages?.find(message => message.client_message_id === clientMessageId) : null;
+        const committedTurn = !userTurnSaved && request.clientMessageId
+          ? saved?.messages?.find(message => message.client_message_id === request.clientMessageId) : null;
         if (committedTurn) {
           // A disconnect can hide the start event after the user turn has committed.
-          attachmentTurnSaved = true;
-          requestFeedback.sourceCreatedAt = committedTurn.created_at;
-          clearFocusFiles();
+          userTurnSaved = true;
+          request.sourceCreatedAt = committedTurn.created_at;
+          if (submittedFiles.length && visibleRequest(request) && reloadVersion === state.conversationLoadVersion) clearFocusFiles();
         }
-        const stillShowingTurn = isCurrent && (saved || requestViewVersion === state.conversationLoadVersion);
+        const stillShowingTurn = visibleRequest(request) && !state.conversationLoading && reloadVersion === state.conversationLoadVersion;
         if (stillShowingTurn && (interrupted || sendFailedBeforeStart)
-          && !requestStarted && !attachmentTurnSaved && !options.preserveDraft && !prompt.value) {
+          && !requestStarted && !userTurnSaved && !options.preserveDraft && !prompt.value) {
           prompt.value = text;
           autoResize();
         }
-        if (interrupted && stillShowingTurn) {
-          const sourceIndex = saved?.messages?.findIndex(message => message.role === 'user' && message.created_at === requestFeedback.sourceCreatedAt) ?? -1;
-          const sourceChanged = Boolean(saved && requestFeedback.sourceCreatedAt && sourceIndex < 0);
+        if (interrupted && !request.runId) {
+          const sourceIndex = saved?.messages?.findIndex(message => message.role === 'user' && message.created_at === request.sourceCreatedAt) ?? -1;
+          const sourceChanged = Boolean(saved && request.sourceCreatedAt && sourceIndex < 0);
           const reply = sourceIndex >= 0 ? saved.messages[sourceIndex + 1] : null;
           const alreadyCompleted = reply?.role === 'assistant' && (options.appendUser !== false || reply.created_at !== options.previousReplyCreatedAt);
-          if (!workRunId && alreadyCompleted) {
-            toast('The response completed before it could be stopped.', 'info');
-          } else if (!workRunId) {
+          if (alreadyCompleted) {
+            if (stillShowingTurn) toast('The response completed before it could be stopped.', 'info');
+          } else {
             const summaries = [...summaryCalls.values()].flat().map(part => part.status === 'in_progress' ? { ...part, status: 'incomplete' } : part);
-            if (!sourceChanged && (answer.value || summaries.length)) {
-              const partial = saved ? appendMessage('assistant', '', null, false) : assistant;
+            if (stillShowingTurn && !sourceChanged && (request.answer || summaries.length)) {
+              const partial = request.view?.assistant || appendMessage('assistant', '', null, false);
               partial.setMeta({ reasoning_summary: summaries });
-              onAbort(partial, answer);
-            } else if (!saved) {
-              disposeMessageDisclosures(assistant.el);
-              assistant.el.remove();
-            }
-            addRequestFeedback(requestFeedback, 'neutral', {
+              onAbort(partial, request.answer);
+            } else if (stillShowingTurn && !saved) finishRequestView(request, { remove: true });
+            addRequestFeedback(request, 'neutral', {
               title: stopState?.in_progress === false ? 'Response stopped' : 'Stop requested',
               message: memorySummaryStarted && !requestStarted
                 ? 'Stop was requested during memory preparation.'
@@ -1236,20 +1411,30 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
           }
         }
       } catch {
-        if (interrupted && assistant.el.isConnected && !workRunId) onAbort(assistant, answer);
-        toast('Could not refresh the saved conversation. Reopen it and review usage before continuing.', 'warning');
+        if (visibleRequest(request)) {
+          if (interrupted && request.view?.assistant.el.isConnected && !request.runId) onAbort(request.view.assistant, request.answer);
+          toast('Could not refresh the saved conversation. Reopen it and review usage before continuing.', 'warning');
+        }
       } finally {
-        setGenerating(false);
+        if (activeRequest === request) {
+          const wasVisible = visibleRequest(request);
+          const wasNearBottom = wasVisible && isNearBottom();
+          activeRequest = null;
+          onRequestChange(null);
+          if (wasVisible) syncRequestView();
+          else updateComposerState();
+          if (wasNearBottom) scrollDown(false);
+        }
       }
     }
   }
 
   async function resumeWorkRun({ conversationId, run, source }) {
-    if (state.generating || state.resumePreparing || messageEditor || run.status !== 'paused' || !source) return;
+    if (activeRequest || state.conversationLoading || state.resumePreparing || discardingRuns.has(conversationId) || messageEditor || run.status !== 'paused' || !source) return;
     const version = state.conversationVersion;
     const viewVersion = state.conversationLoadVersion;
     const boundary = resumeBoundary(run);
-    const isCurrent = () => !state.generating && !state.workContextUnavailable && !messageEditor && state.conversationId === conversationId
+    const isCurrent = () => !activeRequest && !state.conversationLoading && !state.workContextUnavailable && !messageEditor && state.conversationId === conversationId
       && state.conversationVersion === version && state.conversationLoadVersion === viewVersion
       && resumeBoundary(state.pausedRun || {}) === boundary;
     if (!isCurrent()) return;
@@ -1295,7 +1480,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
   async function decideWorkApproval({ conversationId, run, source }, decision) {
     const revision = run.pending_approval?.revision;
-    if (state.generating || state.conversationLoading || state.workContextUnavailable || messageEditor || state.conversationId !== conversationId
+    if (activeRequest || state.resumePreparing || discardingRuns.has(conversationId) || state.conversationLoading || state.workContextUnavailable || messageEditor || state.conversationId !== conversationId
       || state.approvalRun?.id !== run.id || state.approvalRun.pending_approval?.revision !== revision
       || !Number.isSafeInteger(revision) || revision < 1) return;
     await sendMessage({ prompt: source?.content || '', appendUser: false, preserveDraft: true, approvalDecision: decision,
@@ -1307,14 +1492,21 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
   async function stopWorkRun({ conversationId, run }) {
     const waiting = run.status === 'waiting_approval';
-    const isCurrent = () => !state.generating && !state.conversationLoading && state.conversationId === conversationId
-      && (waiting ? state.approvalRun : state.pausedRun)?.id === run.id;
+    const boundary = saved => JSON.stringify([resumeBoundary(saved || {}), saved?.pending_approval?.revision]);
+    const isCurrent = () => !isGenerating() && !state.resumePreparing && !state.conversationLoading && state.conversationId === conversationId
+      && !discardingRuns.has(conversationId) && boundary(waiting ? state.approvalRun : state.pausedRun) === boundary(run);
     if (!isCurrent()) return;
     const viewVersion = state.conversationLoadVersion;
     if (!await showActionDialog({ title: waiting ? 'Discard this run?' : 'Discard this paused run?',
       description: waiting ? 'End this run and unlock the composer. The pending read is cancelled. Saved work and reported usage stay available.'
         : 'Remove this run’s resume checkpoint and unlock the composer. Saved work and reported usage stay available. This run cannot be resumed after discarding.',
-      confirmLabel: 'Discard run', danger: true }) || !isCurrent() || viewVersion !== state.conversationLoadVersion) return;
+      confirmLabel: 'Discard run', danger: true })) return;
+    if (!isCurrent() || viewVersion !== state.conversationLoadVersion) {
+      if (state.conversationId === conversationId) toast('The saved run changed. Review it before discarding.', 'warning');
+      return;
+    }
+    discardingRuns.add(conversationId);
+    updateComposerState();
     try {
       const response = await fetch(`/api/work-runs/${encodeURIComponent(run.id)}/stop`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1322,17 +1514,27 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       });
       if (!response.ok) throw new Error((await readResponseError(response)).message);
     } catch (error) {
-      toast(error.message || 'Could not confirm the saved run state. Reopen this conversation before continuing.', 'warning');
+      if (state.conversationId === conversationId && viewVersion === state.conversationLoadVersion) {
+        toast(error.message || 'Could not confirm the saved run state. Reopen this conversation before continuing.', 'warning');
+      }
+    } finally {
+      try {
+        if (state.conversationId === conversationId && !state.conversationLoading && viewVersion === state.conversationLoadVersion) {
+          await openConversation(conversationId, true);
+        }
+      } finally {
+        discardingRuns.delete(conversationId);
+        if (state.conversationId === conversationId) updateComposerState();
+      }
     }
-    if (state.conversationId === conversationId && viewVersion === state.conversationLoadVersion) await openConversation(conversationId, true);
   }
 
   async function prepareExploration({ conversationId, source }) {
     if (hasSavedWait()) return toast(waitMessage(), 'info');
-    if (state.generating || messageEditor) return toast('Finish the current response or message edit before preparing a new request.', 'info');
+    if (isGenerating() || state.conversationLoading || messageEditor) return toast('Finish the current response or message edit before preparing a new request.', 'info');
     const viewVersion = state.conversationLoadVersion;
     const isCurrent = () => {
-      if (state.generating || state.conversationId !== conversationId || viewVersion !== state.conversationLoadVersion || !source) return false;
+      if (isGenerating() || state.conversationId !== conversationId || viewVersion !== state.conversationLoadVersion || !source) return false;
       const message = [...chat.querySelectorAll('.message.user')].find(element => Number(element.dataset.messageIndex) === source.index);
       const metadata = message && messageMetadata.get(message);
       return metadata?.created_at === source.created_at && metadata?.content === source.content;
@@ -1351,8 +1553,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     toast('Request prepared with Explore project. Review the current settings and press Send when ready.', 'info');
   }
 
-  async function regenerateResponse({ userIndex, content, hasFollowing }) {
-    if (state.generating || hasSavedWait() || !state.conversationId || messageEditor) return;
+  async function regenerateResponse({ userIndex, content, sourceCreatedAt, hasFollowing }) {
+    if (activeRequest || state.resumePreparing || state.conversationLoading || hasSavedWait() || !state.conversationId || messageEditor) return;
     const conversationId = state.conversationId;
     const version = state.conversationVersion;
     if (!await showActionDialog({ title: 'Regenerate response?',
@@ -1361,38 +1563,39 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         + ' Uses the attachments saved with the original message.'
         + ` ${exploration?.describeSelection() || 'Work tools are off for this response.'}`,
       confirmLabel: 'Regenerate', danger: hasFollowing })) return;
-    if (state.generating || state.conversationId !== conversationId || state.conversationVersion !== version) return;
+    if (activeRequest || state.resumePreparing || state.conversationLoading || hasSavedWait() || state.conversationId !== conversationId || state.conversationVersion !== version) return;
     // The server keeps the original branch until regeneration completes successfully.
     const previousReplyCreatedAt = messageMetadata.get([...chat.querySelectorAll('.message.user, .message.assistant')][userIndex + 1])?.created_at;
     [...chat.querySelectorAll('.message.user, .message.assistant')].slice(userIndex + 1).forEach((message) => {
       disposeMessageDisclosures(message);
       message.remove();
     });
-    sendMessage({ prompt: content, regenerateMessageIndex: userIndex, appendUser: false,
+    sendMessage({ prompt: content, regenerateMessageIndex: userIndex, sourceCreatedAt, appendUser: false,
       preserveDraft: true, expectedConversationVersion: state.conversationVersion, previousReplyCreatedAt });
   }
 
   async function recoverResponse(recovery) {
-    if (state.generating || hasSavedWait() || messageEditor || recovery.used || !state.conversationId) return;
+    if (activeRequest || state.resumePreparing || state.conversationLoading || hasSavedWait() || messageEditor || recovery.used || !state.conversationId) return;
     const conversationId = state.conversationId;
     const version = state.conversationVersion;
     const calls = Number.isSafeInteger(recovery.summary_call_limit) ? recovery.summary_call_limit : 'the configured number of';
     if (!await showActionDialog({ title: 'Summarize once and retry?',
       description: `Use ${nameInText(recovery.profile_name, 'the failed connection')} to summarize older complete turns. This can make up to ${calls} paid summary calls and one paid reply request. Reuse the failed request's question, workspace, and attachments, and preserve its latest complete turn. The summary is used only for this attempt. Automatic memory and saved memory stay unchanged.${recovery.replaces_following ? ' If successful, the new response replaces the selected response and removes all following messages.' : ''}`,
       confirmLabel: 'Allow summary & retry', danger: recovery.replaces_following === true })) return;
-    if (state.generating || state.conversationId !== conversationId || state.conversationVersion !== version || recovery.used) return;
+    if (activeRequest || state.resumePreparing || state.conversationLoading || hasSavedWait() || state.conversationId !== conversationId || state.conversationVersion !== version || recovery.used) return;
     recovery.used = true;
-    const previousReplyCreatedAt = messageMetadata.get([...chat.querySelectorAll('.message.user, .message.assistant')][recovery.user_index + 1])?.created_at;
-    if (Number.isSafeInteger(recovery.user_index) && recovery.user_index >= 0) {
-      [...chat.querySelectorAll('.message.user, .message.assistant')].slice(recovery.user_index + 1).forEach(message => {
+    const messages = [...chat.querySelectorAll('.message.user, .message.assistant')];
+    const recoveryUserIndex = Number.isSafeInteger(recovery.user_index) && recovery.user_index >= 0 ? recovery.user_index : undefined;
+    const sourceCreatedAt = messageMetadata.get(messages[recoveryUserIndex])?.created_at;
+    const previousReplyCreatedAt = messageMetadata.get(messages[recoveryUserIndex + 1])?.created_at;
+    if (recoveryUserIndex !== undefined) {
+      messages.slice(recoveryUserIndex + 1).forEach(message => {
         disposeMessageDisclosures(message);
         message.remove();
       });
     }
     sendMessage({ prompt: 'Recover failed request', recoveryId: recovery.id, operationId: crypto.randomUUID(),
-      appendUser: false, preserveDraft: true,
-      previousReplyCreatedAt,
-      sourceCreatedAt: messageMetadata.get([...chat.querySelectorAll('.message.user, .message.assistant')][recovery.user_index])?.created_at });
+      appendUser: false, preserveDraft: true, recoveryUserIndex, sourceCreatedAt, previousReplyCreatedAt });
   }
 
   function init() {
@@ -1402,11 +1605,11 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
     send.onclick = () => {
       if (send.disabled) return;
-      if (state.generating) return state.cancelRequest?.();
+      if (isGenerating()) return visibleRequest()?.cancel?.();
       if (state.pausedRun) return resumeWorkRun({ conversationId: state.conversationId, run: state.pausedRun, source: pausedSource() });
       return sendMessage();
     };
-    pauseResponse.onclick = () => state.pauseRequest?.();
+    pauseResponse.onclick = () => visibleRequest()?.pause?.();
     prompt.oninput = autoResize;
     document.addEventListener('text-size-change', autoResize);
     document.addEventListener('timezone-change', () => refreshMessageTimestamps(true));
@@ -1424,7 +1627,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     };
   }
 
-  return { init, newChat, forgetRemovedConversations, prepareExploration, resumeWorkRun, decideWorkApproval, stopWorkRun, setPausedRun, setApprovalRun, updateComposerState, setUsageVisibility, setResponseUsageVisibility, renderUsageContent, usageFooter, isGenerating: () => state.generating, getPausedRun: () => state.pausedRun,
+  return { init, newChat, forgetRemovedConversations, prepareExploration, resumeWorkRun, decideWorkApproval, stopWorkRun, setPausedRun, setApprovalRun, updateComposerState, setUsageVisibility, setResponseUsageVisibility, renderUsageContent, usageFooter, isGenerating, getPausedRun: () => state.pausedRun,
     setWorkspaceVersion(id, version, binding) {
       if (id !== state.conversationId || !Number.isSafeInteger(version)) return;
       state.conversationVersion = version;

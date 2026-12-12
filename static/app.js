@@ -56,7 +56,7 @@ const chat = createChat({
   startModelDraft: profiles.startDraft,
   adoptModel: profiles.adoptConversation,
   refreshModelSelection: profiles.refreshModelSelection,
-  getAttachmentSelection: workspace.getAttachmentSelection,
+  prepareAttachmentSelection: workspace.prepareAttachmentSelection,
   reuseAttachment: workspace.openFileDialog,
   getWorkspaceContext: workspace.getWorkspaceContext,
   selectWorkspace: workspace.selectConversation,
@@ -65,6 +65,10 @@ const chat = createChat({
   adoptWorkspace: workspace.adoptConversation,
   clearFocusFiles: workspace.clearFocusFiles,
   openSettings: profiles.openSettings,
+  onRequestChange(request) {
+    contextUsage.setRequest(request);
+    exploration.setResponsePending(Boolean(request));
+  },
   onInputContextEvent: contextUsage.updateCall,
   onDraftChange: contextUsage.refresh,
   onMemoryUpdated: () => contextUsage.refresh({ force: true }),
@@ -73,7 +77,6 @@ const chat = createChat({
     contextUsage.refresh({ force: true });
   },
   onGeneratingChange(value) {
-    contextUsage.setGenerating(value);
     workspace.setGenerating(value);
     profiles.setGenerating(value);
     usage.setGenerating(value);

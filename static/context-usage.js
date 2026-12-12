@@ -76,8 +76,8 @@ export function createContextUsage({ getWorkspace, getModelSelection, getAttachm
     readout.setAttribute('aria-busy', String(busy));
   }
 
-  function updateCall(event) {
-    if (!requestContext) return;
+  function updateCall(request, event) {
+    if (requestContext?.request !== request) return;
     if (event.type === 'start') {
       const workspace = getWorkspace();
       const wasActive = isRequestWorkspace(workspace);
@@ -102,12 +102,12 @@ export function createContextUsage({ getWorkspace, getModelSelection, getAttachm
     pending = null;
   }
 
-  function setGenerating(value) {
+  function setRequest(request) {
     const workspace = getWorkspace();
     const wasActive = isRequestWorkspace(workspace);
     const { conversationId, sessionId } = workspace;
-    requestContext = value ? { conversationId, sessionId, call: null } : null;
-    if (value || wasActive) refresh({ force: true });
+    requestContext = request ? { request, conversationId, sessionId, call: null } : null;
+    if (request || wasActive) refresh({ force: true });
   }
 
   function refresh({ force = false, immediate = false } = {}) {
@@ -199,5 +199,5 @@ export function createContextUsage({ getWorkspace, getModelSelection, getAttachm
     refresh();
   });
 
-  return { refresh, updateCall, setGenerating };
+  return { refresh, updateCall, setRequest };
 }

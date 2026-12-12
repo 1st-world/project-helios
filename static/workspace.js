@@ -53,8 +53,9 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     const path = pathInput.value.trim();
     pathInput.setCustomValidity([...path].length > 4096 ? 'Use a folder path of up to 4,096 characters.' : '');
   });
+  const requestAttachments = new Set();
   const attachmentDrafts = createAttachmentDrafts({
-    getFiles: () => [...state.attachments, ...($('#file-dialog').open ? state.pendingFiles : [])]
+    getFiles: () => [...state.attachments, ...($('#file-dialog').open ? state.pendingFiles : []), ...[...requestAttachments].flat()]
   });
   const picker = createWorkspacePicker({ openWorkspaceDialog, getWorkspaceRoot: () => state.workspaceRoot, getWorkspaceScope: workspaceScope,
     isBusy: () => state.generating || state.changingWorkspace || !state.workspaceSessionId,
@@ -360,11 +361,14 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     updateSelection();
   }
 
-  async function getAttachmentSelection() {
-    if (!state.attachments.length) return [];
-    await attachmentDrafts.flush();
-    if (state.attachments.some(file => file.available === false)) throw new Error('Some attachments are unavailable. Select them again or remove them before sending.');
-    return [...state.attachments];
+  function prepareAttachmentSelection() {
+    const files = [...state.attachments];
+    if (files.some(file => file.available === false)) throw new Error('Some attachments are unavailable. Select them again or remove them before sending.');
+    if (!files.length) return { files };
+    requestAttachments.add(files);
+    return { files, ready: attachmentDrafts.flush(), release() {
+      if (requestAttachments.delete(files)) attachmentDrafts.update();
+    } };
   }
 
   async function openWorkspaceDialog() {
@@ -935,7 +939,7 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
 
   return {
     init, load: loadWorkspace, startDraft, selectConversation, adoptConversation, clearFocusFiles, setGenerating, beforeDialogClose, beforeAttachmentDialogClose, chooseWorkspace,
-    restorePicker: picker.restore, getAttachmentSelection, openFileDialog, getWorkspaceContext,
+    restorePicker: picker.restore, prepareAttachmentSelection, openFileDialog, getWorkspaceContext,
     getAttachmentReferences: () => state.attachments.map(file => file.reference),
     getWorkspaceInfo() {
       return { root: state.workspaceRoot, revision: state.workspaceRevision, sessionId: state.workspaceSessionId,
