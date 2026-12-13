@@ -2262,7 +2262,7 @@ class WorkRunStore:
 
     def activity(self, run_id: str, *, offset: int = 0, limit: int = 30) -> dict:
         """Page ordered model and tool facts without returning opaque model content."""
-        self.get(run_id)
+        run = self.get(run_id)
         if not 1 <= limit <= 50 or not 0 <= offset < 2 ** 63:
             raise ValueError("Invalid work activity page.")
         rows = self.connection.execute(
@@ -2283,25 +2283,32 @@ class WorkRunStore:
         }
         steps = []
         for kind, call_id, status, response_id, segment_id in rows[:limit]:
-            name, available, approval_outcome = None, False, None
+            name, available, approval_outcome, write_result = None, False, None, None
             if kind == "tool":
-                name, available, code = self.connection.execute(
+                name, available, code, approval = self.connection.execute(
                     "SELECT json_extract(data, '$.name'), "
                     "json_type(data, '$.output')='text', "
                     "CASE WHEN status='failed' AND json_valid(json_extract(data, '$.output')) "
-                    "THEN json_extract(json_extract(data, '$.output'), '$.error.code') END "
+                    "THEN json_extract(json_extract(data, '$.output'), '$.error.code') END, "
+                    "CASE WHEN json_extract(data, '$.approval.decision')='approve' "
+                    "AND json_type(data, '$.approval.change_review') IS NOT NULL "
+                    "THEN json_object('approval', json_extract(data, '$.approval'), "
+                    "'arguments', json_extract(data, '$.arguments')) END "
                     "FROM tool_steps "
                     "WHERE run_id=? AND segment_id=? AND response_id=? AND call_id=?",
                     (run_id, segment_id, response_id, call_id),
                 ).fetchone()
                 if code in {APPROVAL_DENIED, SKIPPED_AFTER_DENIAL}:
                     approval_outcome = code
+                if approval is not None:
+                    write_result = self._activity_write_result(run, segment_id, response_id, call_id, name, approval)
             steps.append({
                 "kind": kind, "call_id": call_id, "status": status,
                 "response_id": response_id, "segment_id": segment_id,
                 "name": name if name in names else None,
                 "result_available": bool(available),
                 **({"approval_outcome": approval_outcome} if approval_outcome else {}),
+                **({"write_result": write_result} if write_result is not None else {}),
             })
             if kind == "model":
                 parts = self._call_reasoning_summary(run_id, call_id, status)
@@ -2314,6 +2321,37 @@ class WorkRunStore:
             "steps": steps,
             "next_offset": offset + limit if len(rows) > limit else None,
         }
+
+    def _activity_write_result(
+        self, run: dict, segment_id: str, response_id: str, call_id: str, name: str, raw_claim: str,
+    ) -> dict | None:
+        """Join a verified historical write receipt to the exact approved step on this page."""
+        try:
+            claim = decode_storage_json(raw_claim)
+            approval = claim["approval"]
+            execution_revision = approval["execution_revision"]
+            if (type(execution_revision) is not int or not 0 <= execution_revision < 2 ** 63 - 1
+                    or (approval["segment_id"], approval["response_id"], approval["call_id"])
+                    != (segment_id, response_id, call_id)):
+                raise ValueError("Invalid historical write approval.")
+            attempt = self.write_journal.previous(
+                run["id"], run["conversation_id"], response_id, call_id, execution_revision + 1,
+            )
+            if attempt is None:
+                return None
+            review = approval["change_review"]
+            intent = WorkActionIntent("workspace", attempt.base.path, "change",
+                                      f"{attempt.review_revision}:{attempt.review_sha256}")
+            if (attempt.segment_id != segment_id or type(approval["revision"]) is not int
+                    or approval["revision"] != attempt.approval_revision
+                    or type(review["revision"]) is not int
+                    or review != {"revision": attempt.review_revision, "sha256": attempt.review_sha256}
+                    or not isinstance(name, str) or not isinstance(claim["arguments"], str)
+                    or approval["fingerprint"] != intent.fingerprint({"name": name, "arguments": claim["arguments"]})):
+                raise ValueError("The write receipt does not match the historical approval.")
+        except (KeyError, TypeError, ValueError, RecursionError):
+            return {"status": "unavailable"}
+        return attempt.public_result()
 
     def _call_intermediate_text(self, run_id: str, call_id: str) -> str:
         """Project public progress messages without loading opaque output or final answers."""

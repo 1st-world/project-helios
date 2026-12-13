@@ -2127,18 +2127,20 @@ async def work_history(conversation_id: str, before: int | None = None):
 
 
 @router.get("/api/conversations/{conversation_id}/work-runs/{run_id}")
-async def work_activity(conversation_id: str, run_id: str, offset: int = 0):
-    """Return one bounded activity page without private provider reasoning or output."""
+async def work_activity(conversation_id: str, run_id: str, response: Response, offset: int = 0):
+    """Return one bounded activity page, including display-safe write results."""
+    headers = {"Cache-Control": "no-store"}
     runtime = current_runtime()
-    run = require_work_run(conversation_id, run_id)
+    run = require_work_run(conversation_id, run_id, error_headers=headers)
     conversation = runtime.conversation_manager.get(conversation_id)
     try:
         page = runtime.work_run_store.activity(run_id, offset=offset)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=str(exc), headers=headers) from exc
     for step in page["steps"]:
         if step["kind"] == "model":
             step["record"] = runtime.call_usage_store.get_record(step["call_id"])
+    response.headers.update(headers)
     return {
         **page, "run": runtime.work_run_store.public_metadata(
             run, messages=conversation.messages,

@@ -60,6 +60,11 @@ _LEGACY_EVIDENCE_FIELDS = {
 _EVIDENCE_FIELDS = _LEGACY_EVIDENCE_FIELDS | set(_BINDING_FIELDS)
 _PARKED_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {"artifact_id"}
 _RECOVERY_SCOPE_CONFLICTS = {"workspace_changed", "path_changed", "access_changed"}
+_PUBLIC_WRITE_REASONS = _RECOVERY_SCOPE_CONFLICTS | {
+    "workspace_unavailable", "write_interrupted", "target_unverified", "target_differs", "base_verified",
+    "original_parked", "parked_original_unverified", "publication_target_occupied", "replacement_verified",
+    "replacement_identity_unverified", ProjectWriteMetadataUnverified.code,
+}
 
 
 def _directory_entry_key(parent: tuple | list, name: str) -> str:
@@ -167,6 +172,18 @@ class ProjectWriteAttempt:
     result_sha256: str = field(repr=False)
     replacement_identity: tuple = field(repr=False)
     artifact_id: str | None = field(default=None, repr=False)
+
+    def public_result(self) -> dict:
+        """Expose the recorded write outcome without disclosing journal evidence."""
+        return {
+            "status": self.status,
+            "path": self.base.path,
+            "approval_revision": self.approval_revision,
+            "proposal_revision": self.review_revision,
+            "checked_at": self.checked_at,
+            "reason": self.reason if self.reason in _PUBLIC_WRITE_REASONS else None,
+            "recovery_required": self.status == "needs_recovery" and self.acknowledged_at is None,
+        }
 
     def matches_replacement_identity(self, identity: tuple) -> bool:
         """Match the staged file, allowing tunneling only for attempts with parked-original evidence."""

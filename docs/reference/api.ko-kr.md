@@ -276,6 +276,8 @@ SSE의 `start`와 `done`은 `run_id`, `work_progress`는 단계와 도구 호출
 
 `GET /api/conversations/{conversation_id}/work-runs`는 최신 실행 20개와 `next_before`(`before`로 이전 페이지 조회)를, `GET /api/conversations/{conversation_id}/work-runs/{run_id}?offset=0`은 모델 원문 없이 실행 메타데이터, 합계, 순서대로 정렬한 30개 단계, `next_offset`을 반환하며 두 응답 모두 검증된 `message_link.user_index`와 `assistant_index`(미연결 시 `null`)를 포함합니다. `GET /api/conversations/{conversation_id}/work-runs/{run_id}/evidence?response_id=...&call_id=...`(구간 간 ID 중복 시 `&segment_id=...` 필수, 모호한 조회 거절)는 원본 도구 결과 한 건을 반환합니다. 세 엔드포인트 모두 대화 소유권을 확인하며 Provider나 MCP 호출을 만들지 않습니다.
 
+활동 페이지에서 승인한 파일 변경에 대응하는 쓰기 저널이 있으면 `steps[].write_result`를 반환합니다. 결과에는 `status`(`pending`, `applied`, `unchanged`, `conflicted`, `needs_recovery`), Workspace 상대 경로 `path`, `approval_revision`, `proposal_revision`, `checked_at`, 확인 가능한 사유 코드 `reason`과 `recovery_required`가 포함됩니다. 결과를 기록하기 전에는 `checked_at`이 `null`입니다. 쓰기 결과는 실행 전체의 상태와 별도로 Stop 이후에도 남으며 이후 복구 검사 결과를 반영합니다. 저장된 결과를 확인할 수 없으면 `write_result`에 `status: "unavailable"`만 포함합니다. 활동 응답에는 `Cache-Control: no-store`를 적용합니다.
+
 ### Explore project 도구
 
 Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`, `helios_project_search_text`, `helios_project_read_file`을 등록하며 여러 함수 호출은 순서대로 직렬 실행해 같은 구간 안에서 모델 메시지, 함수 호출, 암호화 추론 상태, `call_id` 연결 결과를 재사용하고 중간 텍스트와 최종 답변을 분리합니다. 디렉터리에 `helios_project_read_file`을 호출하면 `file_required`를 반환하며 한도로 중단되면 `complete: false`와 세션 내 `next_cursor`를 반환합니다(반환 항목은 0개일 수 있음). `helios_project_search_filename`은 `match`(`exact` 또는 유니코드 정규화 및 대소문자 변환을 적용하는 `contains`)와 최대 7개의 `alternatives`를 지원합니다.
