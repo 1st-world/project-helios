@@ -10,8 +10,20 @@ import { createResponseProgress, memoryWaitingLabel, workProgressLabel } from '.
 import { createReasoningSummary, renderReasoningText } from './reasoning-summary.js';
 import { describeWorkRun, workStepStatus, WORK_ACTION_LABELS } from './work-run-status.js';
 
-const toolLabels = { helios_project_list_files: 'List files', helios_project_search_filename: 'Search filenames', helios_project_search_text: 'Search text', helios_project_read_file: 'Read file' };
-const toolIcons = { helios_project_list_files: 'folder', helios_project_search_filename: 'file-search', helios_project_search_text: 'search', helios_project_read_file: 'file-text' };
+const toolLabels = {
+  helios_project_list_files: 'List files',
+  helios_project_search_filename: 'Search filenames',
+  helios_project_search_text: 'Search text',
+  helios_project_read_file: 'Read file',
+  helios_project_edit_file: 'Edit file'
+};
+const toolIcons = {
+  helios_project_list_files: 'folder',
+  helios_project_search_filename: 'file-search',
+  helios_project_search_text: 'search',
+  helios_project_read_file: 'file-text',
+  helios_project_edit_file: 'pencil'
+};
 const activeStates = new Set(['preparing', 'model', 'tools', 'ready']);
 const dormantStates = new Set(['paused', 'waiting_approval']);
 const mutatingActions = new Set(['approve-read', 'deny-read', 'resume-run', 'stop-run', 'prepare-request']);

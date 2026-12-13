@@ -78,7 +78,7 @@ from services.work_resume import (
 )
 from services.work_resume_evidence import (
     MAX_RECHECK_PAGES, WorkspaceEvidenceChanged, WorkspaceEvidenceStale, WorkspaceRefresh,
-    prepare_workspace_refresh, require_workspace_authority, require_workspace_evidence,
+    observation_depends_on_write, prepare_workspace_refresh, require_workspace_authority, require_workspace_evidence,
 )
 from services.work_handoff import render_handoff_history
 from services.work_tool_registry import ResolvedWorkTools, WorkToolSelectionError, resolve_work_tools
@@ -93,7 +93,9 @@ from services.memory_service import (
 from services.local_work import check_local_cancelled, run_local
 from services.model_context import reply_input_capacity
 from services.prompt_builder import PromptBuilder
-from services.project_write import reconcile_interrupted_project_writes
+from services.project_write import (
+    publish_claimed_project_edit, reconcile_interrupted_project_writes, verify_project_write_baseline,
+)
 from services.project_access import ProjectReadError
 from services.project_exploration import (
     RESUMED_INSTRUCTIONS, ExplorationError,
@@ -102,8 +104,9 @@ from services.project_exploration import (
 from services.project_overview import (
     build_project_overview, describe_project_policy, validate_project_policy,
 )
-from services.project_proposal import ProjectProposalError, proposal_freshness
+from services.project_proposal import ProjectProposalError, proposal_freshness, verify_project_edit
 from services.project_reader import ProjectReadLimits
+from services.project_tools import PROJECT_EDIT_FUNCTION, RESULT_CONTRACT_VERSION
 from services.profile_service import (
     ProfileNotFoundError, ProfileStorageError,
 )
@@ -740,6 +743,7 @@ class WorkRunApprovalRequest(WorkRunControlRequest):
 
     expected_conversation_version: int = Field(ge=0, strict=True)
     expected_approval_revision: int = Field(gt=0, strict=True)
+    expected_proposal_revision: int | None = Field(default=None, gt=0, lt=2 ** 63, strict=True)
     decision: Literal["approve", "deny"]
     report_input_context: bool = Field(default=False, strict=True)
 
@@ -1540,6 +1544,11 @@ def require_resume_local_inputs(
     try:
         return require_workspace_evidence(workspace, protected, saved, observations)
     except WorkspaceEvidenceStale:
+        if saved.get("workspace_write_boundaries"):
+            raise WorkspaceEvidenceChanged(
+                "Workspace evidence changed after an applied edit. Prepare a new request.",
+                issue="workspace_changed_after_write",
+            ) from None
         if not allow_refresh:
             raise
     return prepare_workspace_refresh(workspace, protected, saved, observations)
@@ -1547,10 +1556,18 @@ def require_resume_local_inputs(
 
 def resume_observations(store: WorkRunStore, run_id: str, saved: dict) -> list[dict]:
     """Combine the refreshed input observations with subsequent results from its execution scope."""
-    seed = [{**item, "refresh_seed": True} for item in saved.get("workspace_refresh_observations", [])]
+    boundaries = saved.get("workspace_write_boundaries", {})
+    if not isinstance(boundaries, dict) or any(
+        not isinstance(path, str) or not isinstance(position, list) or len(position) != 2
+        or any(type(index) is not int or index < 0 for index in position)
+        for path, position in boundaries.items()
+    ):
+        raise WorkContextUnavailableError("Saved Workspace write boundaries are unavailable.")
+    seed = [{**item, "refresh_seed": True} for item in saved.get("workspace_refresh_observations", [])
+            if not any(observation_depends_on_write(item["tool"], item["arguments"], path) for path in boundaries)]
     position = saved.get("workspace_refresh_position", 0)
     return [*seed, *store.verification_observations(
-        run_id, limit=max(0, MAX_RECHECK_PAGES + 1 - len(seed)), from_position=position,
+        run_id, limit=max(0, MAX_RECHECK_PAGES + 1 - len(seed)), from_position=position, write_boundaries=boundaries,
     )]
 
 
@@ -1578,6 +1595,7 @@ def refreshed_workspace_inputs(base_context: dict, saved: dict, refresh: Workspa
         "workspace_overview_sha256": sha256(refresh.overview.encode("utf-8")).hexdigest(),
         "workspace_refresh_base_count": len(base),
         "workspace_refresh_observations": refresh.observations,
+        "workspace_write_boundaries": {},
     }
 
 
@@ -1693,7 +1711,7 @@ async def resume_work_run(run_id: str, payload: WorkRunResumeRequest, request: R
 
 @router.post("/api/work-runs/{run_id}/approval")
 async def resolve_work_approval(run_id: str, payload: WorkRunApprovalRequest, request: Request):
-    """Accept a decision for a pending read and stream the original execution."""
+    """Accept a decision for a pending action and stream the original execution."""
     return await continue_work_run(run_id, payload, request)
 
 
@@ -1705,6 +1723,8 @@ async def continue_work_run(
     run = None
     operation = None
     approval = payload if isinstance(payload, WorkRunApprovalRequest) else None
+    change_approval = approval is not None and approval.expected_proposal_revision is not None
+    approved_change = None
     approved_read = None
     try:
         conversation = runtime.conversation_manager.get(payload.conversation_id)
@@ -1716,9 +1736,11 @@ async def continue_work_run(
         strict_reads = project_reads_require_approval(run)
         approval_call = None
         if approval is not None:
-            approval_call = store.pending_approval_call(run)
+            approval_call = store.pending_approval_call(run, change=change_approval)
+            review = run.get("pending_approval", {}).get("change_review", {})
             if (approval_call is None or run["approval_revision"] != approval.expected_approval_revision
-                    or not strict_reads):
+                    or (change_approval and review.get("revision") != approval.expected_proposal_revision)
+                    or (not change_approval and not strict_reads)):
                 raise HTTPException(status_code=409, detail={
                     "code": "approval_conflict", "message": "The pending approval changed or expired. Reload the run.",
                 })
@@ -1745,8 +1767,11 @@ async def continue_work_run(
         workspace = runtime.conversation_workspaces.for_conversation(conversation)
         saved = require_resume_authority(run, conversation, workspace)
         active_tools = saved_work_tools(run)
-        if approval_call is not None and approval_call["name"] not in {tool["name"] for tool in active_tools.functions}:
-            raise ContextChangedError("The pending read is outside the saved Work tools scope.")
+        if approval_call is not None:
+            eligible = (active_tools.uses_workspace and approval_call["name"] == PROJECT_EDIT_FUNCTION
+                        if change_approval else approval_call["name"] in {tool["name"] for tool in active_tools.functions})
+            if not eligible:
+                raise ContextChangedError("The pending action is outside the saved Work tools scope.")
         original_segment = store.current_segment(run_id)
         active_saved = store.segment_context(run_id, original_segment["id"])
         if not active_saved:
@@ -1762,12 +1787,31 @@ async def continue_work_run(
         observations = resume_observations(store, run_id, active_saved)
         preparation = await until_disconnect(
             request, run_local, require_resume_local_inputs, workspace, active_saved, observations,
-            allow_refresh=not strict_reads,
+            allow_refresh=not (strict_reads or change_approval),
         )
         refresh = preparation if isinstance(preparation, WorkspaceRefresh) else None
         verified_workspace = refresh.checkpoint if refresh else preparation
         require_resume_authority(run, conversation, workspace, saved)
-        if approval is not None and approval.decision == "approve":
+        if change_approval and approval.decision == "approve":
+            try:
+                if not active_saved.get("workspace_authority"):
+                    raise ProjectProposalError("approval_context_changed")
+                approved_change = store.pending_project_change_review(
+                    run, approval_revision=approval.expected_approval_revision,
+                    proposal_revision=approval.expected_proposal_revision,
+                )
+                if approved_change is None:
+                    raise ProjectProposalError("approval_conflict")
+                await until_disconnect(
+                    request, run_local, verify_project_edit, copy(workspace), project_protected_paths(), approved_change.proposal,
+                    selected_files=active_saved.get("selected_files", []),
+                )
+            except (ProjectProposalError, ProjectReadError) as exc:
+                raise HTTPException(status_code=409, detail={
+                    "code": exc.code if isinstance(exc, ProjectProposalError) else "approval_action_changed",
+                    "message": "The approved edit cannot be applied to the saved Workspace input. The decision is still pending.",
+                }) from None
+        elif approval is not None and approval.decision == "approve":
             try:
                 intent = await until_disconnect(
                     request, run_local, project_read_intent, workspace, project_protected_paths(), active_saved, approval_call,
@@ -1924,7 +1968,7 @@ async def continue_work_run(
                     check_resume_selection(store.get(run_id, conversation.id))
                 try:
                     if approval is not None:
-                        if approved_read is not None:
+                        if approved_read is not None or approved_change is not None:
                             try:
                                 check_exploration_limits(store, run_id, runtime.call_usage_store, limits)
                             except ExplorationError as exc:
@@ -1933,6 +1977,7 @@ async def continue_work_run(
                         claimed_run = store.decide_tool_approval(
                             run_id, conversation.id, expected_revision=approval.expected_approval_revision,
                             decision=approval.decision, current_intent=approved_read[1] if approved_read else None,
+                            expected_proposal_revision=approval.expected_proposal_revision,
                             matched_rules=("ask",),
                         )
                     elif material is not None:
@@ -1963,7 +2008,64 @@ async def continue_work_run(
                 if refresh:
                     start['workspace_refreshed'] = True
                 yield f"data: {json.dumps(start)}\n\n"
-                recheck, refresh_live = (work_workspace_checks(store, run_id, workspace, verified=verified_workspace)
+                checkpoint = verified_workspace
+                if approved_change is not None:
+                    def check_write_claim() -> None:
+                        """Do not cross the write reservation after losing this stream's claim."""
+                        authority()
+                        current = store.get(run_id, conversation.id)
+                        if not owns_claim(current) or current["status"] != "tools":
+                            raise ExplorationError("request_cancelled", "This edit was stopped.", stopped=True)
+
+                    protected = project_protected_paths()
+                    before = await run_local(
+                        workspace_checkpoint, copy(workspace), protected, write_path=approved_change.proposal.base.path,
+                    )
+                    if (before.manifest, before.authority) != (checkpoint.manifest, checkpoint.authority):
+                        raise WorkspaceEvidenceStale("Workspace evidence changed before the approved edit could start.")
+                    check_write_claim()
+                    tool_event = {
+                        "type": "work_progress", "run_id": run_id, "segment_id": claimed_run["execution_segment_id"],
+                        "response_id": approval_call["response_id"], "call_id": approval_call["call_id"],
+                        "name": approval_call["name"],
+                    }
+                    yield f"data: {json.dumps({**tool_event, 'phase': 'tool'})}\n\n"
+                    check_write_claim()
+                    check_exploration_limits(store, run_id, runtime.call_usage_store, limits)
+                    try:
+                        attempt = await publish_claimed_project_edit(
+                            store, workspace, protected, run_id=run_id, conversation_id=conversation.id,
+                            response_id=approval_call["response_id"], call_id=approval_call["call_id"],
+                            expected_conversation_version=payload.expected_conversation_version,
+                            expected_execution_revision=claimed_run["execution_revision"],
+                            selected_files=active_saved.get("selected_files", []), check_authority=check_write_claim,
+                        )
+                    except (ProjectProposalError, ProjectReadError) as exc:
+                        raise ExplorationError(exc.code, "The approved edit could not finish. Check the Workspace and work activity.",
+                                               stopped=True) from None
+                    check_write_claim()
+                    failed = attempt.status != "applied"
+                    result = {"contract_version": RESULT_CONTRACT_VERSION, "status": attempt.status, "path": attempt.base.path}
+                    evidence_error = None
+                    if failed:
+                        result["error"] = {"code": f"project_write_{attempt.status}"}
+                    else:
+                        result["note"] = "Earlier file reads and text searches covering this path are historical. Read again if needed."
+                        try:
+                            checkpoint = await run_local(verify_project_write_baseline, copy(workspace), protected, before, attempt)
+                        except WorkspaceEvidenceChanged as exc:
+                            evidence_error = exc
+                    check_write_claim()
+                    store.tool_result(
+                        run_id, attempt.response_id, attempt.call_id, json.dumps(result, ensure_ascii=False), failed=failed,
+                        workspace_write=(attempt, checkpoint.manifest) if not failed and evidence_error is None else None,
+                    )
+                    yield f"data: {json.dumps({**tool_event, 'phase': 'tool_completed', 'failed': failed, 'write_result': attempt.public_result()})}\n\n"
+                    if evidence_error is not None:
+                        raise evidence_error
+                    if attempt.status in {"pending", "needs_recovery"}:
+                        raise ExplorationError("project_write_needs_recovery", "The edit needs recovery before work can continue.", stopped=True)
+                recheck, refresh_live = (work_workspace_checks(store, run_id, workspace, verified=checkpoint)
                                          if saved.get("workspace_authority") is not None else (None, None))
                 explorer = ProjectExplorer(
                     request_ai, runtime.work_run_store, run_id, workspace,
@@ -2028,7 +2130,9 @@ async def continue_work_run(
                         and current["status"] == "paused"
                     )
                     if (owned and current["status"] in ACTIVE_STATES) or stop_saved_pause:
-                        status = "stopped" if isinstance(exc, (ContextChangedError, ContextBudgetExceeded)) else "failed"
+                        status = "stopped" if isinstance(exc, (ContextChangedError, ContextBudgetExceeded)) or (
+                            isinstance(exc, ExplorationError) and exc.stopped
+                        ) else "failed"
                         store.finish(run_id, status, reason=code)
                     if owned or stop_saved_pause:
                         store.record_failure(run_id, error)
@@ -2076,10 +2180,10 @@ async def continue_work_run(
             )
         )
         if isinstance(exc, WorkspaceEvidenceChanged):
-            message = str(exc)
+            detail = exc.detail()
             if same_pause:
-                message += " The run is still paused. Discard it to start from the current Workspace."
-            raise HTTPException(status_code=409, detail={"code": exc.code, "message": message}) from None
+                detail["message"] += " The run is still paused. Discard it to start from the current Workspace."
+            raise HTTPException(status_code=409, detail=detail) from None
         if approval is not None:
             raise HTTPException(status_code=getattr(exc, "status", getattr(exc, "status_code", 409)), detail={
                 "code": getattr(exc, "code", None) or "approval_context_changed", "message": str(exc),
@@ -3609,7 +3713,7 @@ async def estimate_resume_context(run: dict, conversation, workspace, profile: C
             raise ContextChangedError("The paused checkpoint or model changed. Refresh the estimate.")
         require_resume_authority(current, conversation, workspace, saved)
     except WorkspaceEvidenceChanged as exc:
-        raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
+        raise HTTPException(status_code=409, detail=exc.detail()) from exc
     except ContextChangedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except AttachmentError as exc:

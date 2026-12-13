@@ -12,6 +12,11 @@ const goalOutcomes = {
   exploration_cost_unknown: ['Cost estimate incomplete', 'Further work stopped because cost records were incomplete and a cost target was set. Missing cost is not treated as zero. No final answer was saved.']
 };
 const compatibilityReasons = new Set(['exploration_protocol_error', 'exploration_reasoning_unavailable', 'exploration_empty_response', 'exploration_unknown_tool']);
+const workspaceEvidenceMessages = new Map([
+  ['refresh_limit', 'Workspace evidence changed again after the automatic refresh. Review the Workspace before preparing a new request.'],
+  ['saved_input_unavailable', 'The saved Workspace input could not be used to refresh this run. Prepare a new request to continue.'],
+  ['workspace_changed_after_write', 'The edit was applied. Helios could not confirm the Workspace evidence afterward. Review the Workspace before preparing a new request.']
+]);
 
 export const WORK_ACTION_LABELS = {
   'work-settings': 'Review limits & targets', 'prepare-request': 'Prepare new request',
@@ -88,12 +93,8 @@ export function describeWorkRun(run = {}) {
   if (['input_policy_blocked', 'context_preflight_blocked'].includes(code)) return state('Input check blocked', 'warning',
     'The estimated input exceeded the selected budget before the next model call. Review the input budget or prepare a smaller request. This is a local check, not a confirmed provider rejection.', ['limits', 'prepare-request']);
   if (code === 'resume_evidence_changed') {
-    const issue = run.failure?.evidence_issue;
-    const message = issue === 'refresh_limit'
-      ? 'Workspace evidence changed again after the automatic refresh. Review the Workspace before preparing a new request.'
-      : issue === 'saved_input_unavailable'
-        ? 'The saved Workspace input could not be used to refresh this run. Prepare a new request to continue.'
-        : 'Helios could not confirm the files or search results used by this work. Review the Workspace before preparing a new request.';
+    const message = workspaceEvidenceMessages.get(run.failure?.evidence_issue)
+      ?? 'Helios could not confirm the files or search results used by this work. Review the Workspace before preparing a new request.';
     return neutral('Workspace evidence changed', 'info', message, ['workspace', 'prepare-request']);
   }
   if (['authority_changed', 'conversation_changed', 'context_recovery_unavailable', 'resume_context_changed'].includes(code)) return neutral('Context changed', 'info',

@@ -12,17 +12,43 @@ from uuid import uuid4
 import anyio
 
 from services.conversation_workspaces import ConversationWorkspaces
+from services.context_budget import ContextChangedError
 from services.local_work import run_local
 from services.project_access import ProjectReadError
 from services.project_proposal import PreparedProjectProposal, ProjectProposalError, verify_project_edit
 from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision
 from services.project_write_journal import ProjectWriteAttempt, ProjectWriteJournal, inspect_project_write
 from services.project_write_windows import ProjectWriteMetadataUnverified, WindowsProjectWrite
+from services.work_resume import WorkspaceCheckpoint, _entry_signature, workspace_checkpoint
+from services.work_resume_evidence import WorkspaceEvidenceChanged
 from services.work_run_store import WorkRunStore
 from services.workspace_service import WorkspaceService
 
 
 logger = logging.getLogger(__name__)
+
+
+def verify_project_write_baseline(
+    workspace: WorkspaceService, protected: list[Path], before: WorkspaceCheckpoint, attempt: ProjectWriteAttempt,
+) -> WorkspaceCheckpoint:
+    """Advance evidence only when the observed replacement is the sole manifest change."""
+    name = attempt.base.path
+    try:
+        after = workspace_checkpoint(workspace, protected, write_path=name)
+        target = ProjectTargetReader(workspace, name, protected).read().revision
+        if (after.authority != before.authority or after.other_entries != before.other_entries
+                or target.path != name or target.workspace != attempt.base.workspace
+                or target.parents != attempt.base.parents or target.policy != attempt.base.policy
+                or target.content_sha256 != attempt.result_sha256
+                or not attempt.matches_replacement_identity(target.file_identity)
+                or _entry_signature((workspace.root / name).lstat()) != after.write_entry):
+            raise ProjectTargetConflict("file_changed")
+    except (ContextChangedError, OSError, ProjectReadError):
+        raise WorkspaceEvidenceChanged(
+            "The edit was applied, but Workspace evidence changed. Prepare a new request.",
+            issue="workspace_changed_after_write",
+        ) from None
+    return WorkspaceCheckpoint(after.manifest, after.authority)
 
 
 class _WorkspaceBindingConflict(ProjectTargetConflict):
@@ -62,6 +88,7 @@ async def prepare_claimed_project_edit(
     store: WorkRunStore, workspace: WorkspaceService, protected: list[Path], *,
     run_id: str, conversation_id: str, response_id: str, call_id: str,
     expected_conversation_version: int, expected_execution_revision: int,
+    selected_files: list[str] | None = None,
 ) -> VerifiedProjectEdit:
     """Revalidate one claimed review and target before passing bytes to local staging."""
     claim = {
@@ -74,7 +101,7 @@ async def prepare_claimed_project_edit(
     }
     proposal = store.claimed_project_change(**claim)
     with _checked_workspace_snapshot(lambda: workspace) as snapshot:
-        replacement = await run_local(verify_project_edit, snapshot, protected, proposal)
+        replacement = await run_local(verify_project_edit, snapshot, protected, proposal, selected_files=selected_files)
         if store.claimed_project_change(**claim) != proposal:
             raise ProjectProposalError("proposal_revision_changed")
     return VerifiedProjectEdit(proposal, replacement)
@@ -84,6 +111,8 @@ async def publish_claimed_project_edit(
     store: WorkRunStore, workspace: WorkspaceService, protected: list[Path], *,
     run_id: str, conversation_id: str, response_id: str, call_id: str,
     expected_conversation_version: int, expected_execution_revision: int,
+    selected_files: list[str] | None = None,
+    check_authority: Callable[[], None] | None = None,
 ) -> ProjectWriteAttempt:
     """Publish an approved call under its conversation request lease and return its durable outcome."""
     journal = store.write_journal
@@ -93,7 +122,7 @@ async def publish_claimed_project_edit(
     claim = {"run_id": run_id, "conversation_id": conversation_id, "response_id": response_id, "call_id": call_id,
              "expected_conversation_version": expected_conversation_version,
              "expected_execution_revision": expected_execution_revision}
-    edit = await prepare_claimed_project_edit(store, workspace, protected, **claim)
+    edit = await prepare_claimed_project_edit(store, workspace, protected, selected_files=selected_files, **claim)
     artifact_id = uuid4().hex
     with ExitStack() as resources:
         with _checked_workspace_snapshot(lambda: workspace) as snapshot:
@@ -104,6 +133,8 @@ async def publish_claimed_project_edit(
                 await anyio.lowlevel.checkpoint()
             except OSError:
                 raise ProjectProposalError("project_write_target_unavailable") from None
+        if check_authority is not None:
+            check_authority()
         attempt, acquired = store.begin_project_write(
             **claim, staged_sha256=edit.proposal.result_sha256, staged_identity=identity, artifact_id=artifact_id,
         )

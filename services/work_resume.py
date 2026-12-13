@@ -35,6 +35,8 @@ class WorkspaceCheckpoint:
 
     manifest: str
     authority: str
+    other_entries: str | None = None
+    write_entry: tuple | None = None
 
 
 def _digest(value: object) -> str:
@@ -114,6 +116,7 @@ def workspace_fingerprint(
 
 def workspace_checkpoint(
     workspace, protected: list[Path], *, max_entries: int = WORKSPACE_MANIFEST_LIMIT,
+    write_path: str | None = None,
 ) -> WorkspaceCheckpoint:
     """Hash an authorized metadata manifest or fail closed on changes and resource limits.
 
@@ -217,18 +220,25 @@ def workspace_checkpoint(
             raise ProjectReadError("workspace_changed")
         # Preserve hashes for saved checkpoints that already had the retired option off.
         read_options = {"ignore_hidden": binding[3].ignore_hidden, "use_gitignore": False}
-        manifest = _digest({
+        manifest_data = {
             "version": 2, "workspace": binding[:3],
             "read_options": read_options,
             "entries": [[*key, value] for key, value in sorted(records.items())],
-        })
+        }
+        manifest = _digest(manifest_data)
         authority = _digest({
             "workspace": binding[:3], "root_identity": root_identity,
             "read_options": read_options,
             "protected": sorted({str(path) for path in access.protected}),
             "rules": rules,
         })
-        return WorkspaceCheckpoint(manifest, authority)
+        if write_path is None:
+            return WorkspaceCheckpoint(manifest, authority)
+        write_entry = records.get(("file", write_path))
+        if write_entry is None:
+            raise ProjectReadError("project_write_target_unavailable")
+        manifest_data["entries"] = [entry for entry in manifest_data["entries"] if entry[:2] != ["file", write_path]]
+        return WorkspaceCheckpoint(manifest, authority, _digest(manifest_data), write_entry)
     except (OSError, ProjectReadError, TypeError, ValueError):
         raise ContextChangedError(
             "The Workspace could not be verified for resumption. Prepare a new request."

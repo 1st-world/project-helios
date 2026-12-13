@@ -15,6 +15,7 @@ PROTOCOL_VERSION = "2026-07-28"
 SERVER_VERSION = "0.1"
 RESULT_CONTRACT_VERSION = "0.1"
 FUNCTION_PREFIX = "helios_project_"
+PROJECT_EDIT_FUNCTION = FUNCTION_PREFIX + "edit_file"
 TOOL_NAMES = ("list_files", "search_filename", "search_text", "read_file")
 TOOL_PROGRESS_UNITS = {"search_filename": "files", "search_text": "bytes", "read_file": "bytes"}
 MAX_TOOL_ARGUMENT_BYTES = 16 * 1024

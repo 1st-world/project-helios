@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from services.local_work import check_local_cancelled
 from services.project_access import WORKSPACE_IGNORE_FILE, ProjectReadError
 from services.project_target import MAX_TARGET_BYTES, ProjectTargetReader, ProjectTargetRevision, ProjectTargetSnapshot
-from services.workspace_service import WorkspaceService
+from services.workspace_service import WorkspaceAccessError, WorkspaceService
 
 
 MAX_EDITS = 16
@@ -187,11 +187,17 @@ def prepare_project_proposal(target: ProjectTargetSnapshot, edits: ProjectPropos
 
 
 def verify_project_edit(
-    workspace: WorkspaceService, protected: list[Path], proposal: PreparedProjectProposal,
+    workspace: WorkspaceService, protected: list[Path], proposal: PreparedProjectProposal, *,
+    selected_files: list[str] | None = None,
 ) -> bytes:
     """Reopen the approved target and reconstruct the exact reviewed replacement in memory."""
     reader = ProjectTargetReader(workspace, proposal.base.path, protected)
     target = reader.verify(proposal.base)
+    try:
+        if any(workspace._resolve(path) == reader.root / target.revision.path for path in selected_files or []):
+            raise ProjectProposalError("project_write_selected_input")
+    except WorkspaceAccessError:
+        raise ProjectProposalError("project_write_selected_input_unavailable") from None
     after, _ = _replay_project_edits(target, proposal.edits, normalize_endings=False)
     if sha256(after).hexdigest() != proposal.result_sha256:
         raise ProjectProposalError("proposal_result_mismatch")

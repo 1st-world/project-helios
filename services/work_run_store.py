@@ -25,7 +25,7 @@ from services.json_storage import decode_storage_json
 from services.project_change_set import ProjectChangeSet
 from services.project_proposal import PreparedProjectProposal, ProjectProposalError
 from services.project_target import ProjectTargetRevision
-from services.project_tools import RESULT_CONTRACT_VERSION
+from services.project_tools import PROJECT_EDIT_FUNCTION, RESULT_CONTRACT_VERSION
 from services.project_write_journal import JOURNAL_COLUMNS, JOURNAL_SCHEMA, JOURNAL_TABLE, ProjectWriteAttempt, ProjectWriteJournal
 from services.response_outcome import ResponseOutcome
 from services.usage_store_calls import CallUsageStore
@@ -35,6 +35,7 @@ from services.work_approval import (
 from services.work_handoff import (
     WorkHandoffError, build_handoff_material, build_work_history, render_handoff_history,
 )
+from services.work_resume_evidence import observation_depends_on_write
 
 WORK_RUN_SCHEMA_VERSION = "0.7"
 OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6"}
@@ -1381,12 +1382,12 @@ class WorkRunStore:
         self._notify_attachments(identities)
         self._notify_pause_changed()
 
-    def pending_approval_call(self, run: dict) -> dict | None:
-        """Return the pending read, distinguishing an unreadable action from no pending read."""
+    def pending_approval_call(self, run: dict, *, change: bool = False) -> dict | None:
+        """Return a pending action of the requested type, or reject an unreadable action."""
         if run["status"] != "waiting_approval":
             return None
         if self.approval_matches(run):
-            if "change_review" in run["pending_approval"]:
+            if ("change_review" in run["pending_approval"]) != change:
                 return None
             try:
                 call = self._next_approval_call(run)
@@ -1603,6 +1604,7 @@ class WorkRunStore:
     def tool_result(
         self, run_id: str, response_id: str, call_id: str, output: str, *,
         failed: bool = False, references: list[dict] | None = None,
+        workspace_write: tuple[ProjectWriteAttempt, str] | None = None,
     ) -> None:
         """Record the original tool result once, rejecting conflicting retransmissions."""
         if not isinstance(output, str):
@@ -1641,6 +1643,36 @@ class WorkRunStore:
                 ).fetchone()
                 if saved != (status, _json(result)):
                     raise ValueError("The tool result could no longer be recorded.")
+            if workspace_write is not None:
+                attempt, manifest = workspace_write
+                if (failed or attempt.status != "applied" or row[0] != "in_progress"
+                        or (attempt.run_id, attempt.segment_id, attempt.response_id, attempt.call_id, attempt.execution_revision)
+                        != (run_id, segment_id, response_id, call_id, run["execution_revision"])
+                        or self.write_journal.get(attempt.id) != attempt):
+                    raise ValueError("The verified write no longer matches the claimed action.")
+                self._advance_workspace_write(attempt, manifest)
+
+    def _advance_workspace_write(self, attempt: ProjectWriteAttempt, manifest: str) -> None:
+        """Persist the new manifest and the retirement boundary in the tool result transaction."""
+        saved = self.segment_context(attempt.run_id, attempt.segment_id)
+        if not saved:
+            raise WorkContextUnavailableError("Saved Workspace input for the applied edit is unavailable.")
+        model_position, tool_position, segment_position = self.connection.execute(
+            "SELECT m.position, t.position, s.position FROM tool_steps t JOIN model_steps m "
+            "ON m.run_id=t.run_id AND m.segment_id=t.segment_id AND m.response_id=t.response_id "
+            "JOIN work_execution_segments s ON s.run_id=t.run_id AND s.id=t.segment_id "
+            "WHERE t.run_id=? AND t.segment_id=? AND t.response_id=? AND t.call_id=?",
+            (attempt.run_id, attempt.segment_id, attempt.response_id, attempt.call_id),
+        ).fetchone()
+        boundaries = saved.setdefault("workspace_write_boundaries", {})
+        boundaries[attempt.base.path] = [model_position, tool_position]
+        saved["workspace_fingerprint"] = manifest
+        if segment_position == 0:
+            self.connection.execute("UPDATE work_resume_contexts SET data=? WHERE run_id=?",
+                                    (_json(saved), attempt.run_id))
+        else:
+            self.connection.execute("UPDATE work_segment_contexts SET data=? WHERE run_id=? AND segment_id=?",
+                                    (_json(saved), attempt.run_id, attempt.segment_id))
 
     def steps(self, run_id: str, *, segment_id: str | None = None) -> list[dict]:
         """Return complete model steps in request order, without a page truncation."""
@@ -1698,22 +1730,39 @@ class WorkRunStore:
         except WorkHandoffError:
             raise WorkContextUnavailableError("Saved work history cannot be replayed completely.") from None
 
-    def verification_observations(self, run_id: str, *, limit: int, from_position: int = 0) -> list[dict]:
+    def verification_observations(
+        self, run_id: str, *, limit: int, from_position: int = 0, write_boundaries: dict | None = None,
+    ) -> list[dict]:
         """Read bounded Workspace evidence without counting actions skipped by approval."""
+        if not limit:
+            return []
         observations = []
+        boundaries = write_boundaries or {}
         rows = self.connection.execute(
-            "SELECT t.data FROM tool_steps t JOIN work_execution_segments s "
-            "ON s.run_id=t.run_id AND s.id=t.segment_id WHERE t.run_id=? AND s.position>=? "
+            "SELECT t.data, m.position, t.position FROM tool_steps t JOIN work_execution_segments s "
+            "ON s.run_id=t.run_id AND s.id=t.segment_id LEFT JOIN model_steps m "
+            "ON m.run_id=t.run_id AND m.segment_id=t.segment_id AND m.response_id=t.response_id "
+            "WHERE t.run_id=? AND s.position>=? "
             "AND t.status IN ('completed', 'failed') "
             "AND COALESCE(json_extract(s.data, '$.state'), 'committed')='committed' "
+            "AND COALESCE(json_extract(t.data, '$.name'), '') != ? "
             "AND COALESCE(CASE WHEN json_valid(json_extract(t.data, '$.output')) "
             "THEN json_extract(json_extract(t.data, '$.output'), '$.error.code') END, '') NOT IN (?, ?) "
-            "ORDER BY t.rowid LIMIT ?", (run_id, from_position, APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, limit),
+            "ORDER BY t.rowid LIMIT ?",
+            (run_id, from_position, PROJECT_EDIT_FUNCTION, APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, -1 if boundaries else limit),
         )
-        for (raw,) in rows:
+        for raw, model_position, tool_position in rows:
             tool = json.loads(raw)
+            if model_position is not None and any(
+                (model_position, tool_position) < tuple(position)
+                and observation_depends_on_write(tool.get("name"), tool.get("parsed_arguments"), path)
+                for path, position in boundaries.items()
+            ):
+                continue
             observations.append({"tool": tool.get("name"), "arguments": tool.get("parsed_arguments"),
                                  "output": tool.get("output")})
+            if len(observations) == limit:
+                break
         return observations
 
     def _portable_history(self, run_id: str) -> list[dict]:
@@ -1928,7 +1977,9 @@ class WorkRunStore:
             if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,127}", value):
                 safe[key] = value
         issue = failure.get("evidence_issue")
-        if safe.get("code") == "resume_evidence_changed" and issue in ("refresh_limit", "saved_input_unavailable"):
+        if safe.get("code") == "resume_evidence_changed" and issue in (
+            "refresh_limit", "saved_input_unavailable", "workspace_changed_after_write",
+        ):
             safe["evidence_issue"] = issue
         request_id = failure.get("request_id")
         if isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,256}", request_id):
@@ -2280,6 +2331,7 @@ class WorkRunStore:
         names = {
             "helios_project_list_files", "helios_project_search_filename",
             "helios_project_search_text", "helios_project_read_file",
+            PROJECT_EDIT_FUNCTION,
         }
         steps = []
         for kind, call_id, status, response_id, segment_id in rows[:limit]:

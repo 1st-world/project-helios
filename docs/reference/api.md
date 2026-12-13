@@ -298,6 +298,12 @@ The response returns `run_id`, the proposal `revision`, `approval_revision`, `ap
 
 An unknown owner or unavailable pending edit returns HTTP `404`. HTTP `409` can report `approval_conflict` for stale revisions, `approval_context_changed` for a changed conversation or Workspace binding, `approval_action_changed` for a mismatched call or review, or `proposal_revision_changed` or `proposal_data_unavailable` for missing or damaged review data.
 
+To decide a pending edit, send `expected_proposal_revision` along with the fields of the [approval request](#read-approvals) to `POST /api/work-runs/{run_id}/approval`. A stale or already consumed decision returns `approval_conflict`. Approval verifies the exact base and review before dispatching the write. An explicitly selected Workspace input cannot also be the edit target (`project_write_selected_input`). Denial records the denied and skipped calls in that response without starting a write.
+
+The approval continuation streams `work_progress` with `phase: "tool_completed"` and `write_result` when the writer records an outcome. After a verified edit, the run can continue in the same execution segment. If the result needs recovery or a concurrent change prevents verification, the stream stops before the next Provider call. The recorded write remains available in the [activity API](#saved-activity-and-evidence).
+
+A post-edit evidence conflict reports `evidence_issue: "workspace_changed_after_write"` in the SSE error and the saved `run.failure`. If the conflict is found while preparing Resume or its context estimate, HTTP `409` includes the same field and the run stays paused. The activity API identifies the edit step as `helios_project_edit_file`.
+
 ## Storage maintenance and diagnostics API
 
 Access rules and shared removal behavior apply across these routes unless noted otherwise:

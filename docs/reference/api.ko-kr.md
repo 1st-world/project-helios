@@ -298,6 +298,12 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 소유 대화에서 실행을 찾을 수 없거나 대기 중인 편집이 없으면 HTTP `404`를 반환합니다. HTTP `409`는 오래된 리비전(`approval_conflict`), 바뀐 대화나 Workspace 바인딩(`approval_context_changed`), 호출 또는 검토 자료의 불일치(`approval_action_changed`), 검토 자료 누락 또는 손상(`proposal_revision_changed`, `proposal_data_unavailable`)을 나타냅니다.
 
+대기 중인 편집을 결정하려면 [승인 요청](#읽기-승인) 필드와 `expected_proposal_revision`을 `POST /api/work-runs/{run_id}/approval`에 보냅니다. 오래되었거나 이미 처리된 결정은 `approval_conflict`를 반환합니다. 편집을 승인하면 쓰기 전에 원본과 정확한 검토 자료를 확인합니다. 입력으로 직접 선택한 Workspace 파일은 같은 실행에서 편집할 수 없습니다(`project_write_selected_input`). 거절하면 쓰기를 시작하지 않고 그 응답에서 거절되거나 건너뛴 호출을 기록합니다.
+
+쓰기 결과를 기록하면 승인 후 스트림은 `phase: "tool_completed"`와 `write_result`를 담은 `work_progress`를 보냅니다. 편집 결과를 확인하면 같은 실행 구간에서 작업을 이어갈 수 있습니다. 복구가 필요하거나 동시 변경으로 검증할 수 없으면 다음 Provider 호출 전에 스트림을 중단합니다. 쓰기 결과는 [활동 조회 API](#저장된-활동과-근거)에 남습니다.
+
+편집 적용 후 근거 충돌이 발생하면 SSE 오류와 저장된 `run.failure`에 `evidence_issue: "workspace_changed_after_write"`가 포함됩니다. 재개 또는 재개 컨텍스트 추정을 준비하다 같은 충돌을 발견하면 HTTP `409`에 해당 필드를 포함하고 일시 중지 상태를 유지합니다. 활동 조회 API는 편집 단계 이름을 `helios_project_edit_file`로 반환합니다.
+
 ## 저장소 유지 보수 및 진단 API
 
 아래 엔드포인트에는 별도 명시가 없는 한 다음 공통 접근 제한과 삭제 규칙을 적용합니다.

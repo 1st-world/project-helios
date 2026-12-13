@@ -7,6 +7,7 @@ import json
 from contextlib import closing
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from pathlib import PurePosixPath
 from time import monotonic
 
 from services.context_budget import ContextChangedError
@@ -28,6 +29,18 @@ _INCONCLUSIVE_READ_ERRORS = _NON_EVIDENCE_ERRORS | {
     "workspace_changed", "workspace_required", "ignore_policy_unavailable",
     "directory_changed", "file_changed", "file_identity_unavailable", "result_limit",
 }
+
+
+def observation_depends_on_write(tool: str, arguments: dict, path: str) -> bool:
+    """Identify previous file reads and text searches made historical by an edit."""
+    if tool not in {FUNCTION_PREFIX + "read_file", FUNCTION_PREFIX + "search_text"} or not isinstance(arguments, dict):
+        return False
+    scope = arguments.get("path", ".")
+    if not isinstance(scope, str):
+        return False
+    # Case folding conservatively retires alternate spellings of the edited Windows entry.
+    target, scope = PurePosixPath(path.casefold()), PurePosixPath(scope.casefold())
+    return target == scope if tool == FUNCTION_PREFIX + "read_file" else target.is_relative_to(scope)
 
 
 class WorkspaceEvidenceChanged(ContextChangedError):
