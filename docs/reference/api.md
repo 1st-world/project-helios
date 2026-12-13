@@ -137,7 +137,7 @@ Create a folder-free draft with `POST /api/workspace`, or read state with `GET /
 
 Check a folder path before applying it with `POST /api/workspace/path-check` and `{"path":"<absolute folder path>"}` (HTTP `204` if valid, HTTP `400` on error). Native selection uses a same-origin `WS /api/workspace/picker/{token}` connection with a client-generated UUID (`start` with optional `conversation_id` or `workspace_session_id`, `resume` with the same token, and `cancel`), returning `status: "selected"` and `path`.
 
-Send the scope fields and absolute `path` (or `"path": null` to disconnect, plus optional `read_options`) to `PUT /api/workspace/root` to apply a folder or update exclusions after active Workspace work finishes.
+Send the scope fields and absolute `path` (or `"path": null` to disconnect) to `PUT /api/workspace/root` after active Workspace work finishes. Supply `read_options.ignore_hidden` to update hidden-path filtering. `read_policy_status.custom` reports the root `.heliosignore` state.
 
 ### Preview context and files
 

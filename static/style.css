@@ -5093,7 +5093,6 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
 .help-popover code,
 .settings-dialog :is(p, .field-hint) code,
 .storage-cleanup-dialog .storage-cleanup-issues code,
-.workspace-manager .workspace-exclusion-copy code,
 .inline-status-message > code {
   padding: 2px 5px;
   border-radius: 4px;

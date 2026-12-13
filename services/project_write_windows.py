@@ -11,7 +11,9 @@ from struct import Struct
 
 from services.bounded_io import read_bounded
 from services.local_work import check_local_cancelled
-from services.project_access import PROJECT_WRITE_ARTIFACT_PREFIX, ProjectReadError, final_handle_path, is_link, signature
+from services.project_access import (
+    PROJECT_WRITE_ARTIFACT_PREFIX, WORKSPACE_IGNORE_FILE, ProjectReadError, final_handle_path, is_link, signature,
+)
 from services.project_proposal import ProjectProposalError
 from services.project_target import MAX_TARGET_BYTES, ProjectTargetConflict, ProjectTargetReader, file_identity
 
@@ -362,9 +364,8 @@ class WindowsProjectWrite:
         self.original = self.files.enter_context(self.api.file(self.parent, self.target.name, restore_times=True))
         _verify_open_file(self.original, self.target, self.base.file_identity, self.base.content_sha256)
         attributes = self.base.file_identity[5]
-        target_name = self.base.path.casefold()
         if (not attributes or attributes & ~_SUPPORTED_ATTRIBUTES
-                or any(name.casefold() == target_name for name, _ in self.base.policy[2])):
+                or self.base.path.casefold() == WORKSPACE_IGNORE_FILE):
             raise ProjectProposalError("project_write_metadata_unsupported")
         self.api.require_plain_data(self.original)
         self.original_security = self.api.security(self.original)

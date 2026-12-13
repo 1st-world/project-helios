@@ -12,7 +12,6 @@ class WorkspaceReadOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     ignore_hidden: bool = Field(default=False, strict=True)
-    use_gitignore: bool = Field(default=False, strict=True)
 
 
 class WorkspaceBinding(BaseModel):
@@ -25,6 +24,16 @@ class WorkspaceBinding(BaseModel):
     revision: int = Field(default=0, ge=0, strict=True)
     session_id: str = Field(default_factory=lambda: str(uuid4()))
     read_options: WorkspaceReadOptions = Field(default_factory=WorkspaceReadOptions)
+
+    @field_validator("read_options", mode="before")
+    @classmethod
+    def read_saved_options(cls, value: object) -> object:
+        """Load older bindings without activating their retired Git ignore option."""
+        if isinstance(value, dict) and "use_gitignore" in value:
+            if type(value["use_gitignore"]) is not bool:
+                raise ValueError("Invalid legacy Git ignore option.")
+            return {key: item for key, item in value.items() if key != "use_gitignore"}
+        return value
 
     @field_validator("schema_version")
     @classmethod

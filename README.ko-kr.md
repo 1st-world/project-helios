@@ -71,7 +71,7 @@ https://your-resource.services.ai.azure.com/api/projects/your-project
 
 **Workspace**에서 Helios가 실행되는 컴퓨터의 폴더를 선택합니다. 폴더 연결은 대화별로 저장되며, 폴더 없이도 채팅할 수 있습니다. 연결된 폴더의 이름과 최상위 항목 개요는 메시지에 자동으로 포함됩니다. **Preview context**에서 개요를 확인할 수 있으며, 연결을 해제하면 이후 요청에 이 개요를 포함하지 않습니다.
 
-숨김 경로와 `.gitignore` 일치 경로는 기본적으로 자동 제외하지 않습니다. **Automatic reading**에서 제외 옵션을 선택하거나 Workspace 루트에 `.heliosignore`를 둘 수 있습니다. 이 파일이 없으면 사용자 지정 제외 규칙이 없으며 앱이 자동 생성하지 않습니다.
+숨김 경로는 기본적으로 포함됩니다. 제외하려면 **Automatic reading**의 **Exclude hidden paths**를 켭니다. Helios에서 사용할 제외 규칙은 Workspace 루트에 `.heliosignore` 파일을 두어 지정할 수 있습니다.
 
 **Attach → Add files**에서 파일을 고른 뒤 **Attach files**로 선택을 검사하고 적용합니다. 선택 창은 Helios가 실행되는 컴퓨터에서 열리며 Workspace 안팎의 파일을 같은 방식으로 가져옵니다. 첨부는 사본이므로 나중에 원래 파일을 수정해도 이미 추가한 내용은 바뀌지 않습니다.
 

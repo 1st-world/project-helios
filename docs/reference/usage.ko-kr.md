@@ -122,7 +122,8 @@ Provider 거절 뒤 입력 자동 축소, API 전환, 자동 재요청은 수행
 기본 Workspace 폴더는 자동 생성하지 않으며, 저장된 폴더가 이동하거나 삭제되어 접근할 수 없으면 **Workspace**에 **Unavailable**이 표시됩니다.
 
 - **프로젝트 문맥 개요**: 폴더를 연결할 때 파일을 생성하지 않고 경로와 제외 정책 상태를 확인합니다. 연결된 대화의 메시지에는 프로젝트 이름과 최상위 항목 개요(최대 32개 항목, 8 KiB)가 자동 포함되며 **Workspace → Preview context**에서 미리 볼 수 있습니다. 개요는 새 메시지와 재생성마다 갱신되며 하위 폴더를 재귀 탐색하거나 파일 본문을 자동 전송하지 않고, 연결을 해제해도 기존 이력이나 메모리의 내용은 지워지지 않습니다.
-- **자동 읽기 제외 규칙**: **Workspace → Automatic reading**의 **Exclude hidden paths**(점 파일/폴더 및 Windows 숨김·시스템 경로 제외)와 **Use `.gitignore`**(Workspace 내부 대소문자 구별 `.gitignore` 적용)는 모두 **Off**로 시작해 대화별로 저장됩니다. 또한 Workspace 루트에 UTF-8 `.gitignore` 형식의 `.heliosignore`를 둘 수 있으며(부모 폴더 허용 후 `!` 재포함 가능), 파일이 없으면 사용자 지정 제외는 적용되지 않습니다. Git 메타데이터, 링크, Helios 런타임 데이터는 항상 보호됩니다.
+- **자동 읽기 제외 규칙**: **Workspace → Automatic reading**의 **Exclude hidden paths**는 점으로 시작하는 파일과 폴더, Windows 숨김·시스템 경로를 제외합니다. 초깃값은 **Off**이며 대화별로 저장됩니다. Git 메타데이터, 링크, Helios 런타임 데이터는 항상 보호됩니다.
+- **사용자 지정 제외 규칙**: Workspace 루트에 UTF-8 `.heliosignore`를 둡니다. 대소문자를 구별하는 `.gitignore` 형식의 패턴을 사용하며, 부모 폴더에 접근할 수 있으면 `!`로 경로를 다시 포함할 수 있습니다.
 
 **Attach → Add files**는 Helios 실행 컴퓨터의 파일 선택 창을 엽니다(Workspace 연결 시 해당 폴더에서 시작). **Selected files**에 파일명과 메타데이터가 표시되며 **Attach files**로 로컬 검사를 마친 뒤 적용합니다(경고가 있을 때는 확인 후 **Attach anyway**로 진행). 선택 중에는 **Add files**가 **Stop**으로 바뀌며, **Cancel**, 닫기 X, 백드롭 클릭, `Escape`는 미적용 변경이 있을 때 확인을 요청하고 취소·실패 시 이전 첨부를 보존합니다.
 

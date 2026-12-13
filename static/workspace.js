@@ -12,7 +12,7 @@ import { showActionDialog } from './dialogs.js';
 import { initializeHelpPopovers } from './help-popovers.js';
 import { createFieldValidation } from './field-validation.js';
 
-const ignoreFilePattern = /(\.heliosignore\b|\.gitignore\b)/g;
+const ignoreFilePattern = /(\.heliosignore\b)/g;
 
 export function createWorkspace({ getActiveProfileId, getModelContextSignature = getActiveProfileId, onWorkspaceSaved, onAttachmentsChange = () => {} }) {
   // Bound selected-file rendering without changing attachment resource limits.
@@ -24,7 +24,7 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     workspaceSessionId: null,
     conversationId: null,
     workspaceAvailable: false,
-    workspaceReadOptions: { ignore_hidden: false, use_gitignore: false },
+    workspaceReadOptions: { ignore_hidden: false },
     workspacePolicyStatus: null,
     workspaceFeedback: null,
     workspaceReady: null,
@@ -136,7 +136,7 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     state.workspaceRevision = revision;
     state.workspaceSessionId = sessionId;
     state.workspaceAvailable = Boolean(data.root) && data.available !== false;
-    state.workspaceReadOptions = { ignore_hidden: Boolean(data.read_options?.ignore_hidden), use_gitignore: Boolean(data.read_options?.use_gitignore) };
+    state.workspaceReadOptions = { ignore_hidden: Boolean(data.read_options?.ignore_hidden) };
     state.workspacePolicyStatus = data.read_policy_status || null;
     for (const file of [...state.attachments, ...state.pendingFiles]) {
       if (file.reference.source === 'workspace') file.available = state.workspaceAvailable
@@ -380,7 +380,6 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     pathValidation.reset();
     pathInput.value = state.workspaceRoot || '';
     $('#workspace-ignore-hidden').checked = state.workspaceReadOptions.ignore_hidden;
-    $('#workspace-use-gitignore').checked = state.workspaceReadOptions.use_gitignore;
     state.workspaceFeedback = null;
     picker.clearStatus();
     updateWorkspaceControls();
@@ -454,13 +453,13 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
   }
 
   function workspaceReadOptions() {
-    return { ignore_hidden: $('#workspace-ignore-hidden').checked, use_gitignore: $('#workspace-use-gitignore').checked };
+    return { ignore_hidden: $('#workspace-ignore-hidden').checked };
   }
 
   function workspaceFormChanged() {
     const options = workspaceReadOptions();
     return $('#workspace-path-input').value.trim() !== (state.workspaceRoot || '')
-      || options.ignore_hidden !== state.workspaceReadOptions.ignore_hidden || options.use_gitignore !== state.workspaceReadOptions.use_gitignore;
+      || options.ignore_hidden !== state.workspaceReadOptions.ignore_hidden;
   }
 
   function setWorkspacePolicyStatus(message, tone) {
@@ -469,22 +468,21 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
 
   function renderWorkspacePolicy() {
     const status = $('#workspace-ignore-status');
+    const path = pathInput.value.trim();
     status.dataset.state = 'idle';
-    if (workspaceFormChanged()) {
-      setWorkspacePolicyStatus('.heliosignore has not been checked for these changes.');
-      return;
-    }
-    if (!state.workspaceRoot) {
+    if (!path) {
       setWorkspacePolicyStatus('Connect a folder to check for .heliosignore.');
       return;
     }
+    if (path !== state.workspaceRoot) {
+      setWorkspacePolicyStatus('Apply the folder change to check for .heliosignore.');
+      return;
+    }
     const custom = state.workspacePolicyStatus?.custom;
-    const git = state.workspacePolicyStatus?.gitignore;
-    const invalid = custom?.status === 'error' ? ['.heliosignore', custom] : git?.status === 'error' ? ['.gitignore', git] : null;
-    if (invalid) {
+    if (custom?.status === 'error') {
       const reasons = { invalid_encoding: 'Use UTF-8 text.', invalid_control: 'Remove unsupported control characters.', invalid_pattern: 'Correct the invalid ignore pattern.', too_large: 'Keep the file within 64 KiB.', unsafe_file: 'Use a regular file without links.', changed: 'The file changed while being read. Try again.', unreadable: 'Check file access and try again.' };
       status.dataset.state = 'error';
-      setWorkspacePolicyStatus(`Cannot use ${invalid[0]}. ${reasons[invalid[1].reason] || reasons.unreadable} Automatic reading is unavailable until the active policy is valid.`, 'error');
+      setWorkspacePolicyStatus(`Cannot use .heliosignore. ${reasons[custom.reason] || reasons.unreadable} Automatic reading is unavailable until the policy is valid.`, 'error');
     } else if (custom?.status === 'ready') {
       setWorkspacePolicyStatus('Custom rules loaded from .heliosignore.');
     } else if (custom?.status === 'missing') {
@@ -557,7 +555,6 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     pathInput.disabled = busy;
     const exclusionOptionsDisabled = busy || !pathInput.value.trim();
     $('#workspace-ignore-hidden').disabled = exclusionOptionsDisabled;
-    $('#workspace-use-gitignore').disabled = exclusionOptionsDisabled;
     picker.update();
     applyButton.disabled = exclusionOptionsDisabled || !changed;
     $('#disconnect-workspace').disabled = busy || !connected;
@@ -922,11 +919,11 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
       updateWorkspaceControls();
     });
     pathInput.addEventListener('blur', checkWorkspacePath);
-    ['#workspace-ignore-hidden', '#workspace-use-gitignore'].forEach(selector => $(selector).addEventListener('change', () => {
+    $('#workspace-ignore-hidden').addEventListener('change', () => {
       state.workspaceFeedback = null;
       resetContextPreview();
       updateWorkspaceControls();
-    }));
+    });
     $('#workspace-form').onsubmit = async event => {
       event.preventDefault();
       if (applyButton.disabled) return;

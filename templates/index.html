@@ -253,10 +253,6 @@
               <div class="workspace-exclusion-copy"><span id="workspace-ignore-hidden-label" class="workspace-exclusion-label">Exclude hidden paths</span><small id="workspace-ignore-hidden-help">Dot files and folders, and Windows hidden or system paths.</small></div>
               <input id="workspace-ignore-hidden" class="workspace-exclusion-switch" type="checkbox" role="switch" aria-labelledby="workspace-ignore-hidden-label" aria-describedby="workspace-ignore-hidden-help">
             </div>
-            <div class="workspace-exclusion-row">
-              <div class="workspace-exclusion-copy"><span id="workspace-use-gitignore-label" class="workspace-exclusion-label">Use <code>.gitignore</code></span><small id="workspace-use-gitignore-help">Apply case-sensitive rules from the Workspace root and its subfolders.</small></div>
-              <input id="workspace-use-gitignore" class="workspace-exclusion-switch" type="checkbox" role="switch" aria-labelledby="workspace-use-gitignore-label" aria-describedby="workspace-use-gitignore-help">
-            </div>
           </div>
           <div class="workspace-group-guidance">
             <p id="workspace-ignore-status" class="field-hint workspace-policy-status" role="status">Connect a folder to check for <code>.heliosignore</code>.</p>
@@ -290,7 +286,7 @@
     </form>
     <div id="workspace-help-reading" class="help-popover" popover="auto" role="note" tabindex="0" aria-labelledby="workspace-help-reading-title" hidden>
       <h4 id="workspace-help-reading-title">Automatic reading</h4>
-      <p>Automatic reading supplies project context and enabled Work tools. Custom rules use a UTF-8 <code>.heliosignore</code> file at the Workspace root with <code>.gitignore</code> syntax; <code>!</code> can override selected default exclusions. Helios does not create this file.</p>
+      <p>Automatic reading supplies project context and enabled Work tools. For custom rules, add a UTF-8 <code>.heliosignore</code> file at the Workspace root. It accepts case-sensitive <code>.gitignore</code>-style patterns. Use <code>!</code> to re-include paths when their parent folders are accessible.</p>
     </div>
     <div id="workspace-help-context" class="help-popover" popover="auto" role="note" tabindex="0" aria-labelledby="workspace-help-context-title" hidden>
       <h4 id="workspace-help-context-title">Project context</h4>

@@ -137,7 +137,7 @@ Microsoft의 [Foundry REST 참조](https://learn.microsoft.com/en-us/rest/api/mi
 
 `POST /api/workspace/path-check`에 `{"path":"<폴더 절대 경로>"}`를 보내 폴더 유효성을 검사할 수 있습니다(유효 시 HTTP `204`, 오류 시 HTTP `400`). 네이티브 선택은 클라이언트 UUID를 사용한 동일 출처 `WS /api/workspace/picker/{token}`으로 `start`(선택적 `conversation_id` 또는 `workspace_session_id`), `resume`, `cancel`을 보내며 선택 시 `status: "selected"`와 `path`를 반환합니다.
 
-`PUT /api/workspace/root`에 범위 필드와 절대 경로 `path`(해제 시 `"path": null`, 제외 옵션 갱신 시 `read_options`)를 보내면 진행 중 Workspace 작업이 끝난 뒤 폴더를 적용합니다.
+진행 중인 Workspace 작업이 끝나면 `PUT /api/workspace/root`에 범위 필드와 절대 경로 `path`(연결 해제 시 `"path": null`)를 보냅니다. 숨김 경로의 제외 여부를 바꾸려면 `read_options.ignore_hidden`을 전달합니다. `read_policy_status.custom`은 루트의 `.heliosignore` 상태를 나타냅니다.
 
 ### 문맥과 파일 미리 보기
 

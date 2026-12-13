@@ -15,7 +15,7 @@ from models.app_settings import MEMORY_POLICY_FIELDS
 from services.context_budget import ContextChangedError
 from services.local_work import check_local_cancelled
 from services.project_access import (
-    ProjectAccess, ProjectReadError, directory_identity, final_handle_path, is_link, signature,
+    WORKSPACE_IGNORE_FILE, ProjectAccess, ProjectReadError, directory_identity, final_handle_path, is_link, signature,
 )
 from services.workspace_service import WorkspaceAccessError
 
@@ -132,9 +132,15 @@ def workspace_checkpoint(
         if access.root != workspace.root:
             raise ProjectReadError("workspace_changed")
         root_identity = directory_identity(access.root)
-        records = {}
-        rules = {}
-        checked = []
+        policy_before = access.policy_stamp()
+        rules = {name: digest for name, (_, digest) in policy_before[2] if digest is not None}
+        policy_path = access.root / WORKSPACE_IGNORE_FILE
+        try:
+            policy_info = _entry_signature(policy_path.lstat())
+        except FileNotFoundError:
+            policy_info = None
+        records = {("policy", WORKSPACE_IGNORE_FILE): policy_info}
+        checked = [(policy_path, policy_info, True)]
         pending = [access.root]
         visited = 0
         while pending:
@@ -144,19 +150,8 @@ def workspace_checkpoint(
             access.resolve(relative_folder)
             folder_info = folder.lstat()
             directory_before = _entry_signature(folder_info)
-            policy_before = access.policy_stamp(folder)
-            for policy_name, (_, digest) in policy_before[2]:
-                if digest is not None:
-                    rules[policy_name] = digest
             records[("directory", relative_folder)] = _directory_identity(folder_info)
             checked.append((folder, directory_before, False))
-            for policy_path in access.policy_files(folder):
-                try:
-                    policy_info = _entry_signature(policy_path.lstat())
-                except FileNotFoundError:
-                    policy_info = None
-                records[("policy", policy_path.relative_to(access.root).as_posix())] = policy_info
-                checked.append((policy_path, policy_info, True))
             children = []
             with os.scandir(folder) as entries:
                 for entry in entries:
@@ -197,7 +192,7 @@ def workspace_checkpoint(
                         raise ProjectReadError("unsupported_project_entry")
             if (
                 _entry_signature(folder.lstat()) != directory_before
-                or access.policy_stamp(folder) != policy_before
+                or access.policy_stamp() != policy_before
             ):
                 raise ProjectReadError("workspace_changed")
             pending.extend(sorted(children, reverse=True))
@@ -218,16 +213,18 @@ def workspace_checkpoint(
                 raise ProjectReadError("workspace_changed")
         access.check_root()
         if (binding != (str(workspace.root), workspace.revision, workspace.session_id, workspace.read_options)
-                or directory_identity(access.root) != root_identity):
+                or directory_identity(access.root) != root_identity or access.policy_stamp() != policy_before):
             raise ProjectReadError("workspace_changed")
+        # Preserve hashes for saved checkpoints that already had the retired option off.
+        read_options = {"ignore_hidden": binding[3].ignore_hidden, "use_gitignore": False}
         manifest = _digest({
             "version": 2, "workspace": binding[:3],
-            "read_options": workspace.read_options.model_dump(),
+            "read_options": read_options,
             "entries": [[*key, value] for key, value in sorted(records.items())],
         })
         authority = _digest({
             "workspace": binding[:3], "root_identity": root_identity,
-            "read_options": workspace.read_options.model_dump(),
+            "read_options": read_options,
             "protected": sorted({str(path) for path in access.protected}),
             "rules": rules,
         })

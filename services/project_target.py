@@ -15,6 +15,7 @@ from itertools import chain, islice
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
+from models.workspace import WorkspaceReadOptions
 from services.bounded_io import read_bounded
 from services.local_work import check_local_cancelled
 from services.project_access import (
@@ -87,6 +88,11 @@ class ProjectTargetRevision:
     parents: tuple = field(repr=False)
     file_identity: tuple = field(repr=False)
     policy: tuple = field(repr=False)
+
+    def matches_saved_scope(self, root: Path | str | None, options: WorkspaceReadOptions) -> bool:
+        """Match root and exclusions without reusing authority from a retired Git policy."""
+        return (root is not None and self.workspace[0] == str(root)
+                and self.workspace[3:5] == (options.ignore_hidden, False))
 
     @property
     def reference(self) -> str:
@@ -171,8 +177,9 @@ class ProjectTargetReader:
     def _binding(self) -> tuple:
         """Capture only the active binding fields relevant to authorization."""
         workspace = self.workspace
+        # Keep the retired Git option slot to preserve saved evidence and opaque references.
         return (str(workspace.root), workspace.session_id, workspace.revision,
-                workspace.read_options.ignore_hidden, workspace.read_options.use_gitignore)
+                workspace.read_options.ignore_hidden, False)
 
     def _access(self) -> ProjectAccess:
         """Reopen policy and confirm the root and ancestor identities on the same binding."""
@@ -220,7 +227,7 @@ class ProjectTargetReader:
             parent = access.resolve(relative_parent)
             if (str(parent) != str(self.root / relative_parent) or directory_identity(parent) != expected.parents):
                 raise ProjectTargetConflict("path_changed")
-            if access.policy_stamp(parent) != expected.policy:
+            if access.policy_stamp() != expected.policy:
                 raise ProjectTargetConflict("access_changed")
         except ProjectTargetConflict:
             raise
@@ -278,14 +285,14 @@ class ProjectTargetReader:
         if not stat.S_ISREG(original.st_mode) or is_link(original) or original.st_nlink != 1:
             raise ProjectReadError("project_target_not_file")
         try:
-            policy = access.policy_stamp(path.parent)
+            policy = access.policy_stamp()
             with access.open_file(path) as source:
                 self._check_open_file(path, source, original, parents, access=access)
                 if original.st_size > MAX_TARGET_BYTES:
                     raise ProjectReadError("project_target_too_large")
                 content = read_bounded(source, MAX_TARGET_BYTES)
                 current_access = self._access()
-                if current_access.policy_stamp(path.parent) != policy:
+                if current_access.policy_stamp() != policy:
                     raise ProjectTargetConflict("access_changed")
                 self._check_open_file(path, source, original, parents, access=current_access)
                 if self._binding() != self.binding:

@@ -9,12 +9,12 @@ import re
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from hashlib import sha256
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from services.local_work import check_local_cancelled
-from services.project_access import ProjectReadError
+from services.project_access import WORKSPACE_IGNORE_FILE, ProjectReadError
 from services.project_target import MAX_TARGET_BYTES, ProjectTargetReader, ProjectTargetRevision, ProjectTargetSnapshot
 from services.workspace_service import WorkspaceService
 
@@ -131,8 +131,7 @@ def _replay_project_edits(
     before = target.data
     if len(before) > MAX_TARGET_BYTES or sha256(before).hexdigest() != target.revision.content_sha256:
         raise ProjectProposalError("proposal_base_mismatch")
-    name = target.revision.path.casefold()
-    if name == ".heliosignore" or (target.revision.workspace[4] and PurePosixPath(name).name == ".gitignore"):
+    if target.revision.path.casefold() == WORKSPACE_IGNORE_FILE:
         raise ProjectProposalError("proposal_policy_target")
     bom = len(codecs.BOM_UTF8) if target.has_bom else 0
     if not 1 <= len(entries) <= MAX_EDITS:
@@ -205,8 +204,8 @@ def verify_project_edit(
 def proposal_freshness(expected: ProjectTargetRevision, workspace: WorkspaceService,
                        protected: list[Path]) -> tuple[str, str | None]:
     """Compare persisted target evidence with current authorized bytes without writing the file."""
-    if expected.workspace[:5] != (str(workspace.root), workspace.session_id, workspace.revision,
-                                  workspace.read_options.ignore_hidden, workspace.read_options.use_gitignore):
+    if (expected.workspace[1:3] != (workspace.session_id, workspace.revision)
+            or not expected.matches_saved_scope(workspace.root, workspace.read_options)):
         return "stale", "workspace_changed"
     try:
         ProjectTargetReader(workspace, expected.path, protected).verify(expected)

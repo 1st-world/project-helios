@@ -24,7 +24,7 @@ OVERVIEW_DESCRIPTION = (
 
 
 def describe_project_policy(workspace: WorkspaceService, protected: list[Path]) -> dict:
-    """Inspect bounded root ignore files without creating files or listing project contents."""
+    """Check the root Helios policy without creating files or listing project contents."""
     if workspace.root is None:
         return {"custom": {"status": "unselected"}}
     try:
@@ -35,11 +35,11 @@ def describe_project_policy(workspace: WorkspaceService, protected: list[Path]) 
 
 
 def validate_project_policy(workspace: WorkspaceService, protected: list[Path]) -> None:
-    """Reject invalid active root policies before starting paid exploration work."""
+    """Reject an invalid root policy before starting paid exploration work."""
     if workspace.root is None:
         raise ProjectReadError("workspace_required")
     access = ProjectAccess(workspace.root, protected, options=workspace.read_options)
-    access.policy_stamp(workspace.root)
+    access.policy_stamp()
 
 
 def build_project_overview(

@@ -18,6 +18,7 @@ from models.workspace import WorkspaceReadOptions
 from services.local_work import check_local_cancelled
 
 
+WORKSPACE_IGNORE_FILE = ".heliosignore"
 RECOVERY_COPY_PREFIX = "helios-recovered-"
 RECOVERY_STAGE_PREFIX = ".helios-recovery-"
 RECOVERY_DIRECTORY = re.compile(
@@ -122,7 +123,7 @@ class ProjectAccess:
             raise ProjectReadError("protected_path")
         self.identity = (info.st_dev, info.st_ino)
         self.options = options or WorkspaceReadOptions()
-        self._policies: dict[Path, tuple[tuple | None, GitIgnoreSpec, str | None]] = {}
+        self._cached_policy: tuple[tuple, GitIgnoreSpec, str] | None = None
         self._empty_policy = GitIgnoreSpec.from_lines([])
 
     def check_root(self) -> None:
@@ -182,18 +183,20 @@ class ProjectAccess:
             raise ProjectReadError("aliased_path")
         return resolved
 
-    def _policy(self, path: Path) -> tuple[tuple | None, GitIgnoreSpec, str | None]:
+    def _policy(self) -> tuple[tuple | None, GitIgnoreSpec, str | None]:
         """Load bounded UTF-8 ignore rules, failing closed on unsafe policy files."""
+        path = self.root / WORKSPACE_IGNORE_FILE
         try:
             info = path.lstat()
         except FileNotFoundError:
+            self._cached_policy = None
             return None, self._empty_policy, None
         except OSError:
             raise ProjectReadError("ignore_policy_unavailable", reason="unreadable") from None
         if is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ProjectReadError("ignore_policy_unavailable", reason="unsafe_file")
         version = signature(info)
-        cached = self._policies.get(path)
+        cached = self._cached_policy
         if cached is not None and cached[0] == version:
             return cached
         try:
@@ -218,71 +221,34 @@ class ProjectAccess:
                 and not isinstance(exc, ProjectReadError) else "unreadable"
             )
             raise ProjectReadError("ignore_policy_unavailable", reason=reason) from None
-        result = version, rules, hashlib.sha256(data).hexdigest()
-        # Cache size is independent of the number of files traversed.
-        if len(self._policies) >= 64:
-            self._policies.pop(next(iter(self._policies)))
-        self._policies[path] = result
-        return result
+        self._cached_policy = version, rules, hashlib.sha256(data).hexdigest()
+        return self._cached_policy
 
     def describe_policy(self) -> str:
         """Describe effective host exclusions without sending the policy file contents."""
-        selected = []
-        if self.options.ignore_hidden:
-            selected.append("hidden/system paths")
-        if self.options.use_gitignore:
-            selected.append("project .gitignore matches")
-        defaults = ", ".join(selected) or "none"
+        defaults = "hidden/system paths" if self.options.ignore_hidden else "none"
         return (
             "Exclusions: root .heliosignore (if present); "
             f"defaults: {defaults}. Git metadata, links and host runtime are always excluded."
         )
 
-    def policy_files(self, folder: Path) -> tuple[Path, ...]:
-        """Enumerate active policy locations without traversing unrelated folders."""
-        paths = [self.root / ".heliosignore"]
-        if self.options.use_gitignore:
-            current = self.root
-            paths.append(current / ".gitignore")
-            for part in folder.relative_to(self.root).parts:
-                current /= part
-                paths.append(current / ".gitignore")
-        return tuple(paths)
-
     def policy_status(self) -> dict:
-        """Report root policy availability without exposing rule text or host paths."""
-        result = {}
-        for key, filename, enabled in (
-            ("custom", ".heliosignore", True),
-            ("gitignore", ".gitignore", self.options.use_gitignore),
-        ):
-            if not enabled:
-                result[key] = {"status": "disabled"}
-                continue
-            try:
-                version, _, _ = self._policy(self.root / filename)
-                result[key] = {"status": "ready" if version is not None else "missing"}
-            except ProjectReadError as exc:
-                result[key] = {"status": "error", "reason": exc.reason or "unreadable"}
-        return result
+        """Report the Helios policy status without exposing rule text or host paths."""
+        try:
+            version, _, _ = self._policy()
+        except ProjectReadError as exc:
+            return {"custom": {"status": "error", "reason": exc.reason or "unreadable"}}
+        return {"custom": {"status": "ready" if version is not None else "missing"}}
 
     def resolve(self, value: str, *, policy: bool = False) -> Path:
         """Validate each path component and every applicable ignore policy."""
         self.check_root()
         name = self.normalize(value)
         current = self.root
-        rules = []
-        custom = self._empty_policy
-        if not policy:
-            _, custom, _ = self._policy(self.root / ".heliosignore")
-            if self.options.use_gitignore:
-                self._policy(self.root / ".gitignore")
+        custom = self._empty_policy if policy else self._policy()[1]
         if name == ".":
             return self._canonical_path(current)
         for part in name.split("/"):
-            if not policy and self.options.use_gitignore:
-                _, spec, _ = self._policy(current / ".gitignore")
-                rules.append((current, spec))
             child = current / part
             if self._runtime(child) or part.casefold() == ".git":
                 raise ProjectReadError("protected_path")
@@ -291,37 +257,23 @@ class ProjectAccess:
                 raise ProjectReadError("linked_path")
             current = self._canonical_path(child)
             if not policy:
-                ignored = False
-                for base, spec in rules:
-                    candidate = current.relative_to(base).as_posix()
-                    if stat.S_ISDIR(info.st_mode):
-                        candidate += "/"
-                    match = spec.check_file(candidate)
-                    if match.include is not None:
-                        ignored = match.include
-                hidden = current.name.startswith(".") or bool(getattr(info, "st_file_attributes", 0) & 0x6)
                 candidate = current.relative_to(self.root).as_posix()
                 if stat.S_ISDIR(info.st_mode):
                     candidate += "/"
                 custom_match = custom.check_file(candidate).include
-                # Explicit custom inclusions can override defaults, never host boundaries.
-                if custom_match is not None:
-                    ignored = custom_match
-                    hidden = False
-                if ignored:
+                if custom_match is True:
                     raise ProjectReadError("ignored_path")
-                if self.options.ignore_hidden and hidden:
+                hidden = current.name.startswith(".") or bool(getattr(info, "st_file_attributes", 0) & 0x6)
+                if custom_match is None and self.options.ignore_hidden and hidden:
                     raise ProjectReadError("hidden_path")
         return current
 
-    def policy_stamp(self, path: Path) -> tuple:
-        """Bind continuations to the ignore files covering their current scope."""
+    def policy_stamp(self) -> tuple:
+        """Capture the active policy using the persisted target evidence layout."""
         self.check_root()
-        rules = []
-        for item in self.policy_files(path):
-            version, _, digest = self._policy(item)
-            rules.append((item.relative_to(self.root).as_posix(), (version, digest)))
-        return (self.options.ignore_hidden, self.options.use_gitignore, tuple(rules))
+        version, _, digest = self._policy()
+        # The retired Git option is false in compatible evidence records.
+        return self.options.ignore_hidden, False, ((WORKSPACE_IGNORE_FILE, (version, digest)),)
 
     def open_file(self, path: Path, *, policy: bool = False):
         """Verify the opened identity and final location before allowing file reads."""
@@ -355,7 +307,7 @@ class ProjectText:
         self.source = access.open_file(path)
         try:
             self.revision = signature(os.fstat(self.source.fileno()))
-            self.policy = access.policy_stamp(path.parent)
+            self.policy = access.policy_stamp()
         except BaseException:
             self.source.close()
             raise
@@ -370,7 +322,7 @@ class ProjectText:
         self.access.resolve(self.path.relative_to(self.access.root).as_posix())
         if (signature(self.path.lstat()) != self.revision
                 or signature(os.fstat(self.source.fileno())) != self.revision
-                or self.access.policy_stamp(self.path.parent) != self.policy
+                or self.access.policy_stamp() != self.policy
                 or not final_handle_path(self.source.fileno(), self.path).is_relative_to(self.access.root)):
             raise ProjectReadError("file_changed")
 

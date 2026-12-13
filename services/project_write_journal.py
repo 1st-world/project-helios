@@ -477,9 +477,7 @@ def inspect_project_write(
 ) -> tuple[WriteOutcome, str]:
     """Observe the current authorized file without replaying or attributing an uncertain write."""
     base = attempt.base
-    if (str(workspace.root), workspace.read_options.ignore_hidden, workspace.read_options.use_gitignore) != (
-        base.workspace[0], *base.workspace[3:5],
-    ):
+    if not base.matches_saved_scope(workspace.root, workspace.read_options):
         return "needs_recovery", "workspace_changed"
     try:
         reader = ProjectTargetReader(workspace, base.path, protected)

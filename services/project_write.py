@@ -134,9 +134,7 @@ def _write_from_evidence(
 ) -> WindowsProjectWrite:
     """Reopen a journaled operation under the same saved root and read options."""
     base = attempt.base
-    if (attempt.artifact_id is None or
-            (str(workspace.root), workspace.read_options.ignore_hidden, workspace.read_options.use_gitignore)
-            != (base.workspace[0], *base.workspace[3:5])):
+    if attempt.artifact_id is None or not base.matches_saved_scope(workspace.root, workspace.read_options):
         raise ProjectTargetConflict("workspace_changed")
     reader = ProjectTargetReader(workspace, base.path, protected)
     return WindowsProjectWrite(reader, base, attempt.artifact_id)

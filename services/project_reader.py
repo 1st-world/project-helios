@@ -94,12 +94,12 @@ class ProjectReader:
         """Visit one directory lazily and invalidate its iterator after replacement."""
         name = path.relative_to(self.access.root).as_posix()
         version = signature(path.lstat())
-        policy = self.access.policy_stamp(path)
+        policy = self.access.policy_stamp()
 
         def check() -> None:
             """Validate a live directory's identity and local ignore revision."""
             self.access.resolve(name)
-            if signature(path.lstat()) != version or self.access.policy_stamp(path) != policy:
+            if signature(path.lstat()) != version or self.access.policy_stamp() != policy:
                 raise ProjectReadError("directory_changed")
 
         check()

@@ -2239,8 +2239,8 @@ async def work_change_review(
     message = store.message_link(run, conversation.messages)
     if (conversation.version != run["base_version"] or message["user_index"] is None
             or message["assistant_index"] is not None
-            or (workspace.root, workspace.session_id, workspace.revision,
-                workspace.read_options.ignore_hidden, workspace.read_options.use_gitignore) != base.workspace[:5]):
+            or (workspace.session_id, workspace.revision) != base.workspace[1:3]
+            or not base.matches_saved_scope(workspace.root, workspace.read_options)):
         raise HTTPException(status_code=409, headers=headers, detail={
             "code": "approval_context_changed", "message": "The conversation or Workspace changed since this review.",
         })
