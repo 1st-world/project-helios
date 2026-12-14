@@ -177,7 +177,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
   function waitMessage() {
     if (state.workContextUnavailable) return 'Saved work could not be read. Review Storage diagnostics in Settings or start a new conversation.';
-    return state.approvalRun ? 'Review the pending read or discard this run before sending another message.'
+    return state.approvalRun ? `Review the pending ${state.approvalRun.pending_change_review ? 'edit' : 'read'} or discard this run before sending another message.`
       : 'Resume or discard the paused run before sending another message.';
   }
 
@@ -198,7 +198,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     $('#composer-pause-notice').hidden = !locked;
     if (locked) {
       const message = state.workContextUnavailable ? waitMessage()
-        : state.approvalRun ? 'Review the pending read next to Work process to continue.'
+        : state.approvalRun ? `Review the pending ${state.approvalRun.pending_change_review ? 'edit' : 'read'} next to Work process to continue.`
         : `Paused on ${nameInText(state.pausedRun.profile?.name || state.pausedRun.profile?.deployment, 'the saved model')}. Choose a model to resume, or discard this run before sending another message.`;
       setStatusMessage($('#composer-pause-notice'), message, state.workContextUnavailable ? 'warning' : state.approvalRun ? 'info' : 'paused');
     }
@@ -1496,28 +1496,39 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       regenerateMessageIndex: regenerating ? source.index : undefined, previousReplyCreatedAt });
   }
 
-  async function decideWorkApproval({ conversationId, run, source }, decision) {
-    const revision = run.pending_approval?.revision;
+  async function decideWorkApproval({ conversationId, run, source, onStart }, decision) {
+    const revision = approvalRevision(run);
+    const review = run.pending_change_review;
+    const currentReview = state.approvalRun?.pending_change_review;
     if (activeRequests.has(conversationId) || resumePreparations.has(conversationId) || discardingRuns.has(conversationId) || state.conversationLoading || state.workContextUnavailable || messageEditor || state.conversationId !== conversationId
-      || state.approvalRun?.id !== run.id || state.approvalRun.pending_approval?.revision !== revision
-      || !Number.isSafeInteger(revision) || revision < 1) return;
+      || state.approvalRun?.id !== run.id || approvalRevision(state.approvalRun) !== revision
+      || !Number.isSafeInteger(revision) || revision < 1
+      || currentReview?.proposal_revision !== review?.proposal_revision
+      || (review && (!Number.isSafeInteger(review.proposal_revision) || review.proposal_revision < 1))) return false;
+    onStart?.();
     await sendMessage({ prompt: source?.content || '', appendUser: false, preserveDraft: true, approvalDecision: decision,
-      resumeRun: run, resumeTarget: { decision, expected_approval_revision: revision }, resumeUserIndex: source?.index,
+      resumeRun: run, resumeTarget: { decision, expected_approval_revision: revision,
+        ...(review ? { expected_proposal_revision: review.proposal_revision } : {}) }, resumeUserIndex: source?.index,
       sourceCreatedAt: source?.created_at, expectedConversationVersion: state.conversationVersion });
     if (state.conversationId === conversationId && document.activeElement === document.body
       && !exploration?.focusApproval(run.id) && !prompt.disabled) prompt.focus({ preventScroll: true });
+    return true;
+  }
+
+  function approvalRevision(run) {
+    return run?.pending_change_review?.approval_revision ?? run?.pending_approval?.revision;
   }
 
   async function stopWorkRun({ conversationId, run }) {
     const waiting = run.status === 'waiting_approval';
-    const boundary = saved => JSON.stringify([resumeBoundary(saved || {}), saved?.pending_approval?.revision]);
+    const boundary = saved => JSON.stringify([resumeBoundary(saved || {}), approvalRevision(saved), saved?.pending_change_review?.proposal_revision]);
     const isCurrent = () => !isGenerating() && !resumePreparations.has(conversationId) && !state.conversationLoading && state.conversationId === conversationId
       && !discardingRuns.has(conversationId) && boundary(waiting ? state.approvalRun : state.pausedRun) === boundary(run);
     if (!isCurrent()) return;
     const viewVersion = state.conversationLoadVersion;
     const conversationVersion = state.conversationVersion;
     if (!await showActionDialog({ title: waiting ? 'Discard this run?' : 'Discard this paused run?',
-      description: waiting ? 'End this run and unlock the composer. The pending read is cancelled. Saved work and reported usage stay available.'
+      description: waiting ? `End this run and unlock the composer. The pending ${run.pending_change_review ? 'edit' : 'read'} is cancelled. Saved work and reported usage stay available.`
         : 'Remove this run’s resume checkpoint and unlock the composer. Saved work and reported usage stay available. This run cannot be resumed after discarding.',
       confirmLabel: 'Discard run', danger: true })) return;
     if (!isCurrent() || viewVersion !== state.conversationLoadVersion || conversationVersion !== state.conversationVersion) {
@@ -1532,7 +1543,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         body: JSON.stringify({
           conversation_id: conversationId, expected_conversation_version: conversationVersion,
           expected_execution_revision: run.execution_revision,
-          ...(waiting ? { expected_approval_revision: run.pending_approval?.revision }
+          ...(waiting ? { expected_approval_revision: approvalRevision(run) }
             : { expected_checkpoint_revision: run.checkpoint_revision })
         }), signal: AbortSignal.timeout(12000)
       });

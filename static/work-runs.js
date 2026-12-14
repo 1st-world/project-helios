@@ -1,6 +1,6 @@
 /* Manage Work tool selection and display live and saved runs. Page run activity and open recorded tool results. */
 
-import { $, refreshIcons, setStatusIcon, toast } from './ui.js';
+import { $, refreshIcons, setRefreshBusy, setStatusIcon, setStatusMessage, toast } from './ui.js';
 import { showActionDialog } from './dialogs.js';
 import { renderExplorationEvidence } from './work-explore-evidence.js';
 import { createDisclosure } from './disclosure.js';
@@ -24,6 +24,10 @@ const toolIcons = {
   helios_project_read_file: 'file-text',
   helios_project_edit_file: 'pencil'
 };
+const writeResultLabels = new Map([
+  ['pending', 'Edit result pending'], ['applied', 'Edit applied'], ['unchanged', 'File unchanged'],
+  ['conflicted', 'Edit conflicted'], ['needs_recovery', 'Recovery required'], ['unavailable', 'Edit result unavailable']
+]);
 const activeStates = new Set(['preparing', 'model', 'tools', 'ready']);
 const dormantStates = new Set(['paused', 'waiting_approval']);
 const mutatingActions = new Set(['approve-read', 'deny-read', 'resume-run', 'stop-run', 'prepare-request']);
@@ -37,14 +41,20 @@ function node(tag, text, className) {
 }
 
 function approvalRevision(run) {
-  return run?.status === 'waiting_approval' ? run.pending_approval?.revision : undefined;
+  if (run?.status !== 'waiting_approval') return undefined;
+  return run.pending_change_review?.approval_revision ?? run.pending_approval?.revision;
 }
 
-function approvalAction(run, previous) {
-  const revision = approvalRevision(run);
-  if (!Number.isSafeInteger(revision) || revision < 1) return undefined;
-  if (Object.hasOwn(run, 'action')) return run.action;
-  return run.id === previous?.id && revision === approvalRevision(previous) ? previous.action : undefined;
+function approvalFields(run, previous) {
+  const waiting = run?.status === 'waiting_approval' ? run : {};
+  const { pending_approval, pending_change_review } = waiting;
+  const revision = pending_approval?.revision;
+  let action;
+  if (!pending_change_review && Number.isSafeInteger(revision) && revision > 0) {
+    action = Object.hasOwn(waiting, 'action') ? waiting.action
+      : waiting.id === previous?.id && revision === approvalRevision(previous) ? previous.action : undefined;
+  }
+  return { pending_approval, pending_change_review, action };
 }
 
 export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () => ({}), getReadApproval = () => 'automatic', proposalReview, onAction = () => {}, renderContent = render => render(), onPausedChange = () => {}, onApprovalChange = () => {}, onSelectionChange = () => {} }) {
@@ -57,6 +67,10 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
   }));
   const toolSettings = $('#work-tools-settings');
   const evidence = $('#exploration-evidence-dialog');
+  const evidenceBody = $('#exploration-evidence-body');
+  const evidenceFeedback = $('#exploration-evidence-feedback');
+  const evidenceError = $('#exploration-evidence-error');
+  const evidenceReload = $('#reload-exploration-evidence');
   const region = node('section', null, 'exploration-history exploration-records');
   region.setAttribute('aria-label', 'Work history');
   const historyHeading = node('h3', 'Other runs', 'exploration-history-title');
@@ -430,10 +444,11 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     card.resultMetadata.update(workRunMetadata(card.run));
     card.resultMetadata.setUsageVisibility(historyVisibility);
     const source = sourceMessage(card);
-    const actions = outcome.actions.filter(action => !['prepare-request', 'resume-run'].includes(action) || source);
+    const actions = outcome.actions.filter(action => (!['prepare-request', 'resume-run'].includes(action) || source)
+      && (action !== 'review-edit' || proposalReview));
     const waiting = card.run.status === 'waiting_approval';
     const signature = JSON.stringify([outcome, card.phase, actions, source?.index, source?.created_at, source?.content,
-      waiting && card.run.pending_approval?.revision, waiting && card.run.action]);
+      waiting && card.run.pending_approval?.revision, waiting && card.run.action, waiting && card.run.pending_change_review]);
     if (signature === card.outcomeSignature) return;
     const section = card.outcome || node('section', null, 'exploration-run-outcome status-callout');
     const focusedAction = section.contains(document.activeElement) && document.activeElement.dataset.workAction;
@@ -455,7 +470,13 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
         const mutates = mutatingActions.has(action);
         if (mutates) card.pendingMutation = true;
         updateActionControls(card);
-        try { await onAction(action, { conversationId, run: card.run, source: currentSource }); }
+        try {
+          const context = { conversationId, run: card.run, source: currentSource };
+          if (action === 'review-edit') {
+            await proposalReview.openPending(context, control, (decision, onStart) =>
+              onAction('decide-edit', { ...context, decision, onStart }), () => loadPage());
+          } else await onAction(action, context);
+        }
         catch { if (cards.get(card.run.id) === card) toast('Unable to open this action. Please try again.', 'error'); }
         finally {
           card.pendingActions.delete(action);
@@ -464,6 +485,10 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
         }
       });
       control.dataset.workAction = action;
+      if (action === 'review-edit') {
+        control.setAttribute('aria-haspopup', 'dialog');
+        control.setAttribute('aria-controls', 'work-proposal-dialog');
+      }
       control.disabled = actionDisabled(card, action);
       controls.append(control);
       return control;
@@ -538,6 +563,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
         const results = [];
         group.forEach((view, index) => {
           if (view.heading === focused) focusTarget = leader.heading;
+          if (view.receipt) results.push(view.receipt);
           if (!view.resultButton) return;
           const label = grouped ? `Open saved result ${index + 1}` : 'Open saved result';
           if (view.resultButton.textContent !== label) view.resultButton.textContent = label;
@@ -570,7 +596,8 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     card.empty?.remove();
     card.empty = null;
     const key = stepKey(step, position);
-    const signature = JSON.stringify([step.name, step.status, step.approval_outcome, step.record, step.result_available, step.reasoning_summary, step.intermediate_text]);
+    const signature = JSON.stringify([step.name, step.status, step.approval_outcome, step.record, step.result_available,
+      step.reasoning_summary, step.intermediate_text, step.write_result, step.edit_review_available]);
     card.stepData.set(key, step);
     let view = card.stepViews.get(key);
     if (!card.stepsDirty) {
@@ -615,13 +642,33 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       renderModelContent(view, step);
       renderCallFooter(view, step, card.run);
       updateStepBody(view);
-    } else if (step.result_available && !step.approval_outcome && !view.resultButton) {
-      const open = button('Open saved result', () => openEvidence(card.run.id, card.stepData.get(key), open));
-      view.resultButton = open;
-      view.body.append(open);
-    } else if (!step.result_available || step.approval_outcome) {
-      view.resultButton?.remove();
-      view.resultButton = null;
+    } else {
+      const write = step.write_result;
+      const receipt = write?.status === 'needs_recovery' && write.recovery_required === false
+        ? 'Recovery acknowledged' : writeResultLabels.get(write?.status);
+      if (receipt) {
+        view.receipt ||= node('p', null, 'field-hint');
+        view.receipt.textContent = write.path ? `${receipt} · ${write.path}` : receipt;
+      } else {
+        view.receipt?.remove();
+        view.receipt = null;
+      }
+      const canOpen = (step.edit_review_available && proposalReview) || (step.result_available && !step.approval_outcome);
+      if (canOpen && !view.resultButton) {
+        const open = button('Open saved result', () => {
+          const current = card.stepData.get(key);
+          if (current.edit_review_available && proposalReview) {
+            return proposalReview.openRecorded(conversationId, card.run.id, evidenceQuery(current), open);
+          }
+          return openEvidence(card.run.id, current, open);
+        });
+        open.setAttribute('aria-haspopup', 'dialog');
+        view.resultButton = open;
+        view.body.append(open);
+      } else if (!canOpen) {
+        view.resultButton?.remove();
+        view.resultButton = null;
+      }
     }
     view.signature = signature;
     refreshIcons(view.row);
@@ -723,36 +770,54 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     evidenceDisclosures.forEach(controller => controller.destroy());
     evidenceDisclosures = [];
     $('#exploration-evidence-content').replaceChildren();
+    evidenceFeedback.hidden = true;
+    evidenceReload.onclick = null;
   }
 
-  async function openEvidence(runId, step, opener) {
+  function evidenceQuery(step) {
+    const query = new URLSearchParams({ response_id: step.response_id, call_id: step.call_id });
+    if (step.segment_id) query.set('segment_id', step.segment_id);
+    return query;
+  }
+
+  async function openEvidence(runId, step, opener, reloading = false) {
     evidenceController?.abort();
-    clearEvidence();
+    if (!reloading) clearEvidence();
     const controller = new AbortController();
     evidenceController = controller;
     evidenceOpener = opener;
     const target = $('#exploration-evidence-content');
-    const loading = node('p', 'Loading saved result…');
-    setStatusIcon(loading, 'running');
-    target.replaceChildren(loading);
-    if (!evidence.open) evidence.showModal();
+    if (!reloading) {
+      const loading = node('p', 'Loading saved result…');
+      setStatusIcon(loading, 'running');
+      target.replaceChildren(loading);
+      if (!evidence.open) evidence.showModal();
+      evidenceBody.scrollTop = 0;
+    }
+    setRefreshBusy(evidenceReload, reloading);
+    evidenceBody.setAttribute('aria-busy', 'true');
     const id = conversationId;
     try {
-      const query = new URLSearchParams({ response_id: step.response_id, call_id: step.call_id });
-      if (step.segment_id) query.set('segment_id', step.segment_id);
-      const result = await json(`${base(id)}/${encodeURIComponent(runId)}/evidence?${query}`, controller.signal, 'Saved result');
+      const result = await json(`${base(id)}/${encodeURIComponent(runId)}/evidence?${evidenceQuery(step)}`, controller.signal, 'Saved result');
       if (controller !== evidenceController || !evidence.open || id !== conversationId) return;
+      if (reloading && [evidenceReload, document.body].includes(document.activeElement)) evidenceBody.focus();
+      evidenceFeedback.hidden = true;
       renderExplorationEvidence(target, result, step.name);
       refreshIcons(target);
       for (const details of target.querySelectorAll('.evidence-details')) {
         evidenceDisclosures.push(createDisclosure(details, details.querySelector('.evidence-details-body')));
       }
     } catch (error) {
-      if (error.name !== 'AbortError' && controller === evidenceController) {
+      if (error.name !== 'AbortError' && controller === evidenceController && evidence.open) {
         clearEvidence();
-        const status = node('p', error.message);
-        setStatusIcon(status, 'error');
-        target.replaceChildren(status, button('Reload result', () => openEvidence(runId, step, opener)));
+        evidenceFeedback.hidden = false;
+        setStatusMessage(evidenceError, error.message, 'error');
+        evidenceReload.onclick = () => openEvidence(runId, step, opener, true);
+      }
+    } finally {
+      if (controller === evidenceController) {
+        setRefreshBusy(evidenceReload, false);
+        evidenceBody.setAttribute('aria-busy', 'false');
       }
     }
   }
@@ -783,8 +848,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       if (approvalChanged) runStateRevision++;
       renderPage(() => {
         loading?.remove();
-        card.run = { ...card.run, ...data.run, usage: data.usage,
-          pending_approval: data.run.pending_approval, action: approvalAction(data.run, card.run) };
+        card.run = { ...card.run, ...data.run, usage: data.usage, ...approvalFields(data.run, card.run) };
         if (approvalChanged && card.run.status === 'waiting_approval') onApprovalChange(conversationId, card.run);
         updateCard(card);
         card.sourceIdentity = null;
@@ -847,8 +911,10 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       }
       card.run = !live && !activeStates.has(card.run.status) && activeStates.has(run.status)
         && !(dormantStates.has(card.run.status) && run.execution_revision > card.run.execution_revision)
-        ? { ...card.run, ...run, status: card.run.status, adopted: card.run.adopted, reason: card.run.reason, failure: card.run.failure }
-        : { ...(live ? card.run : {}), ...run, cancellationRequested: activeStates.has(run.status) && card.run.cancellationRequested,
+        ? { ...card.run, ...run, ...approvalFields(card.run),
+          status: card.run.status, adopted: card.run.adopted, reason: card.run.reason, failure: card.run.failure }
+        : { ...(live ? card.run : {}), ...run, ...approvalFields(run, card.run),
+          cancellationRequested: activeStates.has(run.status) && card.run.cancellationRequested,
           pauseRequested: activeStates.has(run.status) && (run.pause_requested || !live && card.run.pauseRequested) };
       card.sourceIdentity = null;
       if (live) card.live = true;
@@ -869,7 +935,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     body.classList.add('exploration-records');
     const steps = node('div', null, 'exploration-steps');
     body.append(steps);
-    const card = { details, body, steps, summaryView, run, live, targets, hasTools: false,
+    const card = { details, body, steps, summaryView, run: { ...run, ...approvalFields(run) }, live, targets, hasTools: false,
       stepViews: new Map(), stepData: new Map(), loaded: false, loading: false, disclosure: summaryView };
     details.addEventListener('toggle', () => loadVisibleActivity(card));
     cards.set(run.id, card);
@@ -908,7 +974,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
           if ((dormantStates.has(run.status) || dormantStates.has(card?.run.status)) && !currentPage) return;
           if (dormantStates.has(run.status) && card?.live && activeStates.has(card.run.status)
               && revisions.get(run.id) !== (card.activityRevision || 0)) return;
-          addCard({ ...run, action: approvalAction(run, card?.run) });
+          addCard(run);
         });
         if (currentPage && Object.hasOwn(data, 'paused_run')) {
           onPausedChange(conversationId, data.paused_run);
@@ -1106,7 +1172,9 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
         card.hasTools = true;
         const step = { kind: 'tool', segment_id: segmentId, call_id: event.call_id, response_id: event.response_id,
           name: event.name, status: event.phase === 'tool' ? 'in_progress' : event.failed ? 'failed' : 'completed',
-          result_available: event.phase === 'tool_completed' };
+          result_available: event.phase === 'tool_completed',
+          ...(event.edit_review_available ? { edit_review_available: true } : {}),
+          ...(event.write_result ? { write_result: event.write_result } : {}) };
         if (event.phase === 'tool') card.activeTool = { key: stepKey(step), name: event.name, processed: 0 };
         updateStep(card, step);
       }
@@ -1151,7 +1219,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       card.phase = null;
     }
     if (event.type === 'paused') {
-      Object.assign(card.run, event.run || {}, { status: 'paused', adopted: false,
+      Object.assign(card.run, event.run, approvalFields(), { status: 'paused', adopted: false,
         usage: event.usage || event.run?.usage || card.run.usage,
         resume_available: event.run?.resume_available ?? event.resume_available ?? true,
         cancellationRequested: false, pauseRequested: false, pause_requested: false });
@@ -1162,11 +1230,10 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     }
     if (event.type === 'error' || event.type === 'done') {
       if (event.type === 'done') beginAnswer(card);
-      if (event.run) Object.assign(card.run, event.run, {
-        pending_approval: event.run.pending_approval, action: approvalAction(event.run, card.run)
-      });
+      const status = event.run_status || (event.type === 'done' ? 'completed' : 'failed');
+      const waiting = status === 'waiting_approval' ? event.run ?? card.run : null;
+      Object.assign(card.run, event.run, approvalFields(waiting, card.run), { status });
       if (event.response_metadata?.execution_segments) card.run.execution_segments = event.response_metadata.execution_segments;
-      card.run.status = event.run_status || (event.type === 'done' ? 'completed' : 'failed');
       card.run.adopted = event.type === 'done';
       if (event.response_metadata?.has_tool_activity === true) card.hasTools = true;
       card.run.usage = event.run_usage || card.run.usage;
@@ -1247,7 +1314,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     },
     progress(event, targets) { renderContent(() => updateProgress(event, targets)); },
     focusApproval(runId) {
-      const approve = cards.get(runId)?.controls?.find(control => control.dataset.workAction === 'approve-read');
+      const approve = cards.get(runId)?.controls?.find(control => ['approve-read', 'review-edit'].includes(control.dataset.workAction));
       if (!approve || approve.disabled) return false;
       approve.focus();
       return true;

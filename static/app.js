@@ -38,6 +38,7 @@ const exploration = createWorkRuns({
     if (action === 'resume-run') return chat.resumeWorkRun(context);
     if (action === 'stop-run') return chat.stopWorkRun(context);
     if (action === 'approve-read' || action === 'deny-read') return chat.decideWorkApproval(context, action === 'approve-read' ? 'approve' : 'deny');
+    if (action === 'decide-edit') return chat.decideWorkApproval(context, context.decision);
     if (action === 'workspace') return workspace.chooseWorkspace();
     if (action === 'attachments') return document.querySelector('#load-file').click();
     return profiles.openSettings({ connections: 'connections', usage: 'usage', limits: 'context' }[action]);

@@ -23,7 +23,7 @@ from models.reasoning import extract_reasoning_summary
 from services.context_budget import ContextChangedError
 from services.json_storage import decode_storage_json
 from services.project_change_set import ProjectChangeSet
-from services.project_proposal import PreparedProjectProposal, ProjectProposalError
+from services.project_proposal import MAX_PROPOSAL_RECORD_BYTES, PreparedProjectProposal, ProjectProposalError
 from services.project_target import ProjectTargetRevision
 from services.project_tools import PROJECT_EDIT_FUNCTION, RESULT_CONTRACT_VERSION
 from services.project_write_journal import JOURNAL_COLUMNS, JOURNAL_SCHEMA, JOURNAL_TABLE, ProjectWriteAttempt, ProjectWriteJournal
@@ -1308,17 +1308,24 @@ class WorkRunStore:
                 raise ValueError("The pending approval was already resolved.")
             decision_time = datetime.now(timezone.utc)
             if not self._dormant_expired(run, decision_time):
-                if decision == "approve":
-                    if review is not None:
-                        saved_review = self._project_action_review(run, review["revision"])
-                        if saved_review.identity != review:
+                saved_review = None
+                if review is not None and (decision == "approve" or call["name"] == PROJECT_EDIT_FUNCTION):
+                    try:
+                        candidate = self._project_action_review(run, review["revision"])
+                        if candidate.identity != review or candidate.intent.fingerprint(call) != approval["fingerprint"]:
                             raise ProjectProposalError("proposal_revision_changed")
+                        saved_review = candidate
+                    except ProjectProposalError:
+                        if decision == "approve":
+                            raise
+                if decision == "approve":
+                    if saved_review is not None:
                         current_intent = saved_review.intent
                     if (current_intent is None
                             or approval_rule(current_intent.effect, *matched_rules, eligible=True) == "block"
                             or current_intent.fingerprint(call) != approval["fingerprint"]):
                         raise ValueError("The action or its verified target has changed since review.")
-                resumed = self._record_tool_approval_decision(run, batch, decision, decision_time.isoformat())
+                resumed = self._record_tool_approval_decision(run, batch, decision, decision_time.isoformat(), saved_review)
         if resumed is None:
             # Expiry owns its transaction and publishes cleanup only after committing it.
             self.get(run_id, conversation_id)
@@ -1329,6 +1336,7 @@ class WorkRunStore:
 
     def _record_tool_approval_decision(
         self, run: dict, batch: list[dict], decision: Literal["approve", "deny"], decided_at: str,
+        saved_review: ProjectActionReview | None,
     ) -> dict:
         """Write the resumed run and its ordered tool outcomes in the caller's transaction."""
         run_id = run["id"]
@@ -1343,6 +1351,16 @@ class WorkRunStore:
         resumed.pop("pending_approval")
         resumed.pop("approval_expires_at")
         recorded = {**approval, "decision": decision, "decided_at": decided_at}
+        fields = {"approval": recorded}
+        if saved_review is not None and call["name"] == PROJECT_EDIT_FUNCTION:
+            content = {
+                "path": saved_review.proposal.base.path,
+                "created_at": saved_review.created_at,
+                **saved_review.proposal.diff,
+            }
+            fields["edit_review"] = {
+                "content": content, "sha256": self._edit_review_checksum(run_id, recorded, content),
+            }
         changed = self.connection.execute(
             "UPDATE work_runs SET status='tools', data=? WHERE id=? AND conversation_id=? "
             "AND status='waiting_approval' AND json_extract(data, '$.approval_revision')=?",
@@ -1352,7 +1370,7 @@ class WorkRunStore:
             raise ValueError("The pending approval was already resolved.")
         if decision == "approve":
             self._write_approval_step(run_id, segment_id, call, "in_progress", {
-                "started": True, "approval": recorded,
+                **fields, "started": True,
             })
         else:
             for pending in batch:
@@ -1360,7 +1378,7 @@ class WorkRunStore:
                     break
                 denied = pending["call_id"] == call["call_id"]
                 self._write_approval_step(run_id, segment_id, pending, "failed", {
-                    "approval": recorded if denied else None,
+                    **(fields if denied else {"approval": None}),
                     "output": _json({
                         "contract_version": RESULT_CONTRACT_VERSION,
                         "error": {"code": APPROVAL_DENIED if denied else SKIPPED_AFTER_DENIAL},
@@ -2335,11 +2353,12 @@ class WorkRunStore:
         }
         steps = []
         for kind, call_id, status, response_id, segment_id in rows[:limit]:
-            name, available, approval_outcome, write_result = None, False, None, None
+            name, available, edit_review, approval_outcome, write_result = None, False, False, None, None
             if kind == "tool":
-                name, available, code, approval = self.connection.execute(
+                name, available, edit_review, code, approval = self.connection.execute(
                     "SELECT json_extract(data, '$.name'), "
                     "json_type(data, '$.output')='text', "
+                    "json_type(data, '$.edit_review')='object', "
                     "CASE WHEN status='failed' AND json_valid(json_extract(data, '$.output')) "
                     "THEN json_extract(json_extract(data, '$.output'), '$.error.code') END, "
                     "CASE WHEN json_extract(data, '$.approval.decision')='approve' "
@@ -2359,6 +2378,7 @@ class WorkRunStore:
                 "response_id": response_id, "segment_id": segment_id,
                 "name": name if name in names else None,
                 "result_available": bool(available),
+                **({"edit_review_available": True} if name == PROJECT_EDIT_FUNCTION and edit_review else {}),
                 **({"approval_outcome": approval_outcome} if approval_outcome else {}),
                 **({"write_result": write_result} if write_result is not None else {}),
             })
@@ -2431,17 +2451,54 @@ class WorkRunStore:
         if segment_id is not None:
             self._segment_id(run, segment_id)
         rows = self.connection.execute(
-            "SELECT data FROM tool_steps WHERE run_id=? AND response_id=? AND call_id=? "
+            "SELECT segment_id, data FROM tool_steps WHERE run_id=? AND response_id=? AND call_id=? "
             "AND (? IS NULL OR segment_id=?)",
             (run_id, response_id, call_id, segment_id, segment_id),
         ).fetchall()
         if len(rows) > 1:
             raise WorkContextUnavailableError("Select the model execution segment for this saved result.")
         row = rows[0] if rows else None
-        data = json.loads(row[0]) if row else {}
-        if data.get("output") is None:
+        if row is None:
             raise WorkContextUnavailableError("This saved tool result is unavailable.")
-        return {"output": data["output"], "references": data.get("references", [])}
+        try:
+            data = decode_storage_json(row[1])
+            if not isinstance(data, dict):
+                raise ValueError
+        except (TypeError, ValueError, RecursionError):
+            raise WorkContextUnavailableError("This saved tool result could not be verified.") from None
+        review = self._saved_edit_review(run, row[0], response_id, call_id, data) if "edit_review" in data else None
+        if data.get("output") is None and review is None:
+            raise WorkContextUnavailableError("This saved tool result is unavailable.")
+        return {"output": data.get("output"), "references": data.get("references", []),
+                **({"edit_review": review} if review is not None else {})}
+
+    @staticmethod
+    def _edit_review_checksum(run_id: str, approval: dict, content: dict) -> str:
+        """Seal the exact review against the run, approval, and call identities."""
+        return sha256(_json([run_id, approval, content]).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _saved_edit_review(run: dict, segment_id: str, response_id: str, call_id: str, data: dict) -> dict:
+        """Return the locally sealed diff independently of current file contents."""
+        try:
+            approval, saved = data["approval"], data["edit_review"]
+            content = saved["content"]
+            review = approval["change_review"]
+            if (data["name"] != PROJECT_EDIT_FUNCTION or data["call_id"] != call_id
+                    or (approval["segment_id"], approval["response_id"], approval["call_id"]) != (segment_id, response_id, call_id)
+                    or approval["decision"] not in {"approve", "deny"}
+                    or set(content) != {"path", "created_at", "hunks", "added_lines", "removed_lines"}
+                    or content["path"] != run["snapshot"]["proposal_target"]
+                    or len(_json(content).encode("utf-8")) > MAX_PROPOSAL_RECORD_BYTES
+                    or WorkRunStore._edit_review_checksum(run["id"], approval, content) != saved["sha256"]):
+                raise ValueError
+            intent = WorkActionIntent("workspace", content["path"], "change", f'{review["revision"]}:{review["sha256"]}')
+            if intent.fingerprint(data) != approval["fingerprint"]:
+                raise ValueError
+        except (KeyError, TypeError, ValueError, RecursionError):
+            raise WorkContextUnavailableError("This saved edit review could not be verified.") from None
+        return {**content, "run_id": run["id"], "revision": review["revision"], "approval_revision": approval["revision"],
+                "decision": approval["decision"], "status": "recorded", "workspace_name": _workspace_name(run)}
 
     def model_call_count(self, run_id: str, *, segment_id: str | None = None) -> int:
         """Count submitted model steps without loading their stored response bodies."""

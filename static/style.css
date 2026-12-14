@@ -962,6 +962,9 @@ body.sidebar-collapsed:not(.mobile-layout) .workspace-card:not(:disabled):hover 
 .status-callout > .status-callout-title:not(.inline-status) {
   display: block;
 }
+.status-callout[data-tone="info"] > .status-callout-title > .inline-status-icon {
+  color: var(--info);
+}
 .status-callout > .status-callout-message {
   margin: 8px 0 0;
   font-size: inherit;
@@ -2995,8 +2998,22 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
   --evidence-content-spacing: 16px;
   --evidence-scroll-max-height: min(360px, 45dvh);
 
-  width: min(760px, calc(100vw - 32px));
+  width: var(--dialog-width-standard);
+  max-height: var(--dialog-height-max);
+  overflow: hidden;
   overflow-wrap: anywhere;
+}
+.exploration-evidence[open] {
+  display: flex;
+  flex-direction: column;
+}
+.exploration-evidence > .dialog-heading {
+  flex: none;
+}
+.exploration-evidence .evidence-dialog-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .exploration-evidence #exploration-evidence-content {
   display: grid;
@@ -3207,10 +3224,9 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
 }
 
 .work-proposal-dialog {
-  width: min(760px, calc(100vw - 32px));
+  width: var(--dialog-width-standard);
   max-height: var(--dialog-height-max);
-  padding-inline: 0;
-  overflow: clip;
+  overflow: hidden;
   overflow-wrap: anywhere;
 }
 .work-proposal-dialog[open] {
@@ -3219,18 +3235,18 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
 }
 .work-proposal-dialog > .dialog-heading {
   flex: none;
-  margin-inline: var(--dialog-padding);
 }
 .work-proposal-dialog .work-proposal-body {
-  position: relative;
   min-height: 0;
-  padding-inline: var(--dialog-padding);
-  overflow: auto;
+  overflow-y: auto;
   overscroll-behavior: contain;
 }
-.work-proposal-dialog .work-proposal-body:focus-visible {
+:is(.work-proposal-dialog .work-proposal-body, .exploration-evidence .evidence-dialog-body):focus-visible {
   outline: 2px solid var(--border-focus);
   outline-offset: -2px;
+}
+.work-proposal-dialog:has(> .dialog-footer:not([hidden])) .work-proposal-body {
+  padding-bottom: 16px;
 }
 .work-proposal-dialog .work-proposal-content {
   display: grid;
@@ -3268,14 +3284,6 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px 12px;
-}
-.work-proposal-dialog .proposal-review-feedback:not([hidden]) {
-  display: grid;
-  justify-items: start;
-  gap: 8px;
-}
-.work-proposal-dialog .proposal-review-feedback p {
-  margin: 0;
 }
 .work-proposal-dialog .proposal-review-added {
   color: var(--success-text);
@@ -3463,18 +3471,17 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
   border-bottom: 0;
 }
 
-.preferences-dialog .settings-load-feedback {
+:is(.preferences-dialog .settings-load-feedback, .work-proposal-dialog .proposal-review-feedback, .exploration-evidence .evidence-load-feedback):not([hidden]) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  padding: 12px var(--settings-content-spacing);
   gap: 8px 12px;
+}
+.preferences-dialog .settings-load-feedback {
+  padding: 12px var(--settings-content-spacing);
   border-top: 1px solid var(--border);
 }
-.preferences-dialog .settings-load-feedback[hidden] {
-  display: none;
-}
-.preferences-dialog .settings-load-feedback > p {
+:is(.preferences-dialog .settings-load-feedback, .work-proposal-dialog .proposal-review-feedback, .exploration-evidence .evidence-load-feedback) > p {
   flex: 1 1 180px;
   min-width: 0;
   margin: 0;
@@ -3483,7 +3490,7 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
   line-height: var(--line-height-description);
   overflow-wrap: anywhere;
 }
-.preferences-dialog .settings-load-feedback > button {
+:is(.preferences-dialog .settings-load-feedback, .work-proposal-dialog .proposal-review-feedback, .exploration-evidence .evidence-load-feedback) > button {
   flex: none;
 }
 
@@ -5253,6 +5260,7 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
 .preferences-dialog .quiet-btn,
 .preferences-dialog .default-profile-badge,
 .work-proposal-dialog .quiet-btn,
+.exploration-evidence .quiet-btn,
 .storage-cleanup-dialog .quiet-btn,
 .storage-recovery-dialog .quiet-btn {
   height: 28px;
@@ -5260,6 +5268,7 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
 }
 .preferences-dialog .quiet-btn > svg,
 .work-proposal-dialog .quiet-btn > svg,
+.exploration-evidence .quiet-btn > svg,
 .storage-cleanup-dialog .quiet-btn > svg,
 .storage-recovery-dialog .quiet-btn > svg {
   flex: none;

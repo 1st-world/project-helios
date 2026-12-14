@@ -1317,13 +1317,16 @@ def approval_work_metadata(conversation, run: dict | None = None) -> dict | None
     store = runtime.work_run_store
     if run is None:
         run = store.dormant_run(conversation.id, status="waiting_approval")
-    if run is None or (call := store.pending_approval_call(run)) is None:
+    if run is None:
         return None
     public = store.public_metadata(run, messages=conversation.messages)
-    if public["status"] != "waiting_approval":
+    change = "pending_change_review" in public
+    call = store.pending_approval_call(run, change=change)
+    if public["status"] != "waiting_approval" or call is None:
         return None
     return {
-        **public, "action": {"name": call["name"], "arguments": call["parsed_arguments"]},
+        **public,
+        **({} if change else {"action": {"name": call["name"], "arguments": call["parsed_arguments"]}}),
         "usage": store.usage(run["id"], runtime.call_usage_store),
     }
 
@@ -2060,7 +2063,7 @@ async def continue_work_run(
                         run_id, attempt.response_id, attempt.call_id, json.dumps(result, ensure_ascii=False), failed=failed,
                         workspace_write=(attempt, checkpoint.manifest) if not failed and evidence_error is None else None,
                     )
-                    yield f"data: {json.dumps({**tool_event, 'phase': 'tool_completed', 'failed': failed, 'write_result': attempt.public_result()})}\n\n"
+                    yield f"data: {json.dumps({**tool_event, 'phase': 'tool_completed', 'failed': failed, 'edit_review_available': True, 'write_result': attempt.public_result()})}\n\n"
                     if evidence_error is not None:
                         raise evidence_error
                     if attempt.status in {"pending", "needs_recovery"}:
@@ -2260,11 +2263,13 @@ async def work_evidence(
 ):
     """Open exact persisted evidence without reading current files or starting tools."""
     runtime = current_runtime()
-    require_work_run(conversation_id, run_id)
+    headers = {"Cache-Control": "no-store"}
+    require_work_run(conversation_id, run_id, error_headers=headers)
     try:
-        return runtime.work_run_store.evidence(run_id, response_id, call_id, segment_id=segment_id)
+        result = runtime.work_run_store.evidence(run_id, response_id, call_id, segment_id=segment_id)
     except WorkContextUnavailableError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail=str(exc), headers=headers) from exc
+    return JSONResponse(result, headers=headers)
 
 
 @router.get("/api/conversations/{conversation_id}/work-runs/{run_id}/proposal")

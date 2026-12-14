@@ -278,6 +278,8 @@ Work storage pins profiles, policies, and Provider identifiers to execution segm
 
 An approved file change with a matching write journal entry includes `steps[].write_result` on the activity page. The result includes `status` (`pending`, `applied`, `unchanged`, `conflicted`, or `needs_recovery`), the Workspace-relative `path`, `approval_revision`, `proposal_revision`, `checked_at`, a content-free `reason` when available, and `recovery_required`. `checked_at` is `null` until a result is recorded. The result survives Stop and reflects later recovery checks, independently of the overall run status. If the saved result cannot be verified, `write_result` contains only `status: "unavailable"`. The activity response uses `Cache-Control: no-store`.
 
+An edit step that retains its reviewed diff sets `edit_review_available: true`. Its evidence response adds an `edit_review` with the saved path, timestamp, decision, revisions, line counts, and hunks. The diff is bound to the exact decided call and remains available when the current file changes. Evidence responses use `Cache-Control: no-store`.
+
 ### Explore project tools
 
 Explore turns register `helios_project_list_files`, `helios_project_search_filename`, `helios_project_search_text`, and `helios_project_read_file`. Multiple function calls execute serially in order, replaying model messages, function calls, encrypted reasoning state, and `call_id`-linked results within the segment while separating intermediate text from the final answer. `helios_project_read_file` returns `file_required` for directories, and truncated operations return `complete: false` with a session-scoped `next_cursor` (partial results may have zero items). `helios_project_search_filename` supports `match` (`exact` or Unicode/case-folded `contains`) and up to 7 `alternatives`.
@@ -292,7 +294,7 @@ Adopted proposals expose `proposal_revision` in run metadata, and run reads can 
 
 ### Pending edit review
 
-For a pending file change, `pending_change_review` appears on the matching item in the paged history `runs` array and on the corresponding activity's `run` object. It provides `approval_revision`, `proposal_revision`, and `approval_expires_at`. `GET /api/conversations/{conversation_id}/work-runs/{run_id}/change-review` requires both revision numbers as query parameters. It verifies the exact pending call, saved review checksum, source message, and Workspace binding.
+For a pending file change, `pending_change_review` appears in the current `approval_run` returned by the conversation and work history APIs. It is also included in the matching paged history item and activity's `run` object. It provides `approval_revision`, `proposal_revision`, and `approval_expires_at`. The edit metadata omits raw call arguments. `GET /api/conversations/{conversation_id}/work-runs/{run_id}/change-review` requires both revision numbers as query parameters and verifies the exact pending call, saved review checksum, source message, and Workspace binding.
 
 The response returns `run_id`, the proposal `revision`, `approval_revision`, `approval_expires_at`, `created_at`, `review_sha256`, `path`, `workspace_name`, `status: "waiting_approval"`, line counts, and `hunks` in the same format as a saved proposal. The HTTP `200`, `404`, and `409` responses use `Cache-Control: no-store`. The diff describes the saved change. Approval decisions and current file verification belong to the write flow.
 

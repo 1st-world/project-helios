@@ -207,18 +207,32 @@
   </dialog>
 
   <dialog id="exploration-evidence-dialog" class="settings-dialog exploration-evidence" aria-labelledby="exploration-evidence-title">
-    <div class="dialog-heading"><div><i data-lucide="file-text" aria-hidden="true"></i><h2 id="exploration-evidence-title">Saved result</h2></div><button class="dialog-close" type="button" data-close-dialog="exploration-evidence-dialog" aria-label="Close saved result" title="Close saved result"><i data-lucide="x" aria-hidden="true"></i></button></div>
-    <div class="info-callout"><i data-lucide="info" aria-hidden="true"></i><p>This result was saved with the run. Opening it does not run the tool again or reread current files.</p></div>
-    <div id="exploration-evidence-content"></div>
+    <div class="dialog-heading"><div><i data-lucide="file-text" aria-hidden="true"></i><h2 id="exploration-evidence-title">Saved result</h2></div><button class="dialog-close" type="button" data-close-dialog="exploration-evidence-dialog" aria-label="Close" title="Close"><i data-lucide="x" aria-hidden="true"></i></button></div>
+    <div id="exploration-evidence-body" class="evidence-dialog-body" role="region" aria-label="Saved result" tabindex="0">
+      <div class="info-callout"><i data-lucide="info" aria-hidden="true"></i><p>This result was saved with the run. Opening it does not run the tool again or reread current files.</p></div>
+      <div id="exploration-evidence-content"></div>
+      <div id="exploration-evidence-feedback" class="evidence-load-feedback" hidden>
+        <p id="exploration-evidence-error" role="status"></p>
+        <button id="reload-exploration-evidence" class="quiet-btn" type="button"><i data-lucide="refresh-cw" aria-hidden="true"></i><span>Reload result</span></button>
+      </div>
+    </div>
   </dialog>
 
   <dialog id="work-proposal-dialog" class="settings-dialog work-proposal-dialog" aria-labelledby="work-proposal-title">
-    <div class="dialog-heading"><div><i data-lucide="file-diff" aria-hidden="true"></i><h2 id="work-proposal-title">Saved proposal</h2></div><button class="dialog-close" type="button" data-close-dialog="work-proposal-dialog" aria-label="Close saved proposal" title="Close saved proposal"><i data-lucide="x" aria-hidden="true"></i></button></div>
+    <div class="dialog-heading"><div><i data-lucide="file-diff" aria-hidden="true"></i><h2 id="work-proposal-title">Saved proposal</h2></div><button class="dialog-close" type="button" data-close-dialog="work-proposal-dialog" aria-label="Close" title="Close"><i data-lucide="x" aria-hidden="true"></i></button></div>
     <div id="work-proposal-body" class="work-proposal-body" role="region" aria-label="Proposal review" tabindex="0">
       <div id="work-proposal-content" class="work-proposal-content"></div>
       <div id="work-proposal-feedback" class="proposal-review-feedback" hidden>
-        <p id="work-proposal-error" class="field-hint" role="status"></p>
-        <button id="reload-work-proposal" class="quiet-btn" type="button"><i data-lucide="refresh-cw" aria-hidden="true"></i><span>Reload proposal</span></button>
+        <p id="work-proposal-error" role="status"></p>
+        <button id="reload-work-proposal" class="quiet-btn" type="button"><i data-lucide="refresh-cw" aria-hidden="true"></i><span id="reload-work-proposal-label">Reload proposal</span></button>
+      </div>
+    </div>
+    <div id="work-proposal-decisions" class="dialog-footer" hidden>
+      <div class="dialog-actions">
+        <div class="dialog-actions-right">
+          <button id="deny-work-edit" class="danger-btn" type="button" title="Deny edit" aria-label="Deny edit" disabled><i data-lucide="x" aria-hidden="true"></i><span class="dialog-action-label">Deny edit</span><span class="dialog-action-short" aria-hidden="true">Deny</span></button>
+          <button id="approve-work-edit" class="primary-btn" type="button" title="Approve edit" aria-label="Approve edit" disabled><i data-lucide="check" aria-hidden="true"></i><span class="dialog-action-label">Approve edit</span><span class="dialog-action-short" aria-hidden="true">Approve</span></button>
+        </div>
       </div>
     </div>
   </dialog>

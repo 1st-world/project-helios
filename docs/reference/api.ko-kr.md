@@ -278,6 +278,8 @@ SSE의 `start`와 `done`은 `run_id`, `work_progress`는 단계와 도구 호출
 
 활동 페이지에서 승인한 파일 변경에 대응하는 쓰기 저널이 있으면 `steps[].write_result`를 반환합니다. 결과에는 `status`(`pending`, `applied`, `unchanged`, `conflicted`, `needs_recovery`), Workspace 상대 경로 `path`, `approval_revision`, `proposal_revision`, `checked_at`, 확인 가능한 사유 코드 `reason`과 `recovery_required`가 포함됩니다. 결과를 기록하기 전에는 `checked_at`이 `null`입니다. 쓰기 결과는 실행 전체의 상태와 별도로 Stop 이후에도 남으며 이후 복구 검사 결과를 반영합니다. 저장된 결과를 확인할 수 없으면 `write_result`에 `status: "unavailable"`만 포함합니다. 활동 응답에는 `Cache-Control: no-store`를 적용합니다.
 
+검토한 diff가 보존된 편집 단계는 `edit_review_available: true`를 반환합니다. 해당 단계의 근거 조회 응답은 저장된 경로, 시각, 결정, 리비전, 줄 수와 diff를 담은 `edit_review`를 포함합니다. diff는 결정한 정확한 호출에 연결되며 현재 파일이 바뀌어도 조회할 수 있습니다. 근거 조회 응답에는 `Cache-Control: no-store`를 적용합니다.
+
 ### Explore project 도구
 
 Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`, `helios_project_search_text`, `helios_project_read_file`을 등록하며 여러 함수 호출은 순서대로 직렬 실행해 같은 구간 안에서 모델 메시지, 함수 호출, 암호화 추론 상태, `call_id` 연결 결과를 재사용하고 중간 텍스트와 최종 답변을 분리합니다. 디렉터리에 `helios_project_read_file`을 호출하면 `file_required`를 반환하며 한도로 중단되면 `complete: false`와 세션 내 `next_cursor`를 반환합니다(반환 항목은 0개일 수 있음). `helios_project_search_filename`은 `match`(`exact` 또는 유니코드 정규화 및 대소문자 변환을 적용하는 `contains`)와 최대 7개의 `alternatives`를 지원합니다.
@@ -292,7 +294,7 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 ### 승인 대기 중인 편집 검토
 
-파일 변경이 승인을 기다리면 페이지로 나뉜 작업 이력의 `runs` 배열에 있는 해당 항목과 활동 조회의 `run` 객체에 `pending_change_review`가 포함됩니다. 이 필드는 `approval_revision`, `proposal_revision`, `approval_expires_at`을 담습니다. `GET /api/conversations/{conversation_id}/work-runs/{run_id}/change-review`는 두 리비전을 쿼리 매개변수로 받습니다. 정확한 대기 호출, 저장된 검토 자료의 체크섬, 원래 메시지와 Workspace 바인딩을 확인합니다.
+파일 변경이 승인을 기다리면 대화와 작업 이력 API가 반환하는 현재 `approval_run`에 `pending_change_review`가 포함됩니다. 페이지로 나뉜 작업 이력의 해당 항목과 활동 조회의 `run` 객체에도 같은 정보가 포함됩니다. 이 필드는 `approval_revision`, `proposal_revision`, `approval_expires_at`을 담습니다. 편집 메타데이터에는 원래 호출 인자가 포함되지 않습니다. `GET /api/conversations/{conversation_id}/work-runs/{run_id}/change-review`는 두 리비전을 쿼리 매개변수로 받아 정확한 대기 호출, 저장된 검토 자료의 체크섬, 원래 메시지와 Workspace 바인딩을 확인합니다.
 
 응답에는 `run_id`, 변경안 `revision`, `approval_revision`, `approval_expires_at`, `created_at`, `review_sha256`, `path`, `workspace_name`, `status: "waiting_approval"`, 줄 수와 저장된 변경안과 같은 형식의 `hunks`가 포함됩니다. HTTP `200`, `404`, `409` 응답에는 `Cache-Control: no-store` 헤더가 붙습니다. diff는 저장된 변경 내용을 보여 줍니다. 승인 결정과 현재 파일 검증은 쓰기 흐름에서 처리합니다.
 
