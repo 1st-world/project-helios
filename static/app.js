@@ -8,6 +8,7 @@ import { initializeSettings } from './settings.js';
 import { createUsage } from './usage.js';
 import { createWorkRuns } from './work-runs.js';
 import { createWorkProposalReview } from './work-proposal-review.js';
+import { createWorkWriteRecovery } from './work-write-recovery.js';
 import { createWorkToolSettings } from './work-tool-settings.js';
 import { createContextUsage } from './context-usage.js';
 
@@ -31,6 +32,7 @@ const exploration = createWorkRuns({
   getLimits: () => workToolSettings.limits(),
   getReadApproval: () => workToolSettings.readApproval(),
   proposalReview: createWorkProposalReview(),
+  writeRecovery: createWorkWriteRecovery(),
   onSelectionChange: () => contextUsage.refresh({ force: true }),
   onAction(action, context) {
     if (action === 'work-settings') return workToolSettings.open({ focusLimits: true });

@@ -239,6 +239,32 @@
     </div>
   </dialog>
 
+  <dialog id="work-write-recovery-dialog" class="settings-dialog work-write-recovery-dialog" aria-labelledby="work-write-recovery-title" aria-describedby="work-write-recovery-intro">
+    <div class="dialog-heading"><div><i data-lucide="history" aria-hidden="true"></i><h2 id="work-write-recovery-title">Write recovery</h2></div><button id="close-work-write-recovery" class="dialog-close" type="button" aria-label="Close" title="Close"><i data-lucide="x" aria-hidden="true"></i></button></div>
+    <span id="work-write-recovery-announcement" class="sr-only" role="status"></span>
+    <div id="work-write-recovery-body" class="write-recovery-body" role="region" aria-label="Write recovery details" tabindex="0">
+      <p id="work-write-recovery-intro" class="field-hint write-recovery-intro">Review an approved Workspace edit whose write was interrupted or could not be confirmed.</p>
+      <dl class="write-recovery-fields">
+        <dt>File</dt><dd><code id="work-write-recovery-path"></code></dd>
+        <dt>Write result</dt><dd id="work-write-recovery-result" aria-live="polite"></dd>
+        <dt id="work-write-recovery-checked-label" hidden>Last checked</dt><dd id="work-write-recovery-checked" hidden><time></time></dd>
+        <dt id="work-write-recovery-size-label" hidden>Current file size</dt><dd id="work-write-recovery-size" hidden></dd>
+      </dl>
+      <p id="work-write-recovery-detail" class="field-hint" hidden></p>
+    </div>
+    <div class="dialog-footer">
+      <p id="work-write-recovery-status" class="dialog-footer-status" role="status"></p>
+      <div class="dialog-actions">
+        <button id="reload-work-write-recovery" class="quiet" type="button" aria-label="Reload review" title="Reload review" hidden><i data-lucide="refresh-cw" aria-hidden="true"></i><span class="dialog-action-label">Reload review</span><span class="dialog-action-short" aria-hidden="true">Reload</span></button>
+        <div class="dialog-actions-right">
+          <button id="recheck-work-write" class="quiet" type="button" aria-label="Recheck write" title="Recheck write" hidden><i data-lucide="refresh-cw" aria-hidden="true"></i><span class="dialog-action-label">Recheck write</span><span class="dialog-action-short" aria-hidden="true">Recheck</span></button>
+          <button id="restore-work-write" class="primary-btn action-with-progress" type="button" aria-label="Restore original" title="Restore original" hidden><i data-lucide="undo-2" aria-hidden="true"></i><i data-lucide="loader-circle" aria-hidden="true"></i><span class="dialog-action-label">Restore original</span><span class="dialog-action-short" aria-hidden="true">Restore</span></button>
+          <button id="acknowledge-work-write" class="primary-btn action-with-progress" type="button" aria-label="Lift write restriction" title="Lift write restriction" hidden><i data-lucide="lock-open" aria-hidden="true"></i><i data-lucide="loader-circle" aria-hidden="true"></i><span class="dialog-action-label">Lift write restriction</span><span class="dialog-action-short" aria-hidden="true">Lift restriction</span></button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="workspace-dialog" class="settings-dialog workspace-modal workspace-manager" aria-labelledby="workspace-title">
     <div class="dialog-heading">
       <div><i data-lucide="folder"></i><h2 id="workspace-title">Workspace</h2></div>

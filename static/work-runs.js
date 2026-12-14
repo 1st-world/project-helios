@@ -8,7 +8,7 @@ import { modelCallMetadata, workRunMetadata } from './response-usage.js';
 import { createResponseFooter } from './response-footer.js';
 import { createResponseProgress, memoryWaitingLabel, workProgressLabel } from './response-progress.js';
 import { createReasoningSummary, renderReasoningText } from './reasoning-summary.js';
-import { describeWorkRun, workStepStatus, WORK_ACTION_LABELS } from './work-run-status.js';
+import { describeWorkRun, workStepStatus, writeRecoveryNeeded, writeResultLabel, WORK_ACTION_LABELS } from './work-run-status.js';
 
 const toolLabels = {
   helios_project_list_files: 'List files',
@@ -24,10 +24,6 @@ const toolIcons = {
   helios_project_read_file: 'file-text',
   helios_project_edit_file: 'pencil'
 };
-const writeResultLabels = new Map([
-  ['pending', 'Edit result pending'], ['applied', 'Edit applied'], ['unchanged', 'File unchanged'],
-  ['conflicted', 'Edit conflicted'], ['needs_recovery', 'Write recovery required'], ['unavailable', 'Edit result unavailable']
-]);
 const activeStates = new Set(['preparing', 'model', 'tools', 'ready']);
 const dormantStates = new Set(['paused', 'waiting_approval']);
 const mutatingActions = new Set(['approve-read', 'deny-read', 'resume-run', 'stop-run', 'prepare-request']);
@@ -57,7 +53,7 @@ function approvalFields(run, previous) {
   return { pending_approval, pending_change_review, action };
 }
 
-export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () => ({}), getReadApproval = () => 'automatic', proposalReview, onAction = () => {}, renderContent = render => render(), onPausedChange = () => {}, onApprovalChange = () => {}, onSelectionChange = () => {} }) {
+export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () => ({}), getReadApproval = () => 'automatic', proposalReview, writeRecovery, onAction = () => {}, renderContent = render => render(), onPausedChange = () => {}, onApprovalChange = () => {}, onSelectionChange = () => {} }) {
   const choice = $('#explore-project');
   const tools = $('#work-tools');
   const switches = new Map([...tools.querySelectorAll('input[data-work-tool]')].map(input => {
@@ -236,6 +232,28 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     const control = node('button', label, 'quiet-btn');
     control.type = 'button';
     control.onclick = action;
+    return control;
+  }
+
+  function workProcessButton(label, iconName, action) {
+    const control = button(null, async () => {
+      if (control.disabled) return;
+      setRefreshBusy(control, true);
+      try {
+        await action(control);
+      } finally {
+        setRefreshBusy(control, false);
+      }
+    });
+    control.classList.add('action-with-progress');
+    for (const name of [iconName, 'loader-circle']) {
+      const icon = node('i');
+      icon.dataset.lucide = name;
+      icon.setAttribute('aria-hidden', 'true');
+      control.append(icon);
+    }
+    control.append(node('span', label));
+    refreshIcons(control);
     return control;
   }
 
@@ -564,10 +582,18 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
         group.forEach((view, index) => {
           if (view.heading === focused) focusTarget = leader.heading;
           if (view.receipt) results.push(view.receipt);
-          if (!view.resultButton) return;
-          const label = grouped ? `Open saved result ${index + 1}` : 'Open saved result';
-          if (view.resultButton.textContent !== label) view.resultButton.textContent = label;
-          results.push(view.resultButton);
+          if (view.resultButton) {
+            const label = grouped ? `Open saved result ${index + 1}` : 'Open saved result';
+            const text = view.resultButton.querySelector('span');
+            if (text.textContent !== label) text.textContent = label;
+            results.push(view.resultButton);
+          }
+          if (view.recoveryButton) {
+            const label = grouped ? `Review recovery ${index + 1}` : 'Review recovery';
+            const text = view.recoveryButton.querySelector('span');
+            if (text.textContent !== label) text.textContent = label;
+            results.push(view.recoveryButton);
+          }
         });
         const focusOnResult = results.includes(focused);
         if (grouped && !leader.grouped) leader.stepController.finish(focusOnResult);
@@ -644,8 +670,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       updateStepBody(view);
     } else {
       const write = step.write_result;
-      const receipt = write?.status === 'needs_recovery' && write.recovery_required === false
-        ? 'Write restriction lifted' : writeResultLabels.get(write?.status);
+      const receipt = writeResultLabel(write);
       if (receipt) {
         view.receipt ||= node('p', null, 'field-hint');
         view.receipt.textContent = write.path ? `${receipt} · ${write.path}` : receipt;
@@ -655,12 +680,12 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       }
       const canOpen = (step.edit_review_available && proposalReview) || (step.result_available && !step.approval_outcome);
       if (canOpen && !view.resultButton) {
-        const open = button('Open saved result', () => {
+        const open = workProcessButton('Open saved result', 'file-text', control => {
           const current = card.stepData.get(key);
           if (current.edit_review_available && proposalReview) {
-            return proposalReview.openRecorded(conversationId, card.run.id, evidenceQuery(current), open);
+            return proposalReview.openRecorded(conversationId, card.run.id, evidenceQuery(current), control);
           }
-          return openEvidence(card.run.id, current, open);
+          return openEvidence(card.run.id, current, control);
         });
         open.setAttribute('aria-haspopup', 'dialog');
         view.resultButton = open;
@@ -668,6 +693,16 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       } else if (!canOpen) {
         view.resultButton?.remove();
         view.resultButton = null;
+      }
+      if (writeRecovery && writeRecoveryNeeded(write)) {
+        if (!view.recoveryButton) {
+          view.recoveryButton = workProcessButton('Review recovery', 'history', () => openWriteRecovery(card, key));
+          view.recoveryButton.setAttribute('aria-haspopup', 'dialog');
+          view.recoveryButton.setAttribute('aria-controls', 'work-write-recovery-dialog');
+        }
+      } else {
+        view.recoveryButton?.remove();
+        view.recoveryButton = null;
       }
     }
     view.signature = signature;
@@ -780,26 +815,46 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     return query;
   }
 
+  function openWriteRecovery(card, key) {
+    const id = conversationId;
+    const step = card.stepData.get(key);
+    const view = card.stepViews.get(key);
+    if (!id || !view?.recoveryButton?.isConnected || cards.get(card.run.id) !== card) return;
+    return writeRecovery.open({
+      conversationId: id, runId: card.run.id, query: evidenceQuery(step), result: step.write_result,
+      opener: view.recoveryButton,
+      fallbackFocus: () => {
+        if (view.resultButton?.isConnected) return view.resultButton;
+        return view.heading.isConnected ? view.heading : card.details.querySelector('summary');
+      },
+      onResult(result) {
+        const current = card.stepData.get(key);
+        if (conversationId !== id || cards.get(card.run.id) !== card || !current
+            || JSON.stringify(current.write_result) === JSON.stringify(result)) return;
+        card.activityRevision = (card.activityRevision || 0) + 1;
+        renderContent(() => {
+          updateStep(card, { ...current, write_result: result });
+          updateCard(card);
+        });
+      }
+    });
+  }
+
   async function openEvidence(runId, step, opener, reloading = false) {
+    if (reloading && evidenceReload.disabled) return;
     evidenceController?.abort();
     if (!reloading) clearEvidence();
     const controller = new AbortController();
     evidenceController = controller;
     evidenceOpener = opener;
     const target = $('#exploration-evidence-content');
-    if (!reloading) {
-      const loading = node('p', 'Loading saved result…');
-      setStatusIcon(loading, 'running');
-      target.replaceChildren(loading);
-      if (!evidence.open) evidence.showModal();
-      evidenceBody.scrollTop = 0;
-    }
     setRefreshBusy(evidenceReload, reloading);
     evidenceBody.setAttribute('aria-busy', 'true');
     const id = conversationId;
     try {
-      const result = await json(`${base(id)}/${encodeURIComponent(runId)}/evidence?${evidenceQuery(step)}`, controller.signal, 'Saved result');
-      if (controller !== evidenceController || !evidence.open || id !== conversationId) return;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+      const result = await json(`${base(id)}/${encodeURIComponent(runId)}/evidence?${evidenceQuery(step)}`, signal, 'Saved result');
+      if (controller !== evidenceController || id !== conversationId) return;
       if (reloading && [evidenceReload, document.body].includes(document.activeElement)) evidenceBody.focus();
       evidenceFeedback.hidden = true;
       renderExplorationEvidence(target, result, step.name);
@@ -808,7 +863,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
         evidenceDisclosures.push(createDisclosure(details, details.querySelector('.evidence-details-body')));
       }
     } catch (error) {
-      if (error.name !== 'AbortError' && controller === evidenceController && evidence.open) {
+      if (error.name !== 'AbortError' && controller === evidenceController && id === conversationId) {
         clearEvidence();
         evidenceFeedback.hidden = false;
         setStatusMessage(evidenceError, error.message, 'error');
@@ -818,15 +873,25 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       if (controller === evidenceController) {
         setRefreshBusy(evidenceReload, false);
         evidenceBody.setAttribute('aria-busy', 'false');
+        if (!evidence.open) {
+          if ($('dialog:modal')) {
+            clearEvidence();
+            evidenceController = null;
+            evidenceOpener = null;
+          } else {
+            evidence.showModal();
+            evidenceBody.scrollTop = 0;
+          }
+        }
       }
     }
   }
 
-  async function loadActivity(card, offset = 0) {
+  async function loadActivity(card, offset = 0, trigger = null) {
     if (card.loading) return;
     const renderPage = render => renderHistoryUpdate(render, offset > 0);
     card.loading = true;
-    const loading = offset > 0 || !card.stepViews.size ? node('p', 'Loading work process…') : null;
+    const loading = !trigger && (offset > 0 || !card.stepViews.size) ? node('p', 'Loading work process…') : null;
     if (loading) {
       setStatusIcon(loading, 'running');
       renderPage(() => {
@@ -868,7 +933,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
         if (data.next_offset == null) card.more?.remove();
         else if (replaceMore || card.more?.parentElement !== card.body) {
           card.more?.remove();
-          card.more = button('Show more steps', () => loadActivity(card, data.next_offset));
+          card.more = workProcessButton('Show more steps', 'list-plus', control => loadActivity(card, data.next_offset, control));
           card.body.append(card.more);
         }
       });
@@ -884,7 +949,8 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
           loading?.remove();
           card.more?.remove();
           card.error?.remove();
-          card.more = button(offset === 0 ? 'Reload steps' : 'Retry loading more steps', () => loadActivity(card, offset));
+          card.more = workProcessButton(offset === 0 ? 'Reload steps' : 'Retry loading more steps', 'refresh-cw',
+            control => loadActivity(card, offset, control));
           card.error = node('p', error.message);
           setStatusIcon(card.error, 'error');
           card.body.append(card.error, card.more);
@@ -1061,7 +1127,10 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     historyController = new AbortController();
     if (!sameConversation) {
       proposalReview?.selectConversation(id);
+      writeRecovery?.selectConversation(id);
       evidenceController?.abort();
+      evidenceController = null;
+      evidenceOpener = null;
       clearEvidence();
       if (evidence.open) evidence.close();
       cards.forEach(card => {
@@ -1087,7 +1156,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
         card.loadingNode?.remove();
         card.loading = false;
         if (card.loaded && card.nextOffset != null && card.more?.parentElement !== card.body) {
-          card.more = button('Show more steps', () => loadActivity(card, card.nextOffset));
+          card.more = workProcessButton('Show more steps', 'list-plus', control => loadActivity(card, card.nextOffset, control));
           card.body.append(card.more);
         }
       });

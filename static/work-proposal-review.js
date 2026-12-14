@@ -157,6 +157,7 @@ export function createWorkProposalReview() {
     active = { ...reviewRequest, controller, verified: false };
     const { conversationId, runId, revision, approvalRevision, resultQuery, onInvalid } = reviewRequest;
     const pending = approvalRevision !== undefined;
+    const deferOpen = Boolean(resultQuery && !reloading && !dialog.open);
     const label = pending ? 'Review edit' : resultQuery ? 'Saved edit' : 'Saved proposal';
     const item = pending ? 'edit review' : label.toLowerCase();
     setText(title, label);
@@ -168,11 +169,14 @@ export function createWorkProposalReview() {
     pathObserver.disconnect();
     if (!reloading) {
       feedback.hidden = true;
-      const loading = node('p', `Loading ${item}…`);
-      setStatusIcon(loading, 'running');
-      target.replaceChildren(loading);
-      if (!dialog.open) dialog.showModal();
-      body.scrollTop = 0;
+      if (deferOpen) target.replaceChildren();
+      else {
+        const loading = node('p', `Loading ${item}…`);
+        setStatusIcon(loading, 'running');
+        target.replaceChildren(loading);
+        if (!dialog.open) dialog.showModal();
+        body.scrollTop = 0;
+      }
     }
     setRefreshBusy(reload, reloading);
     body.setAttribute('aria-busy', 'true');
@@ -181,8 +185,10 @@ export function createWorkProposalReview() {
       : pending ? `${base}/change-review?approval_revision=${approvalRevision}&proposal_revision=${revision}`
         : `${base}/proposal?revision=${revision}`;
     let failure = `Could not load the ${item}.`;
+    let path;
     try {
-      const response = await fetch(url, { signal: controller.signal });
+      const signal = deferOpen ? AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]) : controller.signal;
+      const response = await fetch(url, { signal });
       if (!response.ok) {
         if (pending && [404, 409].includes(response.status)) {
           failure = 'This edit review is no longer available. Close it to see the current work status.';
@@ -194,7 +200,7 @@ export function createWorkProposalReview() {
       failure = `The ${item} could not be verified.`;
       const data = await response.json();
       const review = resultQuery ? data.edit_review : data;
-      if (active?.controller !== controller || !dialog.open) return;
+      if (active?.controller !== controller || (!deferOpen && !dialog.open)) return;
       if (review?.run_id !== runId || typeof review.path !== 'string'
         || (!resultQuery && review.revision !== revision)
         || (resultQuery && (review.status !== 'recorded' || !['approve', 'deny'].includes(review.decision)))
@@ -204,14 +210,12 @@ export function createWorkProposalReview() {
       }
       target.replaceChildren(...renderProposal(review));
       feedback.hidden = true;
-      const path = target.querySelector('.proposal-review-path');
-      fitProposalPath(path);
-      pathObserver.observe(path);
+      path = target.querySelector('.proposal-review-path');
       active.verified = pending;
       approve.disabled = deny.disabled = !pending;
       if (reloading && [reload, document.body].includes(document.activeElement)) close.focus();
     } catch {
-      if (active?.controller !== controller || !dialog.open) return;
+      if (active?.controller !== controller || (!deferOpen && !dialog.open)) return;
       target.replaceChildren();
       feedback.hidden = false;
       setStatusMessage(error, failure, 'error');
@@ -219,6 +223,19 @@ export function createWorkProposalReview() {
       if (active?.controller === controller) {
         setRefreshBusy(reload, false);
         body.setAttribute('aria-busy', 'false');
+        if (deferOpen) {
+          if ($('dialog:modal')) {
+            target.replaceChildren();
+            active = null;
+          } else {
+            dialog.showModal();
+            body.scrollTop = 0;
+          }
+        }
+        if (path && dialog.open) {
+          fitProposalPath(path);
+          pathObserver.observe(path);
+        }
       }
     }
   }

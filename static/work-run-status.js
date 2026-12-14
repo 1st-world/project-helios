@@ -5,6 +5,20 @@ import { formatTimestamp } from './timezone.js';
 import { nameInText } from './ui.js';
 
 const activeStates = new Set(['preparing', 'model', 'tools', 'ready']);
+const writeResultLabels = new Map([
+  ['pending', 'Edit result pending'], ['applied', 'Edit applied'], ['unchanged', 'File unchanged'],
+  ['conflicted', 'Edit conflicted'], ['needs_recovery', 'Write recovery required'], ['unavailable', 'Edit result unavailable']
+]);
+
+export function writeResultLabel(result) {
+  return result?.status === 'needs_recovery' && result.recovery_required === false
+    ? 'Write restriction lifted' : writeResultLabels.get(result?.status);
+}
+
+export function writeRecoveryNeeded(result) {
+  return result?.status === 'pending' || result?.recovery_required === true;
+}
+
 const goalOutcomes = {
   exploration_call_limit: ['Model call limit reached', 'The model call limit was reached before a final answer was saved. The limit includes the final answer call.'],
   exploration_time_target: ['Time target reached', 'Work stopped between steps after reaching the active time target. Paused time is excluded. An in-flight call was allowed to finish. No final answer was saved.'],
@@ -77,7 +91,7 @@ export function describeWorkRun(run = {}) {
   if (code === 'approval_action_changed') return state('Approval target changed', 'warning',
     'The reviewed action changed before it could run. Saved activity and usage are still available.', ['prepare-request']);
   if (code === 'project_write_needs_recovery') return state('Edit result unconfirmed', 'warning',
-    'Helios stopped after it could not confirm the edit. Review the recorded result in Work process.');
+    'Helios stopped because it could not confirm an approved Workspace write. Expand Edit file in Work process to see the result and any recovery options.');
   if (run.status === 'unavailable' || !['failed', 'stopped', 'cancelled', 'interrupted'].includes(run.status)) {
     return state('Saved state unavailable', 'warning', 'The saved outcome could not be confirmed. Review recorded usage before starting another request.', ['usage']);
   }

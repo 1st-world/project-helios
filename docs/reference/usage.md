@@ -188,6 +188,18 @@ Runs with actual tool activity show **Work process** above the model answer or *
 - **Non-adopted runs and App work result**: Unadopted runs and failed regenerations appear independently with verified original questions, while older unlinked records move under **Other runs**. Attempts without a final answer show **App work result** (never stored as an assistant message or replayed to the model), distinguishing call limits, time or cost targets, missing cost records, input checks, cancellation (**Stopping** until cleanup finishes), app interruption, local tool startup/timeout errors, and Provider errors. Follow-up actions include **Review limits & targets** and **Prepare new request**, which copies a verified question into the composer with **Explore project** enabled without auto-sending.
 - **Footers and history retention**: Completed tool-assisted answers and **App work result** rows use the shared response footer showing call counts, combined tokens, active run time (excluding paused time), estimated cost, and **Details** (missing usage stays unknown rather than `0`, governed by the usage display settings). Reopening a conversation restores its runs and pages; deleting a conversation hides its UI/API activity while preserving original run storage and the separate usage ledger.
 
+### Recovering a Workspace write
+
+An approved Workspace edit can be interrupted before Helios can confirm what was written. For example, the app may close after moving the original, or another program may create a file at the same path before Helios places the replacement. Helios rechecks unfinished writes at startup.
+
+When the result is still pending or requires recovery, open **Work process → Edit file → Review recovery**. The available actions depend on what Helios can verify.
+
+- **Recheck write** checks the files again and updates the recorded outcome.
+- **Restore original** returns the verified original when its path is vacant. If another file occupies the path, both files are kept.
+- **Lift write restriction** is available for eligible attempts with no retained recovery files. Check the current file in the Workspace before confirming. This keeps the current file and allows future writes to its path.
+
+Reversing a confirmed edit is a separate, planned undo action.
+
 ## Storage
 
 ### Storage usage
