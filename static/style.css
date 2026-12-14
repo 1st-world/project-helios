@@ -2902,34 +2902,28 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
   padding: 16px;
   border-top: 1px solid var(--border);
 }
-.work-tools-settings .work-tools-settings-content > p {
-  margin: 0 0 12px;
-}
-.work-tools-settings .work-tools-settings-content > p:last-child {
-  margin-bottom: 0;
-}
 .work-tools-settings fieldset {
   min-width: 0;
   margin: 0;
   padding: 0;
   border: 0;
 }
-.work-tools-settings .work-tools-run-guidance {
+.work-tools-settings .work-tools-settings-guidance {
   display: flex;
   flex-direction: column;
   padding: 12px 16px;
   gap: 8px;
   border-top: 1px solid var(--border);
 }
-.work-tools-settings .work-tools-run-guidance p {
+.work-tools-settings .work-tools-settings-guidance p {
   margin: 0;
 }
 .work-tools-settings .work-tools-setting {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 180px;
   align-items: center;
-  padding: 12px 0;
-  gap: 0 12px;
+  padding: 16px 0;
+  gap: 0 20px;
 }
 .work-tools-settings .work-tools-setting:first-child {
   padding-top: 0;
@@ -2943,10 +2937,15 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
 .work-tools-settings .work-tools-setting-copy {
   display: grid;
   min-width: 0;
-  gap: 6px;
+  gap: 5px;
 }
-.work-tools-settings .work-tools-setting label {
+.work-tools-settings .work-tools-setting-copy .work-tools-setting-label {
+  display: block;
   margin: 0;
+  color: var(--text-sub);
+  font-weight: var(--font-weight-label);
+  font-size: var(--font-size-label);
+  line-height: var(--line-height-compact);
 }
 .work-tools-settings .work-tools-setting small {
   color: var(--text-muted);
@@ -2956,7 +2955,6 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
 }
 .work-tools-settings .work-tools-setting :is(input, select) {
   min-width: 0;
-  line-height: var(--line-height-input);
 }
 .work-tools-settings .work-tools-setting :is(input, select):disabled {
   color: var(--text-muted);
@@ -2971,7 +2969,7 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
   margin-top: 6px;
 }
 .work-tools-settings .work-tools-workspace {
-  margin: 0 0 12px;
+  margin: 0;
 }
 .work-tools-settings .work-tools-workspace dt {
   margin-bottom: 4px;
@@ -4200,6 +4198,7 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"] {
 
 /* Include padding and borders explicitly because native select line boxes differ from text inputs. */
 .preferences-dialog input:not([type="checkbox"]):not([type="hidden"]):not(#azure-long-threshold),
+.work-tools-settings .work-tools-setting input,
 .settings-dialog select,
 .settings-dialog input[type="date"],
 .storage-recovery-dialog .storage-recovery-field input {

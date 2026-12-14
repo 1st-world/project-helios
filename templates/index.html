@@ -166,21 +166,23 @@
           <div class="work-tools-settings-heading"><div class="dialog-section-title"><h3 id="work-tools-run-title">Run limits &amp; targets</h3><button class="help-popover-trigger" type="button" popovertarget="work-tools-help-limits" aria-controls="work-tools-help-limits" aria-expanded="false" aria-label="About run limits and targets" title="About run limits and targets"><i data-lucide="info" aria-hidden="true"></i></button></div></div>
           <div class="work-tools-settings-content">
             <fieldset id="work-tools-run-fields" aria-labelledby="work-tools-run-title">
-              <div class="work-tools-setting" data-field-row><div class="work-tools-setting-copy"><label for="work-tools-call-limit">Model call limit</label><small id="work-tools-call-hint">Includes the final answer call. The limit can be reached before an answer is produced.</small></div><div class="field-control" data-field-control><input id="work-tools-call-limit" type="number" min="1" step="1" placeholder="No limit" aria-describedby="work-tools-call-hint"></div></div>
-              <div class="work-tools-setting" data-field-row><div class="work-tools-setting-copy"><label for="work-tools-time-target">Active time target (seconds)</label><small id="work-tools-time-hint">Checked between steps. Paused time is excluded. An in-flight call is allowed to finish and can exceed the target.</small></div><div class="field-control" data-field-control><input id="work-tools-time-target" type="number" min="0" step="any" placeholder="No target" aria-describedby="work-tools-time-hint"></div></div>
-              <div class="work-tools-setting" data-field-row><div class="work-tools-setting-copy"><label for="work-tools-cost-target">Estimated cost target (USD)</label><small id="work-tools-cost-hint">Checked between steps using recorded estimates. This is not a billing cap; incomplete cost records stop further calls.</small></div><div class="field-control" data-field-control><input id="work-tools-cost-target" type="number" min="0" step="any" placeholder="No target" aria-describedby="work-tools-cost-hint"></div></div>
+              <div class="work-tools-setting" data-field-row><div class="work-tools-setting-copy"><span id="work-tools-call-limit-label" class="work-tools-setting-label">Model call limit</span><small id="work-tools-call-hint">Includes the final answer call. The limit can be reached before an answer is produced.</small></div><div class="field-control" data-field-control><input id="work-tools-call-limit" type="number" min="1" step="1" placeholder="No limit" aria-labelledby="work-tools-call-limit-label" aria-describedby="work-tools-call-hint"></div></div>
+              <div class="work-tools-setting" data-field-row><div class="work-tools-setting-copy"><span id="work-tools-time-target-label" class="work-tools-setting-label">Active time target (seconds)</span><small id="work-tools-time-hint">Checked between steps. Paused time is excluded. An in-flight call is allowed to finish and can exceed the target.</small></div><div class="field-control" data-field-control><input id="work-tools-time-target" type="number" min="0" step="any" placeholder="No target" aria-labelledby="work-tools-time-target-label" aria-describedby="work-tools-time-hint"></div></div>
+              <div class="work-tools-setting" data-field-row><div class="work-tools-setting-copy"><span id="work-tools-cost-target-label" class="work-tools-setting-label">Estimated cost target (USD)</span><small id="work-tools-cost-hint">Checked between steps using recorded estimates. This is not a billing cap; incomplete cost records stop further calls.</small></div><div class="field-control" data-field-control><input id="work-tools-cost-target" type="number" min="0" step="any" placeholder="No target" aria-labelledby="work-tools-cost-target-label" aria-describedby="work-tools-cost-hint"></div></div>
             </fieldset>
           </div>
-          <div class="work-tools-run-guidance">
+          <div class="work-tools-settings-guidance">
             <p class="field-hint">Applies to Explore project. Repeated paid model calls are possible. Memory-summary calls use separate settings and are excluded from these limits and targets.</p>
           </div>
         </section>
         <section class="work-tools-settings-group" aria-labelledby="work-tools-scope-title">
           <div class="work-tools-settings-heading"><div class="dialog-section-title"><h3 id="work-tools-scope-title">Explore project</h3><button class="help-popover-trigger" type="button" popovertarget="work-tools-help-explore" aria-controls="work-tools-help-explore" aria-expanded="false" aria-label="About Explore project" title="About Explore project"><i data-lucide="info" aria-hidden="true"></i></button></div></div>
           <div class="work-tools-settings-content">
+            <div class="work-tools-setting"><div class="work-tools-setting-copy"><span id="work-tools-read-approval-label" class="work-tools-setting-label">Read approval</span><small id="work-tools-read-approval-hint">Applies when Explore project starts a new run.</small></div><div class="field-control"><select id="work-tools-read-approval" aria-labelledby="work-tools-read-approval-label" aria-describedby="work-tools-read-approval-hint"><option value="automatic">Automatic</option><option value="ask">Ask before each read</option></select></div></div>
+          </div>
+          <div class="work-tools-settings-guidance">
             <dl class="work-tools-workspace"><div><dt>Workspace</dt><dd id="work-tools-workspace"></dd></div></dl>
             <p class="field-hint">Read-only access to allowed Workspace files. Selected content is sent to your model provider.</p>
-            <div class="work-tools-setting"><div class="work-tools-setting-copy"><label for="work-tools-read-approval">Read approval</label><small id="work-tools-read-approval-hint">Applies when Explore project starts a new run.</small></div><div class="field-control"><select id="work-tools-read-approval" aria-describedby="work-tools-read-approval-hint"><option value="automatic">Automatic</option><option value="ask">Ask before each read</option></select></div></div>
           </div>
         </section>
       </div>
@@ -189,7 +191,7 @@
         <div class="dialog-actions">
           <div class="dialog-actions-right">
             <button class="quiet" type="button" data-close-dialog="work-tools-settings-dialog" aria-label="Cancel" title="Cancel"><i data-lucide="x" aria-hidden="true"></i><span class="dialog-action-label">Cancel</span></button>
-            <button id="apply-work-tools-settings" class="primary-btn" type="submit" aria-label="Apply Work tools settings" title="Apply Work tools settings"><i data-lucide="check" aria-hidden="true"></i><span class="dialog-action-label">Apply</span></button>
+            <button id="apply-work-tools-settings" class="primary-btn" type="submit" aria-label="Apply Work tools settings" title="Apply Work tools settings" disabled><i data-lucide="check" aria-hidden="true"></i><span class="dialog-action-label">Apply</span></button>
           </div>
         </div>
       </div>

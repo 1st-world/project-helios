@@ -75,8 +75,11 @@ export function createProfiles({ isGenerating, onModelContextChange = () => {}, 
   }
 
   function snapshotProfileForm() {
-    return JSON.stringify([...$('#azure-settings-form').querySelectorAll('input, select')]
-      .map((input) => [input.id, input.value, input.validity.badInput]));
+    const controls = [...form.querySelectorAll('input, select')];
+    return JSON.stringify(controls.map(input => {
+      const value = input.type === 'number' && input.value !== '' ? input.valueAsNumber : input.value;
+      return [input.id, value, input.validity.badInput];
+    }));
   }
 
   function hasUnsavedChanges() {
