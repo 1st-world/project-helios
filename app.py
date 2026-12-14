@@ -94,8 +94,11 @@ from services.local_work import check_local_cancelled, run_local
 from services.model_context import reply_input_capacity
 from services.prompt_builder import PromptBuilder
 from services.project_write import (
-    publish_claimed_project_edit, reconcile_interrupted_project_writes, verify_project_write_baseline,
+    acknowledge_project_write_recovery, cleanup_project_write_artifacts, publish_claimed_project_edit,
+    recheck_project_write, reconcile_interrupted_project_writes, restore_interrupted_project_write,
+    review_project_write_recovery, verify_project_write_baseline,
 )
+from services.project_write_journal import ProjectWriteAttempt
 from services.project_access import ProjectReadError
 from services.project_exploration import (
     RESUMED_INSTRUCTIONS, ExplorationError,
@@ -322,15 +325,15 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
                     runtime.conversation_workspaces.restore_drafts(maintenance.take_drafts())
                 application.state.runtime = runtime
 
-                def workspace_for_write_recovery(conversation_id):
-                    """Use the conversation's saved Workspace access for recovery reads."""
-                    conversation = runtime.conversation_manager.get(conversation_id)
-                    return runtime.conversation_workspaces.for_conversation(conversation) if conversation else None
+                async def recover_project_writes_on_startup() -> None:
+                    """Serialize startup reconciliation with explicit recovery decisions."""
+                    async with runtime.project_write_recovery_lock:
+                        await reconcile_interrupted_project_writes(
+                            runtime.work_run_store.write_journal, write_recovery_workspace, project_protected_paths(),
+                        )
 
                 with bind_runtime(runtime):
-                    write_recovery = asyncio.create_task(reconcile_interrupted_project_writes(
-                        runtime.work_run_store.write_journal, workspace_for_write_recovery, project_protected_paths(),
-                    ))
+                    write_recovery = asyncio.create_task(recover_project_writes_on_startup())
                 cleanup = asyncio.create_task(runtime.attachment_cleanup.run())
                 expiry = asyncio.create_task(runtime.expire_paused_runs())
                 logger.info("Helios started")
@@ -746,6 +749,15 @@ class WorkRunApprovalRequest(WorkRunControlRequest):
     expected_proposal_revision: int | None = Field(default=None, gt=0, lt=2 ** 63, strict=True)
     decision: Literal["approve", "deny"]
     report_input_context: bool = Field(default=False, strict=True)
+
+
+class ProjectWriteRecoveryRequest(BaseModel):
+    """Name an available recovery action from the exact reviewed write state."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["recheck", "restore", "acknowledge"]
+    expected_revision: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class AttachmentSelectionRequest(ContextRequestOptions):
@@ -2270,6 +2282,96 @@ async def work_evidence(
     except WorkContextUnavailableError as exc:
         raise HTTPException(status_code=404, detail=str(exc), headers=headers) from exc
     return JSONResponse(result, headers=headers)
+
+
+def require_write_recovery_attempt(
+    conversation_id: str, run_id: str, segment_id: str, response_id: str, call_id: str, headers: dict[str, str],
+) -> ProjectWriteAttempt:
+    """Require the saved conversation and exact approved edit that owns the attempt."""
+    run = require_work_run(conversation_id, run_id, error_headers=headers)
+    attempt = current_runtime().work_run_store.write_attempt(run, segment_id, response_id, call_id)
+    if attempt is None:
+        raise HTTPException(status_code=404, detail="Workspace write attempt not found.", headers=headers)
+    return attempt
+
+
+def write_recovery_workspace(conversation_id: str) -> WorkspaceService | None:
+    """Resolve the saved conversation and its current Workspace access."""
+    runtime = current_runtime()
+    conversation = runtime.conversation_manager.get(conversation_id)
+    return runtime.conversation_workspaces.for_conversation(conversation) if conversation is not None else None
+
+
+@router.get("/api/conversations/{conversation_id}/work-runs/{run_id}/write-recovery")
+async def get_write_recovery(
+    conversation_id: str, run_id: str, request: Request,
+    segment_id: Annotated[str, Query(min_length=1)], response_id: Annotated[str, Query(min_length=1)],
+    call_id: Annotated[str, Query(min_length=1)],
+):
+    """Review the current recovery choices without recording a decision."""
+    headers = {"Cache-Control": "no-store"}
+    try:
+        attempt = require_write_recovery_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers)
+        review = await until_disconnect(
+            request, review_project_write_recovery, current_runtime().work_run_store.write_journal,
+            attempt, lambda: write_recovery_workspace(conversation_id), project_protected_paths(),
+        )
+        if require_write_recovery_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers) != attempt:
+            raise ProjectProposalError("project_write_recovery_changed")
+    except (ProjectProposalError, ProjectReadError) as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": exc.code, "message": "The Workspace write could not be reviewed. Reload its saved result.",
+        }, headers=headers) from None
+    return JSONResponse(review.public_result(), headers=headers)
+
+
+@router.post("/api/conversations/{conversation_id}/work-runs/{run_id}/write-recovery")
+async def decide_write_recovery(
+    conversation_id: str, run_id: str, payload: ProjectWriteRecoveryRequest,
+    segment_id: Annotated[str, Query(min_length=1)], response_id: Annotated[str, Query(min_length=1)],
+    call_id: Annotated[str, Query(min_length=1)],
+):
+    """Revalidate the reviewed state before acting on a saved Workspace write."""
+    headers = {"Cache-Control": "no-store"}
+    runtime = current_runtime()
+    journal = runtime.work_run_store.write_journal
+
+    def workspace_for() -> WorkspaceService | None:
+        """Resolve only the conversation's current Workspace."""
+        return write_recovery_workspace(conversation_id)
+
+    try:
+        async with runtime.project_write_recovery_lock:
+            attempt = require_write_recovery_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers)
+            workspace = workspace_for()
+            if workspace is not None:
+                require_workspace_idle(workspace)
+            operation = runtime.context_recovery.begin(conversation_id)
+            try:
+                if workspace is not None:
+                    operation.release_workspace = claim_workspace(workspace)
+                protected = project_protected_paths()
+                review = await review_project_write_recovery(journal, attempt, workspace_for, protected)
+                if review.revision != payload.expected_revision or payload.action not in review.actions:
+                    raise ProjectProposalError("project_write_recovery_changed")
+                if payload.action == "restore":
+                    result = await restore_interrupted_project_write(journal, attempt, workspace_for, protected)
+                elif payload.action == "acknowledge":
+                    if review.target is None:
+                        raise ProjectProposalError("project_write_recovery_changed")
+                    result = await acknowledge_project_write_recovery(journal, attempt, review.target, workspace_for, protected)
+                else:
+                    result = await recheck_project_write(journal, attempt, workspace_for, protected)
+                    result = await cleanup_project_write_artifacts(journal, result, workspace_for, protected)
+            finally:
+                operation.close()
+    except (ProjectProposalError, ProjectReadError, RecoveryError) as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": exc.code, "message": "The recovery action could not be completed. Reload the review before trying again.",
+        }, headers=headers) from None
+    except HTTPException as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=headers) from None
+    return JSONResponse({"result": result.public_result()}, headers=headers)
 
 
 @router.get("/api/conversations/{conversation_id}/work-runs/{run_id}/proposal")

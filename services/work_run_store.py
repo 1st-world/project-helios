@@ -2372,7 +2372,11 @@ class WorkRunStore:
                 if code in {APPROVAL_DENIED, SKIPPED_AFTER_DENIAL}:
                     approval_outcome = code
                 if approval is not None:
-                    write_result = self._activity_write_result(run, segment_id, response_id, call_id, name, approval)
+                    try:
+                        attempt = self._activity_write_attempt(run, segment_id, response_id, call_id, name, approval)
+                        write_result = attempt.public_result() if attempt is not None else None
+                    except ProjectProposalError:
+                        write_result = {"status": "unavailable"}
             steps.append({
                 "kind": kind, "call_id": call_id, "status": status,
                 "response_id": response_id, "segment_id": segment_id,
@@ -2394,10 +2398,24 @@ class WorkRunStore:
             "next_offset": offset + limit if len(rows) > limit else None,
         }
 
-    def _activity_write_result(
+    def write_attempt(self, run: dict, segment_id: str, response_id: str, call_id: str) -> ProjectWriteAttempt | None:
+        """Resolve a recovery request through its exact historical approval step."""
+        row = self.connection.execute(
+            "SELECT json_extract(data, '$.name'), "
+            "json_object('approval', json_extract(data, '$.approval'), 'arguments', json_extract(data, '$.arguments')) "
+            "FROM tool_steps WHERE run_id=? AND segment_id=? AND response_id=? AND call_id=? "
+            "AND CASE WHEN json_valid(data) THEN json_extract(data, '$.approval.decision')='approve' "
+            "AND json_type(data, '$.approval.change_review') IS NOT NULL ELSE 0 END",
+            (run["id"], segment_id, response_id, call_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._activity_write_attempt(run, segment_id, response_id, call_id, *row)
+
+    def _activity_write_attempt(
         self, run: dict, segment_id: str, response_id: str, call_id: str, name: str, raw_claim: str,
-    ) -> dict | None:
-        """Join a verified historical write receipt to the exact approved step on this page."""
+    ) -> ProjectWriteAttempt | None:
+        """Bind a verified journal receipt to the exact historical approval."""
         try:
             claim = decode_storage_json(raw_claim)
             approval = claim["approval"]
@@ -2422,8 +2440,8 @@ class WorkRunStore:
                     or approval["fingerprint"] != intent.fingerprint({"name": name, "arguments": claim["arguments"]})):
                 raise ValueError("The write receipt does not match the historical approval.")
         except (KeyError, TypeError, ValueError, RecursionError):
-            return {"status": "unavailable"}
-        return attempt.public_result()
+            raise ProjectProposalError("project_write_recovery_unavailable") from None
+        return attempt
 
     def _call_intermediate_text(self, run_id: str, call_id: str) -> str:
         """Project public progress messages without loading opaque output or final answers."""

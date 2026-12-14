@@ -106,6 +106,7 @@ class AppRuntime:
         self.work_run_store.on_attachments_released = self.attachment_cleanup.notify
         self.workspace_operations: dict[object, str] = {}
         self.storage_check_lock = asyncio.Lock()
+        self.project_write_recovery_lock = asyncio.Lock()
         self.storage_usage_lock = asyncio.Lock()
         self.tokenizer_install_lock = asyncio.Lock()
         self.tokenizer_remove_lock = asyncio.Lock()

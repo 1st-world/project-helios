@@ -306,6 +306,14 @@ The approval continuation streams `work_progress` with `phase: "tool_completed"`
 
 A post-edit evidence conflict reports `evidence_issue: "workspace_changed_after_write"` in the SSE error and the saved `run.failure`. If the conflict is found while preparing Resume or its context estimate, HTTP `409` includes the same field and the run stays paused. The activity API identifies the edit step as `helios_project_edit_file`.
 
+### Workspace write recovery
+
+Write recovery resolves an interrupted or unverified write attempt. It can verify the recorded outcome, restore an original that was parked during an interrupted replacement, or release the restriction on future writes when the current file can be verified.
+
+`GET /api/conversations/{conversation_id}/work-runs/{run_id}/write-recovery` reviews one saved write attempt. Both methods require `segment_id`, `response_id`, and `call_id` as query parameters. The response includes the recorded `result`, available `actions`, an opaque review `revision`, and two nullable fields. `current_file_bytes` is set when the current file can be acknowledged. `observed_reason` describes the preview check for a parked original. The preview leaves the attempt and file unchanged. An active writer or a resolved attempt has no available actions.
+
+`POST` to the same route with `action` and `expected_revision`. `recheck` inspects and records the outcome. `restore` requires a verified parked original and a vacant destination. `acknowledge` releases the restriction for an eligible attempt without private artifacts after verifying the same reviewed file. The response returns the updated `result`. A missing owned attempt returns HTTP `404`. A changed review or unavailable action returns HTTP `409`. Both methods use `Cache-Control: no-store` for successful responses and these conflicts.
+
 ## Storage maintenance and diagnostics API
 
 Access rules and shared removal behavior apply across these routes unless noted otherwise:

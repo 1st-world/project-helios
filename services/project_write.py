@@ -1,11 +1,13 @@
 """Prepare approved edits, publish them on supported NTFS volumes, and reconcile interrupted writes."""
 
+import json
 import logging
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -195,6 +197,70 @@ async def cleanup_project_write_artifacts(
     except (OSError, ProjectReadError, ProjectProposalError, sqlite3.Error):
         logger.warning("Workspace write artifacts remain pending cleanup.")
     return attempt
+
+
+@dataclass(frozen=True)
+class ProjectWriteRecoveryReview:
+    """Hold the exact locally observed inputs for a recovery decision."""
+
+    attempt: ProjectWriteAttempt = field(repr=False)
+    actions: tuple[str, ...]
+    revision: str
+    target: ProjectTargetRevision | None = field(default=None, repr=False)
+    target_bytes: int | None = None
+    observed_reason: str | None = None
+
+    def public_result(self) -> dict:
+        """Expose actions and the review revision without revealing private file identities."""
+        return {
+            "result": self.attempt.public_result(), "actions": list(self.actions), "revision": self.revision,
+            "current_file_bytes": self.target_bytes, "observed_reason": self.observed_reason,
+        }
+
+
+async def review_project_write_recovery(
+    journal: ProjectWriteJournal, attempt: ProjectWriteAttempt, workspace_for: Callable[[], WorkspaceService | None],
+    protected: list[Path],
+) -> ProjectWriteRecoveryReview:
+    """Inspect available recovery choices without settling or changing the target."""
+    workspace = workspace_for()
+    binding = ConversationWorkspaces.binding(workspace) if workspace is not None else None
+    actions = []
+    target = None
+    target_bytes = None
+    observed_reason = None
+    if attempt.status in {"pending", "needs_recovery"} and attempt.acknowledged_at is None and not journal.has_live_run(attempt):
+        actions.append("recheck")
+        if attempt.status == "needs_recovery" and binding is not None and binding.root == attempt.base.workspace[0]:
+            with _checked_workspace_snapshot(workspace_for) as snapshot:
+                if attempt.artifact_id is not None:
+                    observed = await run_local(inspect_project_write, attempt, snapshot, protected)
+                    observed_reason = observed[1]
+                    if observed == ("needs_recovery", "original_parked"):
+                        actions.append("restore")
+                else:
+                    def read_target():
+                        """Read the current entry under the selected Workspace policy."""
+                        return ProjectTargetReader(snapshot, attempt.base.path, protected).read()
+
+                    try:
+                        current = await run_local(read_target)
+                        journal.require_recovery_acknowledgement(attempt, current.revision)
+                    except (OSError, ProjectReadError, ProjectProposalError):
+                        pass
+                    else:
+                        actions.append("acknowledge")
+                        target, target_bytes = current.revision, len(current.data)
+    if journal.get(attempt.id) != attempt:
+        raise ProjectProposalError("project_write_recovery_changed")
+    revision = sha256(json.dumps(
+        [asdict(attempt), binding.model_dump() if binding else None, actions, observed_reason,
+         target.reference if target else None],
+        ensure_ascii=False, sort_keys=True,
+    ).encode("utf-8")).hexdigest()
+    return ProjectWriteRecoveryReview(
+        attempt, tuple(actions), revision, target=target, target_bytes=target_bytes, observed_reason=observed_reason,
+    )
 
 
 async def restore_interrupted_project_write(

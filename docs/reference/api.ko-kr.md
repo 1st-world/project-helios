@@ -306,6 +306,14 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 편집 적용 후 근거 충돌이 발생하면 SSE 오류와 저장된 `run.failure`에 `evidence_issue: "workspace_changed_after_write"`가 포함됩니다. 재개 또는 재개 컨텍스트 추정을 준비하다 같은 충돌을 발견하면 HTTP `409`에 해당 필드를 포함하고 일시 중지 상태를 유지합니다. 활동 조회 API는 편집 단계 이름을 `helios_project_edit_file`로 반환합니다.
 
+### Workspace 쓰기 복구
+
+쓰기 복구는 쓰기가 중단됐거나 적용 결과를 확인할 수 없는 시도를 처리합니다. 기록된 결과를 다시 확인하거나, 교체가 중단될 때 보관한 원본을 복원하거나, 현재 파일을 검증한 뒤 이후 쓰기에 대한 제한을 해제할 수 있습니다.
+
+`GET /api/conversations/{conversation_id}/work-runs/{run_id}/write-recovery`는 저장된 쓰기 시도 한 건을 검토합니다. 두 메서드 모두 `segment_id`, `response_id`, `call_id`를 쿼리 매개변수로 받습니다. 응답에는 기록된 `result`, 가능한 `actions`, 불투명한 검토 리비전 `revision`과 `null`일 수 있는 두 필드가 포함됩니다. `current_file_bytes`는 현재 파일을 확인해 쓰기 제한을 해제할 수 있을 때 제공됩니다. `observed_reason`은 보관 원본의 미리 보기 검사 사유를 담습니다. 미리 보기는 파일과 시도의 상태를 유지합니다. 쓰기가 진행 중이거나 시도가 종결되었으면 선택할 수 있는 동작이 없습니다.
+
+같은 경로의 `POST`는 `action`과 `expected_revision`을 받습니다. `recheck`는 상태를 다시 검사해 판정을 기록합니다. `restore`는 보관한 원본을 검증하고 대상 이름이 비어 있을 때 복원합니다. `acknowledge`는 비공개 복구 파일이 없는 시도에서 검토 당시와 같은 파일인지 확인한 뒤 쓰기 제한을 해제합니다. 응답은 갱신된 `result`를 반환합니다. 대화에 해당하는 시도가 없으면 HTTP `404`, 검토 내용이 바뀌었거나 해당 동작을 할 수 없으면 HTTP `409`를 반환합니다. 두 메서드는 성공 응답과 해당 오류 응답에 `Cache-Control: no-store`를 적용합니다.
+
 ## 저장소 유지 보수 및 진단 API
 
 아래 엔드포인트에는 별도 명시가 없는 한 다음 공통 접근 제한과 삭제 규칙을 적용합니다.

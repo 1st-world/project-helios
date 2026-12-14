@@ -26,7 +26,7 @@ const toolIcons = {
 };
 const writeResultLabels = new Map([
   ['pending', 'Edit result pending'], ['applied', 'Edit applied'], ['unchanged', 'File unchanged'],
-  ['conflicted', 'Edit conflicted'], ['needs_recovery', 'Recovery required'], ['unavailable', 'Edit result unavailable']
+  ['conflicted', 'Edit conflicted'], ['needs_recovery', 'Write recovery required'], ['unavailable', 'Edit result unavailable']
 ]);
 const activeStates = new Set(['preparing', 'model', 'tools', 'ready']);
 const dormantStates = new Set(['paused', 'waiting_approval']);
@@ -645,7 +645,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     } else {
       const write = step.write_result;
       const receipt = write?.status === 'needs_recovery' && write.recovery_required === false
-        ? 'Recovery acknowledged' : writeResultLabels.get(write?.status);
+        ? 'Write restriction lifted' : writeResultLabels.get(write?.status);
       if (receipt) {
         view.receipt ||= node('p', null, 'field-hint');
         view.receipt.textContent = write.path ? `${receipt} · ${write.path}` : receipt;
