@@ -294,6 +294,8 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 ### 승인 대기 중인 편집 검토
 
+내부 `edit_project_file` 권한에는 검증된 Workspace 대상 파일 하나가 필요합니다. 대상 파일 읽기에 성공하면 같은 구간의 모델 재생 입력에 `edit_base_ref`를 포함할 수 있습니다. 읽기 결과에 UTF-8 BOM이 포함되면 `edit_content_start: 3`으로 편집 가능한 첫 바이트를 표시합니다. `helios_project_edit_file`은 발급된 참조를 `base_ref`로 받고, 교체할 내용을 순서대로 받습니다. 편집 기준이 바뀌면 도구 결과에 `proposal_base_mismatch`를 기록하고 다음 모델 호출 전에 Workspace 근거 정책을 적용합니다. `/api/chat`의 도구 선택에서는 이 권한을 아직 받지 않습니다.
+
 파일 변경이 승인을 기다리면 대화와 작업 이력 API가 반환하는 현재 `approval_run`에 `pending_change_review`가 포함됩니다. 페이지로 나뉜 작업 이력의 해당 항목과 활동 조회의 `run` 객체에도 같은 정보가 포함됩니다. 이 필드는 `approval_revision`, `proposal_revision`, `approval_expires_at`을 담습니다. 편집 메타데이터에는 원래 호출 인자가 포함되지 않습니다. `GET /api/conversations/{conversation_id}/work-runs/{run_id}/change-review`는 두 리비전을 쿼리 매개변수로 받아 정확한 대기 호출, 저장된 검토 자료의 체크섬, 원래 메시지와 Workspace 바인딩을 확인합니다.
 
 응답에는 `run_id`, 변경안 `revision`, `approval_revision`, `approval_expires_at`, `created_at`, `review_sha256`, `path`, `workspace_name`, `status: "waiting_approval"`, 줄 수와 저장된 변경안과 같은 형식의 `hunks`가 포함됩니다. HTTP `200`, `404`, `409` 응답에는 `Cache-Control: no-store` 헤더가 붙습니다. diff는 저장된 변경 내용을 보여 줍니다. 승인 결정과 현재 파일 검증은 쓰기 흐름에서 처리합니다.

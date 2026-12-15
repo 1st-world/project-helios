@@ -294,6 +294,8 @@ Adopted proposals expose `proposal_revision` in run metadata, and run reads can 
 
 ### Pending edit review
 
+The internal `edit_project_file` grant requires a verified single Workspace target. A successful read of that target can include `edit_base_ref` in native model replay. If the page includes a UTF-8 BOM, `edit_content_start: 3` identifies the first editable byte. `helios_project_edit_file` accepts the reference as `base_ref` and an ordered list of exact replacements. A changed base returns `proposal_base_mismatch` as a tool result and then follows Workspace evidence policy at the next model boundary. The `/api/chat` tool selection does not yet accept this grant.
+
 For a pending file change, `pending_change_review` appears in the current `approval_run` returned by the conversation and work history APIs. It is also included in the matching paged history item and activity's `run` object. It provides `approval_revision`, `proposal_revision`, and `approval_expires_at`. The edit metadata omits raw call arguments. `GET /api/conversations/{conversation_id}/work-runs/{run_id}/change-review` requires both revision numbers as query parameters and verifies the exact pending call, saved review checksum, source message, and Workspace binding.
 
 The response returns `run_id`, the proposal `revision`, `approval_revision`, `approval_expires_at`, `created_at`, `review_sha256`, `path`, `workspace_name`, `status: "waiting_approval"`, line counts, and `hunks` in the same format as a saved proposal. The HTTP `200`, `404`, and `409` responses use `Cache-Control: no-store`. The diff describes the saved change. Approval decisions and current file verification belong to the write flow.

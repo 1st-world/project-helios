@@ -20,7 +20,7 @@ from services.bounded_io import read_bounded
 from services.local_work import check_local_cancelled
 from services.project_access import (
     PROJECT_WRITE_ARTIFACT_ID, PROJECT_WRITE_ARTIFACT_PREFIX,
-    ProjectAccess, ProjectReadError, directory_identity, final_handle_path, is_link, signature,
+    ProjectAccess, ProjectReadError, directory_identity, final_handle_path, is_link, project_file_version, signature,
 )
 from services.workspace_service import WorkspaceService
 
@@ -111,6 +111,7 @@ class ProjectTargetSnapshot:
     data: bytes = field(repr=False)
     has_bom: bool
     line_endings: str
+    file_version: str
     encoding: str = "utf-8"
 
     def excerpt(self, start_line: int = 1, line_count: int = MAX_TARGET_EXCERPT_LINES) -> dict:
@@ -320,7 +321,8 @@ class ProjectTargetReader:
             path.relative_to(self.root).as_posix(), sha256(content).hexdigest(),
             (*self.binding, self.root_identity), parents, file_identity(original), policy,
         )
-        return ProjectTargetSnapshot(revision, content, content.startswith(codecs.BOM_UTF8), _line_endings(content))
+        return ProjectTargetSnapshot(revision, content, content.startswith(codecs.BOM_UTF8), _line_endings(content),
+                                     project_file_version(signature(original)))
 
     def verify(self, expected: ProjectTargetRevision) -> ProjectTargetSnapshot:
         """Reopen the target and require the recorded identity, policy, and exact bytes."""

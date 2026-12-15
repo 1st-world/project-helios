@@ -57,6 +57,11 @@ def signature(info: os.stat_result) -> tuple:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, created)
 
 
+def project_file_version(revision: tuple) -> str:
+    """Represent the same file metadata in both bounded reads and target snapshots."""
+    return hashlib.sha256(json.dumps(revision).encode()).hexdigest()
+
+
 def is_link(info: os.stat_result) -> bool:
     """Recognize symbolic links and all Windows reparse points, including junctions."""
     return stat.S_ISLNK(info.st_mode) or bool(
@@ -311,7 +316,7 @@ class ProjectText:
         except BaseException:
             self.source.close()
             raise
-        self.version = hashlib.sha256(json.dumps(self.revision).encode()).hexdigest()
+        self.version = project_file_version(self.revision)
         self.decoder = codecs.getincrementaldecoder("utf-8")("strict")
         self.line = 1
         self.column = 0

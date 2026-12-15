@@ -1473,6 +1473,8 @@ def saved_work_tools(run: dict) -> ResolvedWorkTools:
             resolved = resolve_work_tools(tuple(requested))
             if (
                 resolved.metadata() == saved and resolved.functions
+                and (not any(tool["name"] == PROJECT_EDIT_FUNCTION for tool in resolved.functions)
+                     or isinstance(snapshot.get("proposal_target"), str) and bool(snapshot["proposal_target"]))
                 and len(recorded) == len(resolved.functions)
                 and all(
                     {**current, "description": previous["description"]} == previous
@@ -1783,8 +1785,12 @@ async def continue_work_run(
         saved = require_resume_authority(run, conversation, workspace)
         active_tools = saved_work_tools(run)
         if approval_call is not None:
-            eligible = (active_tools.uses_workspace and approval_call["name"] == PROJECT_EDIT_FUNCTION
-                        if change_approval else approval_call["name"] in {tool["name"] for tool in active_tools.functions})
+            active_names = {tool["name"] for tool in active_tools.functions}
+            eligible = approval_call["name"] in active_names
+            if change_approval:
+                # Pre-registry change reviews still carry their exact verified target and approval.
+                legacy = "work_tool_scope" not in run.get("snapshot", {}) and active_tools.uses_workspace
+                eligible = approval_call["name"] == PROJECT_EDIT_FUNCTION and (eligible or legacy)
             if not eligible:
                 raise ContextChangedError("The pending action is outside the saved Work tools scope.")
         original_segment = store.current_segment(run_id)

@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 
 from models.work_tools import EXPLORE_PROJECT
+from services.project_edit_tool import EDIT_PROJECT_FILE, PROJECT_EDIT_INSTRUCTIONS, project_edit_functions
 from services.project_exploration import EXPLORATION_INSTRUCTIONS, project_function_tools
 
 
@@ -71,6 +72,10 @@ _REGISTERED_TOOLS = {
     EXPLORE_PROJECT: WorkToolSpec(WORKSPACE_SCOPE, {
         WORKSPACE_SCOPE: WorkToolBinding(lambda: project_function_tools(), EXPLORATION_INSTRUCTIONS),
     }),
+    # Only the internal single-file grant can select this tool until target selection is connected.
+    EDIT_PROJECT_FILE: WorkToolSpec(WORKSPACE_SCOPE, {
+        WORKSPACE_SCOPE: WorkToolBinding(project_edit_functions, PROJECT_EDIT_INSTRUCTIONS),
+    }),
 }
 
 
@@ -80,6 +85,8 @@ def resolve_work_tools(
     """Compile scoped dependencies with inherited scope taking precedence over a standalone choice."""
     if len(set(requested)) != len(requested):
         raise WorkToolSelectionError("A Work tool was selected more than once.")
+    if EDIT_PROJECT_FILE in requested and EXPLORE_PROJECT not in requested:
+        raise WorkToolSelectionError("Single-file editing requires a separately authorized Explore scope.")
     requested = tuple(sorted(requested))
     grants: dict[str, WorkToolGrant] = {}
 

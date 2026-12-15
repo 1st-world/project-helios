@@ -23,6 +23,7 @@ from models.reasoning import extract_reasoning_summary
 from services.context_budget import ContextChangedError
 from services.json_storage import decode_storage_json
 from services.project_change_set import ProjectChangeSet
+from services.project_edit_tool import edit_read_replay
 from services.project_proposal import MAX_PROPOSAL_RECORD_BYTES, PreparedProjectProposal, ProjectProposalError
 from services.project_target import ProjectTargetRevision
 from services.project_tools import PROJECT_EDIT_FUNCTION, RESULT_CONTRACT_VERSION
@@ -1059,32 +1060,34 @@ class WorkRunStore:
         return run
 
     def claim_active_refresh(self, run_id: str, *, expected_segment: str,
-                             expected_revision: int, resume_context: dict) -> dict:
-        """Replace an idle read-only segment without reopening its calls or resetting its clock."""
-        run = self.get(run_id)
-        source = self.current_segment(run_id)
-        if (run["status"] not in {"preparing", "tools", "ready"} or run.get("pending_handoff")
-                or source["id"] != expected_segment or run["execution_revision"] != expected_revision
-                or not run["snapshot"].get("has_resume_context")
-                or self.connection.execute(
-                    "SELECT 1 FROM tool_steps WHERE run_id=? AND segment_id=? "
-                    "AND status IN ('pending', 'in_progress')", (run_id, expected_segment),
-                ).fetchone()):
-            raise WorkContextUnavailableError("The active Workspace boundary changed before refresh.")
-        segment_id = str(uuid4())
-        position = self.connection.execute(
-            "SELECT COALESCE(MAX(position), -1)+1 FROM work_execution_segments WHERE run_id=?", (run_id,),
-        ).fetchone()[0]
-        now = _now()
-        segment = {
-            "id": segment_id, "position": position, "kind": "refresh", "version": 1,
-            "state": "committed", "started_at": now, "committed_at": now,
-            "source_segment_id": expected_segment, "automatic": True,
-            **{key: source[key] for key in ("profile", "context_policy", "memory_policy")},
-        }
-        refreshed = {**run, "status": "preparing", "execution_segment_id": segment_id,
-                     "execution_revision": expected_revision + 1}
+                             expected_revision: int, resume_context: dict, retire_pending: bool = False) -> dict:
+        """Replace a segment at a safe boundary, optionally retiring its unstarted calls."""
         with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            run, _ = self._read_run(run_id)
+            if (run["status"] not in {"preparing", "tools", "ready"} or run.get("pending_handoff")
+                    or self._segment_id(run) != expected_segment or run["execution_revision"] != expected_revision
+                    or not run["snapshot"].get("has_resume_context")
+                    or self.connection.execute(
+                        "SELECT 1 FROM tool_steps WHERE run_id=? AND segment_id=? "
+                        "AND (status='in_progress' OR (status='pending' AND NOT ?)) LIMIT 1",
+                        (run_id, expected_segment, retire_pending),
+                    ).fetchone()):
+                raise WorkContextUnavailableError("The active Workspace boundary changed before refresh.")
+            source = self.current_segment(run_id)
+            segment_id = str(uuid4())
+            position = self.connection.execute(
+                "SELECT COALESCE(MAX(position), -1)+1 FROM work_execution_segments WHERE run_id=?", (run_id,),
+            ).fetchone()[0]
+            now = _now()
+            segment = {
+                "id": segment_id, "position": position, "kind": "refresh", "version": 1,
+                "state": "committed", "started_at": now, "committed_at": now,
+                "source_segment_id": expected_segment, "automatic": True,
+                **{key: source[key] for key in ("profile", "context_policy", "memory_policy")},
+            }
+            refreshed = {**run, "status": "preparing", "execution_segment_id": segment_id,
+                         "execution_revision": expected_revision + 1}
             changed = self.connection.execute(
                 "UPDATE work_runs SET status='preparing', data=? WHERE id=? AND status=? "
                 "AND json_extract(data, '$.execution_segment_id')=? "
@@ -1093,6 +1096,11 @@ class WorkRunStore:
             ).rowcount
             if not changed:
                 raise WorkContextUnavailableError("The active Workspace boundary was already changed.")
+            if retire_pending:
+                self.connection.execute(
+                    "UPDATE tool_steps SET status='superseded' WHERE run_id=? AND segment_id=? AND status='pending'",
+                    (run_id, expected_segment),
+                )
             self.connection.execute(
                 "INSERT INTO work_execution_segments VALUES (?, ?, ?, ?)",
                 (run_id, segment_id, position, _json(segment)),
@@ -1240,32 +1248,50 @@ class WorkRunStore:
             raise ValueError("A file change requires its saved action review.")
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
-            run = self.get(run_id)
-            if (run["status"] != "tools" or run["execution_revision"] != expected_execution_revision
-                    or self.segment_context(run_id) is None
-                    or not self._checkpoint_valid(run_id, "tools")):
-                raise ValueError("This work run cannot wait for tool approval.")
-            call = next(iter(self.pending_tools(run_id)), None)
-            if call is None or (call["response_id"], call["call_id"]) != (response_id, call_id):
-                raise ValueError("Only the next pending action can request approval.")
+            run, _ = self._read_run(run_id)
+            call = self._require_pending_approval_call(run, response_id, call_id, expected_execution_revision)
             review = None
             if proposal_revision is not None:
                 action_review = self._project_action_review(run, proposal_revision)
                 intent, review = action_review.intent, action_review.identity
-            if approval_rule(intent.effect, *matched_rules, eligible=True) != "ask":
-                raise ValueError("The verified action does not require an approval decision.")
-            revision = run.get("approval_revision", 0) + 1
-            approval = {
-                "revision": revision, "response_id": response_id, "call_id": call_id,
-                "segment_id": self._segment_id(run), "execution_revision": expected_execution_revision,
-                "fingerprint": intent.fingerprint(call),
-            }
-            if review is not None:
-                approval["change_review"] = review
-            self._state(
-                run_id, "waiting_approval", approval_revision=revision, pending_approval=approval,
-                approval_expires_at=(datetime.now(timezone.utc) + PAUSE_RETENTION).isoformat(),
-            )
+            self._record_approval_request(run, call, intent, review, matched_rules)
+        return self._finish_approval_request(run_id)
+
+    def _require_pending_approval_call(
+        self, run: dict, response_id: str, call_id: str, expected_execution_revision: int,
+    ) -> dict:
+        """Check approval eligibility inside the caller's write transaction."""
+        run_id = run["id"]
+        if (run["status"] != "tools" or run["execution_revision"] != expected_execution_revision
+                or self.segment_context(run_id) is None or not self._checkpoint_valid(run_id, "tools")):
+            raise ValueError("This work run cannot wait for tool approval.")
+        call = next(iter(self.pending_tools(run_id)), None)
+        if call is None or (call["response_id"], call["call_id"]) != (response_id, call_id):
+            raise ValueError("Only the next pending action can request approval.")
+        return call
+
+    def _record_approval_request(
+        self, run: dict, call: dict, intent: WorkActionIntent, review: dict | None,
+        matched_rules: tuple[ApprovalRule, ...] = (),
+    ) -> None:
+        """Bind the exact call and optional review to a new approval revision."""
+        if approval_rule(intent.effect, *matched_rules, eligible=True) != "ask":
+            raise ValueError("The verified action does not require an approval decision.")
+        revision = run.get("approval_revision", 0) + 1
+        approval = {
+            "revision": revision, "response_id": call["response_id"], "call_id": call["call_id"],
+            "segment_id": self._segment_id(run), "execution_revision": run["execution_revision"],
+            "fingerprint": intent.fingerprint(call),
+        }
+        if review is not None:
+            approval["change_review"] = review
+        self._state(
+            run["id"], "waiting_approval", approval_revision=revision, pending_approval=approval,
+            approval_expires_at=(datetime.now(timezone.utc) + PAUSE_RETENTION).isoformat(),
+        )
+
+    def _finish_approval_request(self, run_id: str) -> dict:
+        """Release the active clock and notify listeners after approval commits."""
         self._active_segments.pop(run_id, None)
         self._notify_pause_changed()
         return self.get(run_id)
@@ -1622,7 +1648,7 @@ class WorkRunStore:
     def tool_result(
         self, run_id: str, response_id: str, call_id: str, output: str, *,
         failed: bool = False, references: list[dict] | None = None,
-        workspace_write: tuple[ProjectWriteAttempt, str] | None = None,
+        workspace_write: tuple[ProjectWriteAttempt, str] | None = None, edit_base_ref: str | None = None,
     ) -> None:
         """Record the original tool result once, rejecting conflicting retransmissions."""
         if not isinstance(output, str):
@@ -1638,6 +1664,10 @@ class WorkRunStore:
             raise ValueError("Unknown tool request.")
         data = json.loads(row[1])
         result = {**data, "output": output, "references": references or []}
+        if edit_base_ref is not None:
+            if failed or data.get("name") != "helios_project_read_file" or not re.fullmatch(r"[a-f0-9]{64}", edit_base_ref):
+                raise ValueError("An edit base requires a successful file read.")
+            result["edit_base_ref"] = edit_base_ref
         status = "failed" if failed else "completed"
         if row[0] in {"completed", "failed"}:
             if row[0] != status or _json(data) != _json(result):
@@ -1669,6 +1699,15 @@ class WorkRunStore:
                         or self.write_journal.get(attempt.id) != attempt):
                     raise ValueError("The verified write no longer matches the claimed action.")
                 self._advance_workspace_write(attempt, manifest)
+
+    def has_edit_base_reference(self, run_id: str, segment_id: str, reference: str) -> bool:
+        """Accept a base reference only after it was issued by a saved read in this segment."""
+        return self.connection.execute(
+            "SELECT 1 FROM tool_steps WHERE run_id=? AND segment_id=? AND status='completed' "
+            "AND json_extract(data, '$.name')='helios_project_read_file' "
+            "AND json_extract(data, '$.edit_base_ref')=? LIMIT 1",
+            (run_id, segment_id, reference),
+        ).fetchone() is not None
 
     def _advance_workspace_write(self, attempt: ProjectWriteAttempt, manifest: str) -> None:
         """Persist the new manifest and the retirement boundary in the tool result transaction."""
@@ -2030,55 +2069,71 @@ class WorkRunStore:
         """Save either an adoptable proposal or a private review for a pending file change."""
         change_set = ProjectChangeSet((proposal,))
         encoded = change_set.encode()
-        payload = encoded.decode("utf-8")
-        digest = sha256(encoded).hexdigest()
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
-            run = self.get(run_id)
-            if (run["status"] not in {"preparing", "tools"}
-                    or run.get("pending_handoff")
-                    or run["execution_segment_id"] != expected_segment_id
-                    or run["execution_revision"] != expected_execution_revision
-                    or not self._owns_proposal_target(run, proposal.base)):
-                raise ProjectProposalError("proposal_scope_changed")
-            previous = self.connection.execute(
-                "SELECT segment_id, revision, published_at, review_sha256, data FROM work_project_proposals WHERE run_id=?",
-                (run_id,),
-            ).fetchone()
-            if previous is not None and previous[2] is not None:
-                raise ProjectProposalError("proposal_already_published")
-            current_revision = previous[1] if previous is not None and previous[0] == expected_segment_id else None
-            action_revision = run.get("action_review_revision")
-            if current_revision is not None and (current_revision == action_revision) == for_action_review:
-                if (digest, payload) == (previous[3], previous[4]):
-                    return current_revision
-                try:
-                    if self._proposal_change_set(run, previous[4], previous[3]) == change_set:
-                        return current_revision
-                except ProjectProposalError:
-                    # A damaged draft may be replaced only with its current draft revision.
-                    pass
-            if current_revision != expected_proposal_revision:
-                raise ProjectProposalError("proposal_revision_changed")
-            if action_revision is not None and self.connection.execute(
-                "SELECT 1 FROM tool_steps WHERE run_id=? AND segment_id=? AND status='in_progress' "
-                "AND json_extract(data, '$.approval.change_review.revision')=?",
-                (run_id, expected_segment_id, action_revision),
-            ).fetchone():
-                raise ProjectProposalError("proposal_revision_changed")
-            revision = previous[1] + 1 if previous else 1
-            self.connection.execute(
-                "INSERT INTO work_project_proposals VALUES (?, ?, ?, ?, NULL, ?, ?) "
-                "ON CONFLICT(run_id) DO UPDATE SET segment_id=excluded.segment_id, "
-                "revision=excluded.revision, created_at=excluded.created_at, "
-                "review_sha256=excluded.review_sha256, data=excluded.data",
-                (run_id, expected_segment_id, revision, _now(), digest, payload),
+            run, _ = self._read_run(run_id)
+            return self._save_project_proposal(
+                run, change_set, encoded, expected_segment_id=expected_segment_id,
+                expected_execution_revision=expected_execution_revision,
+                expected_proposal_revision=expected_proposal_revision, for_action_review=for_action_review,
             )
-            if for_action_review:
-                run["action_review_revision"] = revision
-                self._save_run(run)
-            elif run.pop("action_review_revision", None) is not None:
-                self._save_run(run)
+
+    def _save_project_proposal(
+        self, run: dict, change_set: ProjectChangeSet, encoded: bytes, *,
+        expected_segment_id: str, expected_execution_revision: int,
+        expected_proposal_revision: int | None = None, for_action_review: bool = False,
+        replace_action_review: bool = False,
+    ) -> int:
+        """Write an exact proposal under the caller's transaction and revision checks."""
+        run_id = run["id"]
+        payload = encoded.decode("utf-8")
+        digest = sha256(encoded).hexdigest()
+        if (run["status"] not in {"preparing", "tools"}
+                or run.get("pending_handoff")
+                or run["execution_segment_id"] != expected_segment_id
+                or run["execution_revision"] != expected_execution_revision
+                or not self._owns_proposal_target(run, change_set.operations[0].base)):
+            raise ProjectProposalError("proposal_scope_changed")
+        previous = self.connection.execute(
+            "SELECT segment_id, revision, published_at, review_sha256, data FROM work_project_proposals WHERE run_id=?",
+            (run_id,),
+        ).fetchone()
+        if previous is not None and previous[2] is not None:
+            raise ProjectProposalError("proposal_already_published")
+        current_revision = previous[1] if previous is not None and previous[0] == expected_segment_id else None
+        action_revision = run.get("action_review_revision")
+        if current_revision is not None and (current_revision == action_revision) == for_action_review:
+            if (digest, payload) == (previous[3], previous[4]):
+                return current_revision
+            try:
+                if self._proposal_change_set(run, previous[4], previous[3]) == change_set:
+                    return current_revision
+            except ProjectProposalError:
+                # A damaged draft may be replaced only with its current draft revision.
+                pass
+        if replace_action_review and current_revision == action_revision:
+            expected_proposal_revision = current_revision
+        if current_revision != expected_proposal_revision:
+            raise ProjectProposalError("proposal_revision_changed")
+        if action_revision is not None and self.connection.execute(
+            "SELECT 1 FROM tool_steps WHERE run_id=? AND segment_id=? AND status='in_progress' "
+            "AND json_extract(data, '$.approval.change_review.revision')=?",
+            (run_id, expected_segment_id, action_revision),
+        ).fetchone():
+            raise ProjectProposalError("proposal_revision_changed")
+        revision = previous[1] + 1 if previous else 1
+        self.connection.execute(
+            "INSERT INTO work_project_proposals VALUES (?, ?, ?, ?, NULL, ?, ?) "
+            "ON CONFLICT(run_id) DO UPDATE SET segment_id=excluded.segment_id, "
+            "revision=excluded.revision, created_at=excluded.created_at, "
+            "review_sha256=excluded.review_sha256, data=excluded.data",
+            (run_id, expected_segment_id, revision, _now(), digest, payload),
+        )
+        if for_action_review:
+            run["action_review_revision"] = revision
+            self._save_run(run)
+        elif run.pop("action_review_revision", None) is not None:
+            self._save_run(run)
         return revision
 
     def _project_action_review(self, run: dict, revision: int) -> ProjectActionReview:
@@ -2096,6 +2151,28 @@ class WorkRunStore:
         proposal = self._proposal_change_set(run, payload, digest).operations[0]
         intent = WorkActionIntent("workspace", proposal.base.path, "change", f"{revision}:{digest}")
         return ProjectActionReview(proposal, intent, {"revision": revision, "sha256": digest}, created_at)
+
+    def request_project_edit_approval(
+        self, run_id: str, response_id: str, call_id: str, proposal: PreparedProjectProposal, *,
+        expected_segment_id: str, expected_execution_revision: int,
+    ) -> dict:
+        """Commit the next edit's exact review and approval boundary in one transaction."""
+        change_set = ProjectChangeSet((proposal,))
+        encoded = change_set.encode()
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            run, _ = self._read_run(run_id)
+            call = self._require_pending_approval_call(run, response_id, call_id, expected_execution_revision)
+            if call["name"] != PROJECT_EDIT_FUNCTION:
+                raise ProjectProposalError("proposal_scope_changed")
+            revision = self._save_project_proposal(
+                run, change_set, encoded, expected_segment_id=expected_segment_id,
+                expected_execution_revision=expected_execution_revision,
+                for_action_review=True, replace_action_review=True,
+            )
+            review = self._project_action_review(run, revision)
+            self._record_approval_request(run, call, review.intent, review.identity)
+        return self._finish_approval_request(run_id)
 
     def pending_project_change_review(
         self, run: dict, *, approval_revision: int, proposal_revision: int,
@@ -2655,9 +2732,12 @@ class WorkRunStore:
                 ).fetchone()
                 if row is not None and allow_pending and row[0] == "pending":
                     continue
-                output = json.loads(row[1])["output"] if row and row[0] in {"completed", "failed"} else None
+                result = json.loads(row[1]) if row and row[0] in {"completed", "failed"} else {}
+                output = result.get("output")
                 if output is None:
                     raise WorkContextUnavailableError("A saved tool result is missing.")
+                if "edit_base_ref" in result:
+                    output = _json(edit_read_replay(output, result["edit_base_ref"]))
                 items.append({
                     "type": "function_call_output", "call_id": call["call_id"],
                     "output": output,

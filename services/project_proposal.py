@@ -193,11 +193,7 @@ def verify_project_edit(
     """Reopen the approved target and reconstruct the exact reviewed replacement in memory."""
     reader = ProjectTargetReader(workspace, proposal.base.path, protected)
     target = reader.verify(proposal.base)
-    try:
-        if any(workspace._resolve(path) == reader.root / target.revision.path for path in selected_files or []):
-            raise ProjectProposalError("project_write_selected_input")
-    except WorkspaceAccessError:
-        raise ProjectProposalError("project_write_selected_input_unavailable") from None
+    require_unselected_edit_target(workspace, reader.root / target.revision.path, selected_files or [])
     after, _ = _replay_project_edits(target, proposal.edits, normalize_endings=False)
     if sha256(after).hexdigest() != proposal.result_sha256:
         raise ProjectProposalError("proposal_result_mismatch")
@@ -205,6 +201,15 @@ def verify_project_edit(
     if _review_diff(target.data[bom:], after[bom:]) != proposal.diff:
         raise ProjectProposalError("proposal_review_mismatch")
     return after
+
+
+def require_unselected_edit_target(workspace: WorkspaceService, target: Path, selected_files: list[str]) -> None:
+    """Keep live edits separate from files explicitly selected as fixed inputs."""
+    try:
+        if any(workspace._resolve(path) == target for path in selected_files):
+            raise ProjectProposalError("project_write_selected_input")
+    except WorkspaceAccessError:
+        raise ProjectProposalError("project_write_selected_input_unavailable") from None
 
 
 def proposal_freshness(expected: ProjectTargetRevision, workspace: WorkspaceService,
