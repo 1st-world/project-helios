@@ -81,7 +81,7 @@ from services.work_resume_evidence import (
     observation_depends_on_write, prepare_workspace_refresh, require_workspace_authority, require_workspace_evidence,
 )
 from services.work_handoff import render_handoff_history
-from services.work_tool_registry import ResolvedWorkTools, WorkToolSelectionError, resolve_work_tools
+from services.work_tool_registry import ResolvedWorkTools, WorkToolSelectionError, resolve_work_tools, restore_work_tools
 from services.folder_picker_service import (
     FolderPickerService,
     PickerReconnectingError,
@@ -100,6 +100,7 @@ from services.project_write import (
 )
 from services.project_write_journal import ProjectWriteAttempt
 from services.project_access import ProjectReadError
+from services.project_edit_tool import EDIT_PROJECT_FILES, pinned_edit_target
 from services.project_exploration import (
     RESUMED_INSTRUCTIONS, ExplorationError,
     ExplorationLimits, ProjectExplorer, check_exploration_limits, project_read_intent,
@@ -1459,31 +1460,17 @@ def saved_work_tools(run: dict) -> ResolvedWorkTools:
     snapshot = run.get("snapshot", {})
     if "work_tool_scope" not in snapshot:
         return resolve_work_tools((EXPLORE_PROJECT,))
-    saved = snapshot["work_tool_scope"]
-    requested = saved.get("requested") if isinstance(saved, dict) else None
-    recorded = snapshot.get("tools")
-    if (
-        isinstance(requested, list) and all(isinstance(tool, str) for tool in requested)
-        and isinstance(recorded, list) and all(
-            isinstance(tool, dict) and isinstance(tool.get("description"), str)
-            for tool in recorded
+    try:
+        resolved = restore_work_tools(snapshot)
+        edit_scope_valid = (
+            "proposal_target" not in snapshot if EDIT_PROJECT_FILES in resolved.requested
+            else not any(tool["name"] == PROJECT_EDIT_FUNCTION for tool in resolved.functions)
+            or pinned_edit_target(snapshot) is not None
         )
-    ):
-        try:
-            resolved = resolve_work_tools(tuple(requested))
-            if (
-                resolved.metadata() == saved and resolved.functions
-                and (not any(tool["name"] == PROJECT_EDIT_FUNCTION for tool in resolved.functions)
-                     or isinstance(snapshot.get("proposal_target"), str) and bool(snapshot["proposal_target"]))
-                and len(recorded) == len(resolved.functions)
-                and all(
-                    {**current, "description": previous["description"]} == previous
-                    for current, previous in zip(resolved.functions, recorded)
-                )
-            ):
-                return replace(resolved, functions=recorded)
-        except ValueError:
-            pass
+        if edit_scope_valid:
+            return resolved
+    except WorkToolSelectionError:
+        pass
     raise ContextChangedError("Saved Work tools are unavailable. Prepare a new request instead of resuming this run.")
 
 

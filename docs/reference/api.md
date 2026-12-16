@@ -278,7 +278,7 @@ Work storage pins profiles, policies, and Provider identifiers to execution segm
 
 An approved file change with a matching write journal entry includes `steps[].write_result` on the activity page. The result includes `status` (`pending`, `applied`, `unchanged`, `conflicted`, or `needs_recovery`), the Workspace-relative `path`, `approval_revision`, `proposal_revision`, `checked_at`, a content-free `reason` when available, and `recovery_required`. `checked_at` is `null` until a result is recorded. The result survives Stop and reflects later recovery checks, independently of the overall run status. If the saved result cannot be verified, `write_result` contains only `status: "unavailable"`. The activity response uses `Cache-Control: no-store`.
 
-An edit step that retains its reviewed diff sets `edit_review_available: true`. Its evidence response adds an `edit_review` with the saved path, timestamp, decision, revisions, line counts, and hunks. The diff is bound to the exact decided call and remains available when the current file changes. Evidence responses use `Cache-Control: no-store`.
+An edit step that retains its reviewed diff sets `edit_review_available: true`. Its evidence response adds an `edit_review` with the saved path, timestamp, decision, revisions, line counts, and hunks. The diff is bound to the exact decided call and remains available when the current file or registered tool definitions change. Historical scope-based reviews validate the recorded grant, original call reference, and sealed diff. Continuations still validate the executable tool contract. Evidence responses use `Cache-Control: no-store`.
 
 ### Explore project tools
 
@@ -294,7 +294,9 @@ Adopted proposals expose `proposal_revision` in run metadata, and run reads can 
 
 ### Pending edit review
 
-The internal `edit_project_file` grant requires a verified single Workspace target. A successful read of that target can include `edit_base_ref` in native model replay. If the page includes a UTF-8 BOM, `edit_content_start: 3` identifies the first editable byte. `helios_project_edit_file` accepts the reference as `base_ref` and an ordered list of exact replacements. A changed base returns `proposal_base_mismatch` as a tool result and then follows Workspace evidence policy at the next model boundary. The `/api/chat` tool selection does not yet accept this grant.
+The internal `edit_project_files` grant includes Explore within the run's Workspace and allows the model to resolve an existing file through a verified read. The earlier `edit_project_file` grant uses a pinned single target. Both grants remain internal to verification. The public `/api/chat` and Work tools selection endpoints accept Explore for project work.
+
+A successful read can include `edit_base_ref` in native model replay. If the page includes a UTF-8 BOM, `edit_content_start: 3` identifies the first editable byte. `helios_project_edit_file` accepts the reference as `base_ref` and an ordered list of exact replacements. The scope-based grant resolves the target from a prior completed read in the same run and segment. An unknown, mismatched, or changed base returns `proposal_base_mismatch` as a tool result and follows Workspace evidence policy at the next model boundary. Unsupported writer or metadata requirements also return tool errors before requesting edit approval.
 
 For a pending file change, `pending_change_review` appears in the current `approval_run` returned by the conversation and work history APIs. It is also included in the matching paged history item and activity's `run` object. It provides `approval_revision`, `proposal_revision`, and `approval_expires_at`. The edit metadata omits raw call arguments. `GET /api/conversations/{conversation_id}/work-runs/{run_id}/change-review` requires both revision numbers as query parameters and verifies the exact pending call, saved review checksum, source message, and Workspace binding.
 

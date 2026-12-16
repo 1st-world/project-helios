@@ -278,7 +278,7 @@ SSE의 `start`와 `done`은 `run_id`, `work_progress`는 단계와 도구 호출
 
 활동 페이지에서 승인한 파일 변경에 대응하는 쓰기 저널이 있으면 `steps[].write_result`를 반환합니다. 결과에는 `status`(`pending`, `applied`, `unchanged`, `conflicted`, `needs_recovery`), Workspace 상대 경로 `path`, `approval_revision`, `proposal_revision`, `checked_at`, 확인 가능한 사유 코드 `reason`과 `recovery_required`가 포함됩니다. 결과를 기록하기 전에는 `checked_at`이 `null`입니다. 쓰기 결과는 실행 전체의 상태와 별도로 Stop 이후에도 남으며 이후 복구 검사 결과를 반영합니다. 저장된 결과를 확인할 수 없으면 `write_result`에 `status: "unavailable"`만 포함합니다. 활동 응답에는 `Cache-Control: no-store`를 적용합니다.
 
-검토한 diff가 보존된 편집 단계는 `edit_review_available: true`를 반환합니다. 해당 단계의 근거 조회 응답은 저장된 경로, 시각, 결정, 리비전, 줄 수와 diff를 담은 `edit_review`를 포함합니다. diff는 결정한 정확한 호출에 연결되며 현재 파일이 바뀌어도 조회할 수 있습니다. 근거 조회 응답에는 `Cache-Control: no-store`를 적용합니다.
+검토한 diff가 보존된 편집 단계는 `edit_review_available: true`를 반환합니다. 해당 단계의 근거 조회 응답은 저장된 경로, 시각, 결정, 리비전, 줄 수와 diff를 담은 `edit_review`를 포함합니다. diff는 결정한 정확한 호출에 연결되며 현재 파일이나 등록된 도구 정의가 바뀌어도 조회할 수 있습니다. 범위 기반 권한의 과거 편집 검토는 저장된 권한, 원래 호출의 참조와 체크섬을 기록한 diff를 검증합니다. 실행을 이어갈 때는 현재 실행 가능한 도구 계약도 검증합니다. 근거 조회 응답에는 `Cache-Control: no-store`를 적용합니다.
 
 ### Explore project 도구
 
@@ -294,7 +294,9 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 ### 승인 대기 중인 편집 검토
 
-내부 `edit_project_file` 권한에는 검증된 Workspace 대상 파일 하나가 필요합니다. 대상 파일 읽기에 성공하면 같은 구간의 모델 재생 입력에 `edit_base_ref`를 포함할 수 있습니다. 읽기 결과에 UTF-8 BOM이 포함되면 `edit_content_start: 3`으로 편집 가능한 첫 바이트를 표시합니다. `helios_project_edit_file`은 발급된 참조를 `base_ref`로 받고, 교체할 내용을 순서대로 받습니다. 편집 기준이 바뀌면 도구 결과에 `proposal_base_mismatch`를 기록하고 다음 모델 호출 전에 Workspace 근거 정책을 적용합니다. `/api/chat`의 도구 선택에서는 이 권한을 아직 받지 않습니다.
+내부 `edit_project_files` 권한은 실행의 Workspace 범위에서 Explore를 포함하며 모델이 검증된 읽기를 통해 기존 파일의 편집 대상을 선택할 수 있게 합니다. 기존 `edit_project_file` 권한은 고정된 단일 대상을 사용합니다. 두 권한은 내부 검증용이며 공개 `/api/chat`과 Work tools 선택 엔드포인트는 프로젝트 작업의 도구로 Explore를 받습니다.
+
+파일 읽기에 성공하면 같은 구간의 모델 재생 입력에 `edit_base_ref`를 포함할 수 있습니다. 읽기 결과에 UTF-8 BOM이 포함되면 `edit_content_start: 3`으로 편집 가능한 첫 바이트를 표시합니다. `helios_project_edit_file`은 발급된 참조를 `base_ref`로 받고 교체할 내용을 순서대로 받습니다. 범위 기반 권한은 같은 실행과 구간에서 앞서 완료한 읽기 기록으로 대상을 확인합니다. 편집 기준이 없거나 일치하지 않거나 달라졌으면 도구 결과에 `proposal_base_mismatch`를 기록하고 다음 모델 호출 전에 Workspace 근거 정책을 적용합니다. 지원하지 않는 쓰기 경로나 메타데이터도 승인 요청 전에 도구 오류로 반환합니다.
 
 파일 변경이 승인을 기다리면 대화와 작업 이력 API가 반환하는 현재 `approval_run`에 `pending_change_review`가 포함됩니다. 페이지로 나뉜 작업 이력의 해당 항목과 활동 조회의 `run` 객체에도 같은 정보가 포함됩니다. 이 필드는 `approval_revision`, `proposal_revision`, `approval_expires_at`을 담습니다. 편집 메타데이터에는 원래 호출 인자가 포함되지 않습니다. `GET /api/conversations/{conversation_id}/work-runs/{run_id}/change-review`는 두 리비전을 쿼리 매개변수로 받아 정확한 대기 호출, 저장된 검토 자료의 체크섬, 원래 메시지와 Workspace 바인딩을 확인합니다.
 

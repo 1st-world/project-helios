@@ -1,10 +1,13 @@
 """Resolve approved Work tools into the function schemas and instructions for one request."""
 
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from models.work_tools import EXPLORE_PROJECT
-from services.project_edit_tool import EDIT_PROJECT_FILE, PROJECT_EDIT_INSTRUCTIONS, project_edit_functions
+from services.project_edit_tool import (
+    EDIT_PROJECT_FILE, EDIT_PROJECT_FILES, PROJECT_EDIT_INSTRUCTIONS, WORKSPACE_EDIT_INSTRUCTIONS,
+    project_edit_functions,
+)
 from services.project_exploration import EXPLORATION_INSTRUCTIONS, project_function_tools
 
 
@@ -72,10 +75,13 @@ _REGISTERED_TOOLS = {
     EXPLORE_PROJECT: WorkToolSpec(WORKSPACE_SCOPE, {
         WORKSPACE_SCOPE: WorkToolBinding(lambda: project_function_tools(), EXPLORATION_INSTRUCTIONS),
     }),
-    # Only the internal single-file grant can select this tool until target selection is connected.
+    # Preserve the original designated-file grant for saved runs and fixtures.
     EDIT_PROJECT_FILE: WorkToolSpec(WORKSPACE_SCOPE, {
         WORKSPACE_SCOPE: WorkToolBinding(project_edit_functions, PROJECT_EDIT_INSTRUCTIONS),
     }),
+    EDIT_PROJECT_FILES: WorkToolSpec(WORKSPACE_SCOPE, {
+        WORKSPACE_SCOPE: WorkToolBinding(lambda: project_edit_functions(workspace_scope=True), WORKSPACE_EDIT_INSTRUCTIONS),
+    }, requires=((EXPLORE_PROJECT, WORKSPACE_SCOPE),)),
 }
 
 
@@ -121,3 +127,20 @@ def resolve_work_tools(
         requested, ordered_grants, functions,
         "".join(binding.instructions for binding in bindings),
     )
+
+
+def restore_work_tools(snapshot: dict) -> ResolvedWorkTools:
+    """Validate a recorded scope and schemas while allowing compatible description updates."""
+    saved = snapshot.get("work_tool_scope")
+    requested = saved.get("requested") if isinstance(saved, dict) else None
+    recorded = snapshot.get("tools")
+    if (not isinstance(requested, list) or not all(isinstance(tool, str) for tool in requested)
+            or not isinstance(recorded, list)):
+        raise WorkToolSelectionError("The saved tool selection is unavailable.")
+    resolved = resolve_work_tools(tuple(requested))
+    if (resolved.metadata() != saved or not resolved.functions or len(recorded) != len(resolved.functions)
+            or not all(isinstance(previous, dict) and isinstance(previous.get("description"), str)
+                       and {**current, "description": previous["description"]} == previous
+                       for current, previous in zip(resolved.functions, recorded))):
+        raise WorkToolSelectionError("The saved tool contract changed.")
+    return replace(resolved, functions=recorded)

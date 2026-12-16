@@ -18,7 +18,10 @@ from services.context_budget import ContextBudgetExceeded, ContextChangedError
 from services.context_policy import ContextPolicy
 from services.local_work import run_local
 from services.project_access import ProjectAccess, ProjectReadError
-from services.project_edit_tool import capture_edit_base, parse_model_edit, prepare_model_edit
+from services.project_edit_tool import (
+    capture_edit_base, capture_edit_target, parse_model_edit, pinned_edit_target, prepare_model_edit,
+    workspace_edit_granted,
+)
 from services.project_proposal import ProjectProposalError
 from services.project_tools import (
     FUNCTION_PREFIX, PROJECT_EDIT_FUNCTION, RESULT_CONTRACT_VERSION, TOOL_NAMES, TOOL_PROGRESS_UNITS,
@@ -217,9 +220,12 @@ class ProjectExplorer:
             schema["name"]: local_functions[schema["name"]] for schema in tools
         }
         self.edit_target = None
+        self.workspace_edit = False
         if PROJECT_EDIT_FUNCTION in self.local_tools:
-            self.edit_target = run.get("snapshot", {}).get("proposal_target")
-            if not self.edit_target:
+            snapshot = run.get("snapshot", {})
+            self.workspace_edit = workspace_edit_granted(snapshot)
+            self.edit_target = pinned_edit_target(snapshot)
+            if not self.workspace_edit and not self.edit_target:
                 raise ContextChangedError("The saved edit target is unavailable.")
         self.resumed = resumed
         self.current_cursors: set[str] = set()
@@ -445,14 +451,22 @@ class ProjectExplorer:
     async def _review_edit(self, call: dict) -> None:
         """Persist the exact proposed edit and enter the existing approval boundary."""
         requested = parse_model_edit(call)
-        if not self.store.has_edit_base_reference(self.run_id, self.segment_id, requested.base_ref):
+        if self.workspace_edit:
+            path = self.store.edit_base_path(self.run_id, self.segment_id, requested.base_ref,
+                                             before_response_id=call["response_id"])
+        else:
+            path = (self.edit_target if self.store.has_edit_base_reference(
+                self.run_id, self.segment_id, requested.base_ref,
+            ) else None)
+        if path is None:
             raise ProjectProposalError("proposal_base_mismatch")
         saved = self.store.segment_context(self.run_id)
         if not saved or not saved.get("workspace_authority"):
             raise ContextChangedError("The saved Workspace input is unavailable for edit approval.")
         proposal = await run_local(
-            prepare_model_edit, copy(self.workspace), self.edit_target, self.protected,
+            prepare_model_edit, copy(self.workspace), path, self.protected,
             saved.get("selected_files", []), requested, self.run_id, self.segment_id,
+            verify_writer=self.workspace_edit,
         )
         await self._verify_workspace()
         self._check_limits()
@@ -568,12 +582,20 @@ class ProjectExplorer:
                                     self.current_cursors.add(payload["next_cursor"])
                             self._guard()
                             edit_base_ref = None
-                            if name == "read_file" and self.edit_target and payload.get("scope") == self.edit_target:
+                            edit_base = None
+                            if name == "read_file" and "error" not in payload and isinstance(payload.get("scope"), str) and (
+                                self.workspace_edit or payload["scope"] == self.edit_target
+                            ):
                                 try:
-                                    edit_base_ref = await run_local(
-                                        capture_edit_base, copy(self.workspace), self.edit_target, self.protected,
-                                        payload, self.run_id, self.segment_id,
-                                    )
+                                    if self.workspace_edit:
+                                        edit_base = await run_local(
+                                            capture_edit_target, copy(self.workspace), payload["scope"], self.protected, payload,
+                                        )
+                                    else:
+                                        edit_base_ref = await run_local(
+                                            capture_edit_base, copy(self.workspace), self.edit_target, self.protected,
+                                            payload, self.run_id, self.segment_id,
+                                        )
                                 except (ProjectReadError, ProjectProposalError):
                                     # The read remains an observation even if it cannot provide an edit base.
                                     pass
@@ -582,7 +604,7 @@ class ProjectExplorer:
                                 self.run_id, call["response_id"], call["call_id"], text,
                                 failed="error" in payload,
                                 references=project_references(name, arguments, payload),
-                                edit_base_ref=edit_base_ref,
+                                edit_base_ref=edit_base_ref, edit_base=edit_base,
                             )
                             yield {**tool_event, "phase": "tool_completed", "failed": "error" in payload}
                         if boundary:

@@ -23,7 +23,10 @@ from models.reasoning import extract_reasoning_summary
 from services.context_budget import ContextChangedError
 from services.json_storage import decode_storage_json
 from services.project_change_set import ProjectChangeSet
-from services.project_edit_tool import edit_read_replay
+from services.project_edit_tool import (
+    VerifiedEditRead, edit_base_reference, edit_read_replay, parse_model_edit, pinned_edit_target,
+    recorded_edit_base_ref, recorded_workspace_edit_grant, workspace_edit_granted,
+)
 from services.project_proposal import MAX_PROPOSAL_RECORD_BYTES, PreparedProjectProposal, ProjectProposalError
 from services.project_target import ProjectTargetRevision
 from services.project_tools import PROJECT_EDIT_FUNCTION, RESULT_CONTRACT_VERSION
@@ -490,6 +493,8 @@ class WorkRunStore:
         if "proposal_target" in captured:
             raise ValueError("Proposal targets require a verified file revision.")
         if proposal_target is not None:
+            if workspace_edit_granted(captured):
+                raise ProjectProposalError("proposal_scope_changed")
             workspace = captured.get("workspace", {})
             binding = (workspace.get("root"), workspace.get("session_id"), workspace.get("revision"))
             if binding != proposal_target.workspace[:3]:
@@ -1252,7 +1257,7 @@ class WorkRunStore:
             call = self._require_pending_approval_call(run, response_id, call_id, expected_execution_revision)
             review = None
             if proposal_revision is not None:
-                action_review = self._project_action_review(run, proposal_revision)
+                action_review = self._project_action_review(run, proposal_revision, call=call)
                 intent, review = action_review.intent, action_review.identity
             self._record_approval_request(run, call, intent, review, matched_rules)
         return self._finish_approval_request(run_id)
@@ -1337,7 +1342,7 @@ class WorkRunStore:
                 saved_review = None
                 if review is not None and (decision == "approve" or call["name"] == PROJECT_EDIT_FUNCTION):
                     try:
-                        candidate = self._project_action_review(run, review["revision"])
+                        candidate = self._project_action_review(run, review["revision"], call=call)
                         if candidate.identity != review or candidate.intent.fingerprint(call) != approval["fingerprint"]:
                             raise ProjectProposalError("proposal_revision_changed")
                         saved_review = candidate
@@ -1649,6 +1654,7 @@ class WorkRunStore:
         self, run_id: str, response_id: str, call_id: str, output: str, *,
         failed: bool = False, references: list[dict] | None = None,
         workspace_write: tuple[ProjectWriteAttempt, str] | None = None, edit_base_ref: str | None = None,
+        edit_base: VerifiedEditRead | None = None,
     ) -> None:
         """Record the original tool result once, rejecting conflicting retransmissions."""
         if not isinstance(output, str):
@@ -1664,9 +1670,21 @@ class WorkRunStore:
             raise ValueError("Unknown tool request.")
         data = json.loads(row[1])
         result = {**data, "output": output, "references": references or []}
+        if edit_base is not None:
+            if (edit_base_ref is not None or not workspace_edit_granted(run.get("snapshot", {}))
+                    or not self._matches_target_workspace(run, edit_base.target)):
+                raise ValueError("An edit base requires the current Workspace write scope.")
+            page = decode_storage_json(output)
+            if (not isinstance(page, dict) or "error" in page or page.get("scope") != edit_base.scope
+                    or page.get("file_version") != edit_base.file_version):
+                raise ValueError("An edit base must match its recorded file read.")
+            edit_base_ref = edit_base_reference(run_id, segment_id, edit_base.target.reference)
+            result["edit_base_path"] = edit_base.target.path
         if edit_base_ref is not None:
             if failed or data.get("name") != "helios_project_read_file" or not re.fullmatch(r"[a-f0-9]{64}", edit_base_ref):
                 raise ValueError("An edit base requires a successful file read.")
+            if edit_base is None and workspace_edit_granted(run.get("snapshot", {})):
+                raise ValueError("A scoped edit base requires its canonical target revision.")
             result["edit_base_ref"] = edit_base_ref
         status = "failed" if failed else "completed"
         if row[0] in {"completed", "failed"}:
@@ -1708,6 +1726,22 @@ class WorkRunStore:
             "AND json_extract(data, '$.edit_base_ref')=? LIMIT 1",
             (run_id, segment_id, reference),
         ).fetchone() is not None
+
+    def edit_base_path(self, run_id: str, segment_id: str, reference: str, *, before_response_id: str) -> str | None:
+        """Resolve one canonical target from reads returned before the requesting model call."""
+        rows = self.connection.execute(
+            "SELECT DISTINCT json_extract(t.data, '$.edit_base_path') FROM tool_steps t "
+            "JOIN model_steps m ON m.run_id=t.run_id AND m.segment_id=t.segment_id AND m.response_id=t.response_id "
+            "JOIN model_steps request ON request.run_id=t.run_id AND request.segment_id=t.segment_id "
+            "AND request.response_id=? WHERE t.run_id=? AND t.segment_id=? AND t.status='completed' "
+            "AND m.status='completed' AND m.position < request.position "
+            "AND json_extract(t.data, '$.name')='helios_project_read_file' "
+            "AND json_extract(t.data, '$.edit_base_ref')=?",
+            (before_response_id, run_id, segment_id, reference),
+        ).fetchall()
+        if len(rows) != 1 or not isinstance(rows[0][0], str) or not rows[0][0]:
+            return None
+        return rows[0][0]
 
     def _advance_workspace_write(self, attempt: ProjectWriteAttempt, manifest: str) -> None:
         """Persist the new manifest and the retirement boundary in the tool result transaction."""
@@ -2083,6 +2117,7 @@ class WorkRunStore:
         expected_segment_id: str, expected_execution_revision: int,
         expected_proposal_revision: int | None = None, for_action_review: bool = False,
         replace_action_review: bool = False,
+        call: dict | None = None,
     ) -> int:
         """Write an exact proposal under the caller's transaction and revision checks."""
         run_id = run["id"]
@@ -2092,7 +2127,8 @@ class WorkRunStore:
                 or run.get("pending_handoff")
                 or run["execution_segment_id"] != expected_segment_id
                 or run["execution_revision"] != expected_execution_revision
-                or not self._owns_proposal_target(run, change_set.operations[0].base)):
+                or not self._owns_proposal_target(run, change_set.operations[0].base,
+                                                  call=call if for_action_review else None)):
             raise ProjectProposalError("proposal_scope_changed")
         previous = self.connection.execute(
             "SELECT segment_id, revision, published_at, review_sha256, data FROM work_project_proposals WHERE run_id=?",
@@ -2106,7 +2142,7 @@ class WorkRunStore:
             if (digest, payload) == (previous[3], previous[4]):
                 return current_revision
             try:
-                if self._proposal_change_set(run, previous[4], previous[3]) == change_set:
+                if self._proposal_change_set(run, previous[4], previous[3], call=call) == change_set:
                     return current_revision
             except ProjectProposalError:
                 # A damaged draft may be replaced only with its current draft revision.
@@ -2136,7 +2172,7 @@ class WorkRunStore:
             self._save_run(run)
         return revision
 
-    def _project_action_review(self, run: dict, revision: int) -> ProjectActionReview:
+    def _project_action_review(self, run: dict, revision: int, *, call: dict) -> ProjectActionReview:
         """Read the private draft and bind its exact bytes to the action intent."""
         if type(revision) is not int or revision < 1 or revision != run.get("action_review_revision"):
             raise ProjectProposalError("proposal_revision_changed")
@@ -2148,7 +2184,7 @@ class WorkRunStore:
         if row is None:
             raise ProjectProposalError("proposal_revision_changed")
         digest, payload, created_at = row
-        proposal = self._proposal_change_set(run, payload, digest).operations[0]
+        proposal = self._proposal_change_set(run, payload, digest, call=call).operations[0]
         intent = WorkActionIntent("workspace", proposal.base.path, "change", f"{revision}:{digest}")
         return ProjectActionReview(proposal, intent, {"revision": revision, "sha256": digest}, created_at)
 
@@ -2168,9 +2204,9 @@ class WorkRunStore:
             revision = self._save_project_proposal(
                 run, change_set, encoded, expected_segment_id=expected_segment_id,
                 expected_execution_revision=expected_execution_revision,
-                for_action_review=True, replace_action_review=True,
+                for_action_review=True, replace_action_review=True, call=call,
             )
-            review = self._project_action_review(run, revision)
+            review = self._project_action_review(run, revision, call=call)
             self._record_approval_request(run, call, review.intent, review.identity)
         return self._finish_approval_request(run_id)
 
@@ -2194,8 +2230,10 @@ class WorkRunStore:
             raise ProjectProposalError("proposal_data_unavailable") from None
         if self.get(run["id"], run["conversation_id"]) != run:
             raise ProjectProposalError("approval_conflict")
-        saved = self._project_action_review(run, proposal_revision)
-        if call is None or saved.identity != review or saved.intent.fingerprint(call) != approval["fingerprint"]:
+        if call is None:
+            raise ProjectProposalError("approval_action_changed")
+        saved = self._project_action_review(run, proposal_revision, call=call)
+        if saved.identity != review or saved.intent.fingerprint(call) != approval["fingerprint"]:
             raise ProjectProposalError("approval_action_changed")
         return saved
 
@@ -2246,7 +2284,7 @@ class WorkRunStore:
                 raise ValueError
         except (KeyError, TypeError, ValueError, RecursionError):
             raise ProjectProposalError("proposal_approval_required") from None
-        saved = self._project_action_review(run, review["revision"])
+        saved = self._project_action_review(run, review["revision"], call={**call, "response_id": response_id})
         if saved.identity != review or saved.intent.fingerprint(call) != fingerprint:
             raise ProjectProposalError("proposal_revision_changed")
         return saved.proposal, review
@@ -2276,12 +2314,30 @@ class WorkRunStore:
         return attempt, True
 
     @staticmethod
-    def _owns_proposal_target(run: dict, base: ProjectTargetRevision) -> bool:
-        """Keep the existing single-file grant bound to its original Workspace and path."""
-        snapshot = run.get("snapshot", {})
-        workspace = snapshot.get("workspace", {})
+    def _matches_target_workspace(run: dict, base: ProjectTargetRevision) -> bool:
+        """Require exact Workspace binding before resolving any proposed file target."""
+        workspace = run.get("snapshot", {}).get("workspace", {})
         binding = (workspace.get("root"), workspace.get("session_id"), workspace.get("revision"))
-        return snapshot.get("proposal_target") == base.path and binding == base.workspace[:3]
+        return binding == base.workspace[:3]
+
+    def _owns_proposal_target(self, run: dict, base: ProjectTargetRevision, *, call: dict | None = None) -> bool:
+        """Verify a legacy pinned path or the exact read-backed target of a scoped edit call."""
+        snapshot = run.get("snapshot", {})
+        if not self._matches_target_workspace(run, base):
+            return False
+        if "proposal_target" in snapshot:
+            return pinned_edit_target(snapshot) == base.path
+        if call is None or call.get("name") != PROJECT_EDIT_FUNCTION or not workspace_edit_granted(snapshot):
+            return False
+        try:
+            requested = parse_model_edit(call)
+            segment_id = self._segment_id(run)
+            reference = edit_base_reference(run["id"], segment_id, base.reference)
+            return (requested.base_ref == reference
+                    and self.edit_base_path(run["id"], segment_id, reference,
+                                            before_response_id=call["response_id"]) == base.path)
+        except (KeyError, TypeError, ValueError):
+            return False
 
     @staticmethod
     def proposal_matches_branch(run: dict, messages: list[Message]) -> bool:
@@ -2298,7 +2354,7 @@ class WorkRunStore:
 
     def _proposal_row(self, run: dict, revision: int | None = None) -> tuple | None:
         """Select a published review or a draft owned by the final execution segment."""
-        if run["status"] != "completed" or not run.get("snapshot", {}).get("proposal_target"):
+        if run["status"] != "completed" or pinned_edit_target(run.get("snapshot", {})) is None:
             return None
         return self.connection.execute(
             "SELECT revision, created_at, published_at, review_sha256, data FROM work_project_proposals "
@@ -2307,10 +2363,10 @@ class WorkRunStore:
             (run["id"], run["execution_segment_id"], run.get("action_review_revision"), revision, revision),
         ).fetchone()
 
-    def _proposal_change_set(self, run: dict, payload: str, digest: str) -> ProjectChangeSet:
-        """Read the exact review under the current single-file storage grant."""
+    def _proposal_change_set(self, run: dict, payload: str, digest: str, *, call: dict | None = None) -> ProjectChangeSet:
+        """Read the exact review under its pinned or action-specific grant."""
         change_set = ProjectChangeSet.from_saved(payload, digest)
-        if len(change_set.operations) != 1 or not self._owns_proposal_target(run, change_set.operations[0].base):
+        if len(change_set.operations) != 1 or not self._owns_proposal_target(run, change_set.operations[0].base, call=call):
             raise ProjectProposalError("proposal_data_unavailable")
         return change_set
 
@@ -2572,8 +2628,7 @@ class WorkRunStore:
         """Seal the exact review against the run, approval, and call identities."""
         return sha256(_json([run_id, approval, content]).encode("utf-8")).hexdigest()
 
-    @staticmethod
-    def _saved_edit_review(run: dict, segment_id: str, response_id: str, call_id: str, data: dict) -> dict:
+    def _saved_edit_review(self, run: dict, segment_id: str, response_id: str, call_id: str, data: dict) -> dict:
         """Return the locally sealed diff independently of current file contents."""
         try:
             approval, saved = data["approval"], data["edit_review"]
@@ -2583,9 +2638,20 @@ class WorkRunStore:
                     or (approval["segment_id"], approval["response_id"], approval["call_id"]) != (segment_id, response_id, call_id)
                     or approval["decision"] not in {"approve", "deny"}
                     or set(content) != {"path", "created_at", "hunks", "added_lines", "removed_lines"}
-                    or content["path"] != run["snapshot"]["proposal_target"]
                     or len(_json(content).encode("utf-8")) > MAX_PROPOSAL_RECORD_BYTES
                     or WorkRunStore._edit_review_checksum(run["id"], approval, content) != saved["sha256"]):
+                raise ValueError
+            snapshot = run["snapshot"]
+            if not isinstance(snapshot, dict):
+                raise ValueError
+            if "proposal_target" in snapshot:
+                target = pinned_edit_target(snapshot)
+            elif recorded_workspace_edit_grant(snapshot):
+                reference = recorded_edit_base_ref(data)
+                target = self.edit_base_path(run["id"], segment_id, reference, before_response_id=response_id)
+            else:
+                raise ValueError
+            if not isinstance(target, str) or content["path"] != target:
                 raise ValueError
             intent = WorkActionIntent("workspace", content["path"], "change", f'{review["revision"]}:{review["sha256"]}')
             if intent.fingerprint(data) != approval["fingerprint"]:

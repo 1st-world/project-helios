@@ -358,8 +358,8 @@ class WindowsProjectWrite:
         """Recheck the approved parent and the policy without opening the target by path."""
         self.reader.check_recovery_parent(self.base)
 
-    def stage_edit(self, replacement, result_sha256):
-        """Create and flush the replacement while holding the exact original file."""
+    def open_edit_target(self):
+        """Verify the original file and supported metadata without creating a stage."""
         self.pin_parent()
         self.original = self.files.enter_context(self.api.file(self.parent, self.target.name, restore_times=True))
         _verify_open_file(self.original, self.target, self.base.file_identity, self.base.content_sha256)
@@ -369,6 +369,11 @@ class WindowsProjectWrite:
             raise ProjectProposalError("project_write_metadata_unsupported")
         self.api.require_plain_data(self.original)
         self.original_security = self.api.security(self.original)
+
+    def stage_edit(self, replacement, result_sha256):
+        """Create and flush the replacement while holding the exact original file."""
+        self.open_edit_target()
+        attributes = self.base.file_identity[5]
         check_local_cancelled()
         self.stage = self.files.enter_context(self.api.file(self.parent, self.stage_path.name, create=True))
         if self.stage.write(replacement) != len(replacement):
