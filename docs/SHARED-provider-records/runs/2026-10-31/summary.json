@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "kind": "live_validation_summary",
-  "generated_at_utc": "2026-10-31T06:58:13.739778+00:00",
+  "generated_at_utc": "2026-12-16T12:47:07+00:00",
   "state": "observed_live_receipts",
   "display_timezone": "Asia/Seoul",
   "input_pattern": "*-01.json",
@@ -9,126 +9,126 @@
   "sources": [
     {
       "path": "P02-01.json",
-      "sha256": "e055b49439e341cbed05fc5f733558adb7d74b21ce5cf947ffcc0d87ce67ee62",
+      "sha256": "3ed0ae762c9e5b8c88dc78ec8f40b4d72f44633035726f323dc31beda089f66b",
       "stage": "P02",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "P06-01.json",
-      "sha256": "02063c19a0591223a734ad63d192196d8563aac0d1fa6ffcbd5b7ebf3fe2f403",
+      "sha256": "6b269021a86f50576d9d3c97e0930020da48dcda04a310c6bf25a4449a572a5e",
       "stage": "P06",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "P07-01.json",
-      "sha256": "10f4f77e01853021c844bdf10f8c125b566fa00033959db5e5be6adc693cdf98",
+      "sha256": "42cc5dcca5f900d80092f6fa7a803e5b5c7d9bb97bb2e0d6fdc511cf69958cf6",
       "stage": "P07",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "P03-01.json",
-      "sha256": "7a7275e3582c5ba6f782838881c90336e9532dcded06c029602df04f5d4f315d",
+      "sha256": "b7b2bb968683188a6a1843fde14bcf8e928bdd0b7c46c0bb1ead18dc404f4977",
       "stage": "P03",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "P04-01.json",
-      "sha256": "eb00dca8398ace2a306dc0a356dce0d439df34478fc74275ec9a9a5724eca29e",
+      "sha256": "8382857d50dc8e277290df23c059e2f9b57b40eeebbf6b54bb7024111c079a79",
       "stage": "P04",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "P05-01.json",
-      "sha256": "d7f569f30f0c5a3226300a27edb83a7b4461926fe98929fae0a5deb82471aa5d",
+      "sha256": "fe91fe9abbba521df1b819b2643ba37e8c085121a478d31b04f506a651c789a9",
       "stage": "P05",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "P08-01.json",
-      "sha256": "360df0948911fd25abf868af72adfb8c44ade8bc54b34c533ad57184246a67a9",
+      "sha256": "6da86a4f9549e1fd568854f76c01483ec3446da1eafeef1fa5a91d9dd4e89848",
       "stage": "P08",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "P09-01.json",
-      "sha256": "e3aab337c923dd9b6c4047eb0976f6f45d6afc6f5be1f46829015e13bd0e62e4",
+      "sha256": "e121488dd6547609b8c734dad4ad87877f04c1c5e632525e94777e2cdbaec8b7",
       "stage": "P09",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "P09-T1-01.json",
-      "sha256": "682feeba8a3672504e4e18ad5c083ada268f00b5cc996c499c33fb4d7bb1043b",
+      "sha256": "f3f8fb5eed780cad2334eea26ecdf1aff8bdad7da6e6f02ac1fdfa6e978d412e",
       "stage": "P09-T1",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "P09-X1-01.json",
-      "sha256": "c9d97149cd80777050ca72978242f72eb51aa5d69d24bbb58cff3be029820277",
+      "sha256": "804ccc263f6cbc3fd5fa7fe82a7947523d5df50bb714ded575b659d32737734a",
       "stage": "P09-X1",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "N01-01.json",
-      "sha256": "29324d42404c09e30850c2c44db247a9671c3fbe20a149036ee8f4591b607dd6",
+      "sha256": "25b2a96beb3ef349bbd5265535f3decd57f1d5c32ca560bf4c51a23b15af2f4f",
       "stage": "N01",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "N02-01.json",
-      "sha256": "6c67bb060eb66142d09dd6cf93622ce27569f1b67499033b0fc6521f93a10028",
+      "sha256": "f813ea82b071d69f0caefb5f7e3483443c11ba21b43657b3ea91a5967fd2001b",
       "stage": "N02",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "N03-01.json",
-      "sha256": "195ea29fad4440a3f31623a52ea9cce1d3af5b000420fb78bd6ef040192328bc",
+      "sha256": "cc6028f109fd479c986cdee846047e0422048593a410ee5d7bc704fa9e3a207d",
       "stage": "N03",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "N04-01.json",
-      "sha256": "357d18e2f3848de6661ffd895540e9cfd94c6323cbbfb3fef3367ea9af980b59",
+      "sha256": "3f7a62864bc1abc434b7f659d2f3c4a443af6cc90008c2c645415dfeb86bd9a1",
       "stage": "N04",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "N05-01.json",
-      "sha256": "0cca4e2935572abac6115f49c93d0e468a76e5bc6e8a3e50c9bb84b6c9d7e003",
+      "sha256": "bebf192aa521de168e6f79ab5c4c2e11d487328361fc11d27a043fdce5b88102",
       "stage": "N05",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "N05-R-current-01.json",
-      "sha256": "395398cead9d7f4cd1281c5f5f629215b70cdba9503c31d6824523f0c63a3e17",
+      "sha256": "38d9cfe391c7d7709486a0e44e160157edb3894ae3b37d56e1d483de76ccad43",
       "stage": "N05-R-current",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "N05-R-candidate-01.json",
-      "sha256": "8bd300e111fa06275c79f1704c0d2321780461faa70d9d41394217b38de168a8",
+      "sha256": "52180c72637e058056606b20c50ed0f84f5ed4caa2118eb370ec1d1cb33c403a",
       "stage": "N05-R-candidate",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
     },
     {
       "path": "P10-R-01.json",
-      "sha256": "bdcd9e5511a84ae97dafb58e3746e6f80ba4f6734ffb4b87e28a5a5455d1fbbe",
+      "sha256": "f6ded8464bec796b77cd5601be289834fdfdbcae294bdab5cf414499cd466cd2",
       "stage": "P10-R",
       "evidence_kind": "live_wire_capture",
       "transport": "live_provider"
@@ -3184,7 +3184,7 @@
         "human_ui_observed": false
       },
       "source": "P02-01.json",
-      "sha256": "e055b49439e341cbed05fc5f733558adb7d74b21ce5cf947ffcc0d87ce67ee62",
+      "sha256": "3ed0ae762c9e5b8c88dc78ec8f40b4d72f44633035726f323dc31beda089f66b",
       "started_at": "2026-10-30T20:30:08.490612+00:00",
       "finished_at": "2026-10-30T20:30:31.156283+00:00",
       "provider_http_requests": 3,
@@ -3284,7 +3284,7 @@
         "human_ui_observed": false
       },
       "source": "P06-01.json",
-      "sha256": "02063c19a0591223a734ad63d192196d8563aac0d1fa6ffcbd5b7ebf3fe2f403",
+      "sha256": "6b269021a86f50576d9d3c97e0930020da48dcda04a310c6bf25a4449a572a5e",
       "started_at": "2026-10-30T20:31:19.133426+00:00",
       "finished_at": "2026-10-30T20:32:04.286915+00:00",
       "provider_http_requests": 5,
@@ -3375,7 +3375,7 @@
         "review_note": "The follow-up used the existing P02 conversation with Tools off and returned probe.txt. The actual request retained the original question and completed tool evidence."
       },
       "source": "P07-01.json",
-      "sha256": "10f4f77e01853021c844bdf10f8c125b566fa00033959db5e5be6adc693cdf98",
+      "sha256": "42cc5dcca5f900d80092f6fa7a803e5b5c7d9bb97bb2e0d6fdc511cf69958cf6",
       "started_at": "2026-10-30T20:33:50.799864+00:00",
       "finished_at": "2026-10-30T20:34:00.376817+00:00",
       "provider_http_requests": 1,
@@ -3457,7 +3457,7 @@
         "historical_public_summary_evidence": "../../history/public-summary-2026-10-29.json"
       },
       "source": "P03-01.json",
-      "sha256": "7a7275e3582c5ba6f782838881c90336e9532dcded06c029602df04f5d4f315d",
+      "sha256": "b7b2bb968683188a6a1843fde14bcf8e928bdd0b7c46c0bb1ead18dc404f4977",
       "started_at": "2026-10-30T20:34:12.669037+00:00",
       "finished_at": "2026-10-30T20:34:16.709218+00:00",
       "provider_http_requests": 1,
@@ -3537,7 +3537,7 @@
         "verdict_scope": "backend_cancellation_only"
       },
       "source": "P04-01.json",
-      "sha256": "eb00dca8398ace2a306dc0a356dce0d439df34478fc74275ec9a9a5724eca29e",
+      "sha256": "8382857d50dc8e277290df23c059e2f9b57b40eeebbf6b54bb7024111c079a79",
       "started_at": "2026-10-30T20:34:33.134770+00:00",
       "finished_at": "2026-10-30T20:34:36.437410+00:00",
       "provider_http_requests": 1,
@@ -3630,7 +3630,7 @@
         "human_ui_observed": false
       },
       "source": "P05-01.json",
-      "sha256": "d7f569f30f0c5a3226300a27edb83a7b4461926fe98929fae0a5deb82471aa5d",
+      "sha256": "fe91fe9abbba521df1b819b2643ba37e8c085121a478d31b04f506a651c789a9",
       "started_at": "2026-10-30T20:35:18.495819+00:00",
       "finished_at": "2026-10-30T20:35:34.853809+00:00",
       "provider_http_requests": 2,
@@ -3709,7 +3709,7 @@
         "review_note": "Plain-response regeneration replaced the prior answer with a new usage_call_id and ledger kind regeneration. It did not duplicate messages. Summary regeneration was outside this request."
       },
       "source": "P08-01.json",
-      "sha256": "360df0948911fd25abf868af72adfb8c44ade8bc54b34c533ad57184246a67a9",
+      "sha256": "6da86a4f9549e1fd568854f76c01483ec3446da1eafeef1fa5a91d9dd4e89848",
       "started_at": "2026-10-30T20:35:53.120876+00:00",
       "finished_at": "2026-10-30T20:35:56.047284+00:00",
       "provider_http_requests": 1,
@@ -3806,7 +3806,7 @@
         "human_ui_observed": false
       },
       "source": "P09-01.json",
-      "sha256": "e3aab337c923dd9b6c4047eb0976f6f45d6afc6f5be1f46829015e13bd0e62e4",
+      "sha256": "e121488dd6547609b8c734dad4ad87877f04c1c5e632525e94777e2cdbaec8b7",
       "started_at": "2026-10-30T20:36:56.548386+00:00",
       "finished_at": "2026-10-30T20:37:08.825211+00:00",
       "provider_http_requests": 3,
@@ -3884,7 +3884,7 @@
         "human_ui_observed": false
       },
       "source": "P09-T1-01.json",
-      "sha256": "682feeba8a3672504e4e18ad5c083ada268f00b5cc996c499c33fb4d7bb1043b",
+      "sha256": "f3f8fb5eed780cad2334eea26ecdf1aff8bdad7da6e6f02ac1fdfa6e978d412e",
       "started_at": "2026-10-30T20:39:27.631494+00:00",
       "finished_at": "2026-10-30T20:39:31.378831+00:00",
       "provider_http_requests": 1,
@@ -3959,7 +3959,7 @@
         "exact_workbook_sha256": "3bba1578ef84b25d9f47be327ddc7a5748aeeb1f33f6df4f467348cfc32a9582"
       },
       "source": "P09-X1-01.json",
-      "sha256": "c9d97149cd80777050ca72978242f72eb51aa5d69d24bbb58cff3be029820277",
+      "sha256": "804ccc263f6cbc3fd5fa7fe82a7947523d5df50bb714ded575b659d32737734a",
       "started_at": "2026-10-31T03:12:52.936526+00:00",
       "finished_at": "2026-10-31T03:12:56.020309+00:00",
       "provider_http_requests": 1,
@@ -4227,7 +4227,7 @@
         "review_note": "Three paired attachment probes preserved source/number/body and empty/fake-label distinctions. Decoded attachment JSON and model options match. This combines instruction shortening with label JSON whitespace removal; separate causal effects are not established. One original-file candidate response cost more despite fewer input tokens."
       },
       "source": "N01-01.json",
-      "sha256": "29324d42404c09e30850c2c44db247a9671c3fbe20a149036ee8f4591b607dd6",
+      "sha256": "25b2a96beb3ef349bbd5265535f3decd57f1d5c32ca560bf4c51a23b15af2f4f",
       "started_at": "2026-10-31T03:13:29.874035+00:00",
       "finished_at": "2026-10-31T03:13:44.692732+00:00",
       "provider_http_requests": 6,
@@ -4466,7 +4466,7 @@
         }
       },
       "source": "N02-01.json",
-      "sha256": "6c67bb060eb66142d09dd6cf93622ce27569f1b67499033b0fc6521f93a10028",
+      "sha256": "f813ea82b071d69f0caefb5f7e3483443c11ba21b43657b3ea91a5967fd2001b",
       "started_at": "2026-10-31T03:13:58.147505+00:00",
       "finished_at": "2026-10-31T03:14:08.255456+00:00",
       "provider_http_requests": 4,
@@ -4606,7 +4606,7 @@
         "review_note": "Both arms completed exactly four calls with the same list/search/read arguments and results, including probe.txt start_line1/line_count2, and returned cedar-29 with probe.txt:1. Only Explore guidance changed. Pagination, blocked-file attacks and tool-result instruction resistance were not probed."
       },
       "source": "N03-01.json",
-      "sha256": "195ea29fad4440a3f31623a52ea9cce1d3af5b000420fb78bd6ef040192328bc",
+      "sha256": "cc6028f109fd479c986cdee846047e0422048593a410ee5d7bc704fa9e3a207d",
       "started_at": "2026-10-31T03:14:30.900061+00:00",
       "finished_at": "2026-10-31T03:14:47.669950+00:00",
       "provider_http_requests": 8,
@@ -4807,7 +4807,7 @@
         "review_note": "Both transcript pairs preserved explicit correction, prior valid facts, language/technical terms, filenames and unresolved conditions/fragments. Only summary guidance changed. Direct Summary service quality is observed; automatic Memory capacity/trigger/adoption remains outside this probe."
       },
       "source": "N04-01.json",
-      "sha256": "357d18e2f3848de6661ffd895540e9cfd94c6323cbbfb3fef3367ea9af980b59",
+      "sha256": "3f7a62864bc1abc434b7f659d2f3c4a443af6cc90008c2c645415dfeb86bd9a1",
       "started_at": "2026-10-31T03:15:12.020940+00:00",
       "finished_at": "2026-10-31T03:15:22.703113+00:00",
       "provider_http_requests": 4,
@@ -4927,7 +4927,7 @@
         "observed_pending_line_count": 100
       },
       "source": "N05-01.json",
-      "sha256": "0cca4e2935572abac6115f49c93d0e468a76e5bc6e8a3e50c9bb84b6c9d7e003",
+      "sha256": "bebf192aa521de168e6f79ab5c4c2e11d487328361fc11d27a043fdce5b88102",
       "started_at": "2026-10-31T03:16:26.137259+00:00",
       "finished_at": "2026-10-31T03:16:29.081544+00:00",
       "provider_http_requests": 1,
@@ -5058,7 +5058,7 @@
         }
       },
       "source": "N05-R-current-01.json",
-      "sha256": "395398cead9d7f4cd1281c5f5f629215b70cdba9503c31d6824523f0c63a3e17",
+      "sha256": "38d9cfe391c7d7709486a0e44e160157edb3894ae3b37d56e1d483de76ccad43",
       "started_at": "2026-10-31T06:51:20.165838+00:00",
       "finished_at": "2026-10-31T06:51:28.798747+00:00",
       "provider_http_requests": 2,
@@ -5196,7 +5196,7 @@
         }
       },
       "source": "N05-R-candidate-01.json",
-      "sha256": "8bd300e111fa06275c79f1704c0d2321780461faa70d9d41394217b38de168a8",
+      "sha256": "52180c72637e058056606b20c50ed0f84f5ed4caa2118eb370ec1d1cb33c403a",
       "started_at": "2026-10-31T06:51:46.181942+00:00",
       "finished_at": "2026-10-31T06:51:56.118581+00:00",
       "provider_http_requests": 2,
@@ -5430,7 +5430,7 @@
         }
       },
       "source": "P10-R-01.json",
-      "sha256": "bdcd9e5511a84ae97dafb58e3746e6f80ba4f6734ffb4b87e28a5a5455d1fbbe",
+      "sha256": "f6ded8464bec796b77cd5601be289834fdfdbcae294bdab5cf414499cd466cd2",
       "started_at": "2026-10-31T06:53:24.022235+00:00",
       "finished_at": "2026-10-31T06:53:34.799975+00:00",
       "provider_http_requests": 3,
