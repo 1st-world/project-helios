@@ -3020,9 +3020,10 @@ async def relay_native_picker(
             return
         previous = None
         while True:
-            if session.result != previous:
-                await websocket.send_json(session.result)
-                previous = dict(session.result)
+            current = dict(session.result)
+            if current != previous:
+                await websocket.send_json(current)
+                previous = current
             try:
                 command = await asyncio.wait_for(
                     websocket.receive_json(), timeout=1
