@@ -466,7 +466,7 @@ class ProjectExplorer:
         proposal = await run_local(
             prepare_model_edit, copy(self.workspace), path, self.protected,
             saved.get("selected_files", []), requested, self.run_id, self.segment_id,
-            verify_writer=self.workspace_edit,
+            workspace_scope=self.workspace_edit,
         )
         await self._verify_workspace()
         self._check_limits()
@@ -583,6 +583,7 @@ class ProjectExplorer:
                             self._guard()
                             edit_base_ref = None
                             edit_base = None
+                            edit_base_error = None
                             if name == "read_file" and "error" not in payload and isinstance(payload.get("scope"), str) and (
                                 self.workspace_edit or payload["scope"] == self.edit_target
                             ):
@@ -596,15 +597,16 @@ class ProjectExplorer:
                                             capture_edit_base, copy(self.workspace), self.edit_target, self.protected,
                                             payload, self.run_id, self.segment_id,
                                         )
-                                except (ProjectReadError, ProjectProposalError):
+                                except (ProjectReadError, ProjectProposalError) as exc:
                                     # The read remains an observation even if it cannot provide an edit base.
-                                    pass
+                                    if self.workspace_edit:
+                                        edit_base_error = exc.code
                                 self._guard()
                             self.store.tool_result(
                                 self.run_id, call["response_id"], call["call_id"], text,
                                 failed="error" in payload,
                                 references=project_references(name, arguments, payload),
-                                edit_base_ref=edit_base_ref, edit_base=edit_base,
+                                edit_base_ref=edit_base_ref, edit_base=edit_base, edit_base_error=edit_base_error,
                             )
                             yield {**tool_event, "phase": "tool_completed", "failed": "error" in payload}
                         if boundary:

@@ -1654,7 +1654,7 @@ class WorkRunStore:
         self, run_id: str, response_id: str, call_id: str, output: str, *,
         failed: bool = False, references: list[dict] | None = None,
         workspace_write: tuple[ProjectWriteAttempt, str] | None = None, edit_base_ref: str | None = None,
-        edit_base: VerifiedEditRead | None = None,
+        edit_base: VerifiedEditRead | None = None, edit_base_error: str | None = None,
     ) -> None:
         """Record the original tool result once, rejecting conflicting retransmissions."""
         if not isinstance(output, str):
@@ -1686,6 +1686,13 @@ class WorkRunStore:
             if edit_base is None and workspace_edit_granted(run.get("snapshot", {})):
                 raise ValueError("A scoped edit base requires its canonical target revision.")
             result["edit_base_ref"] = edit_base_ref
+        if edit_base_error is not None:
+            if (failed or data.get("name") != "helios_project_read_file" or edit_base_ref is not None
+                    or not workspace_edit_granted(run.get("snapshot", {}))
+                    or not isinstance(edit_base_error, str)
+                    or not re.fullmatch(r"[a-z0-9_]{1,80}", edit_base_error)):
+                raise ValueError("An edit eligibility error requires a successful scoped file read.")
+            result["edit_base_error"] = edit_base_error
         status = "failed" if failed else "completed"
         if row[0] in {"completed", "failed"}:
             if row[0] != status or _json(data) != _json(result):
@@ -1727,10 +1734,12 @@ class WorkRunStore:
             (run_id, segment_id, reference),
         ).fetchone() is not None
 
-    def edit_base_path(self, run_id: str, segment_id: str, reference: str, *, before_response_id: str) -> str | None:
-        """Resolve one canonical target from reads returned before the requesting model call."""
+    def edit_base_path(
+        self, run_id: str, segment_id: str, reference: str, *, before_response_id: str, current: bool = True,
+    ) -> str | None:
+        """Resolve a prior read, requiring a post-write read when authorizing a new action."""
         rows = self.connection.execute(
-            "SELECT DISTINCT json_extract(t.data, '$.edit_base_path') FROM tool_steps t "
+            "SELECT json_extract(t.data, '$.edit_base_path'), m.position, t.position FROM tool_steps t "
             "JOIN model_steps m ON m.run_id=t.run_id AND m.segment_id=t.segment_id AND m.response_id=t.response_id "
             "JOIN model_steps request ON request.run_id=t.run_id AND request.segment_id=t.segment_id "
             "AND request.response_id=? WHERE t.run_id=? AND t.segment_id=? AND t.status='completed' "
@@ -1739,9 +1748,33 @@ class WorkRunStore:
             "AND json_extract(t.data, '$.edit_base_ref')=?",
             (before_response_id, run_id, segment_id, reference),
         ).fetchall()
-        if len(rows) != 1 or not isinstance(rows[0][0], str) or not rows[0][0]:
+        paths = {row[0] for row in rows}
+        if len(paths) != 1 or not isinstance(rows[0][0], str) or not rows[0][0]:
             return None
-        return rows[0][0]
+        path = rows[0][0]
+        if current:
+            # Project only the boundaries without loading prepared inputs or triggering lazy expiration.
+            try:
+                row = self.connection.execute(
+                    "SELECT json_type(context), json_type(context, '$.workspace_write_boundaries'), "
+                    "json_extract(context, '$.workspace_write_boundaries') FROM ("
+                    "SELECT CASE WHEN s.position=0 THEN r.data ELSE c.data END AS context "
+                    "FROM work_execution_segments s LEFT JOIN work_resume_contexts r ON r.run_id=s.run_id "
+                    "LEFT JOIN work_segment_contexts c ON c.run_id=s.run_id AND c.segment_id=s.id "
+                    "WHERE s.run_id=? AND s.id=?)", (run_id, segment_id),
+                ).fetchone()
+                if row is None or row[0] != "object" or row[1] not in {None, "object"}:
+                    return None
+                boundaries = decode_storage_json(row[2]) if row[1] == "object" else {}
+                if path in boundaries:
+                    boundary = boundaries[path]
+                    if (not isinstance(boundary, list) or len(boundary) != 2
+                            or not all(type(position) is int and position >= 0 for position in boundary)
+                            or not any([model, tool] > boundary for _, model, tool in rows)):
+                        return None
+            except (sqlite3.Error, TypeError, ValueError, RecursionError):
+                return None
+        return path
 
     def _advance_workspace_write(self, attempt: ProjectWriteAttempt, manifest: str) -> None:
         """Persist the new manifest and the retirement boundary in the tool result transaction."""
@@ -2648,7 +2681,7 @@ class WorkRunStore:
                 target = pinned_edit_target(snapshot)
             elif recorded_workspace_edit_grant(snapshot):
                 reference = recorded_edit_base_ref(data)
-                target = self.edit_base_path(run["id"], segment_id, reference, before_response_id=response_id)
+                target = self.edit_base_path(run["id"], segment_id, reference, before_response_id=response_id, current=False)
             else:
                 raise ValueError
             if not isinstance(target, str) or content["path"] != target:
@@ -2802,8 +2835,8 @@ class WorkRunStore:
                 output = result.get("output")
                 if output is None:
                     raise WorkContextUnavailableError("A saved tool result is missing.")
-                if "edit_base_ref" in result:
-                    output = _json(edit_read_replay(output, result["edit_base_ref"]))
+                if "edit_base_ref" in result or "edit_base_error" in result:
+                    output = _json(edit_read_replay(output, result.get("edit_base_ref"), result.get("edit_base_error")))
                 items.append({
                     "type": "function_call_output", "call_id": call["call_id"],
                     "output": output,

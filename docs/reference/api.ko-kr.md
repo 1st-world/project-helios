@@ -296,7 +296,9 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 내부 `edit_project_files` 권한은 실행의 Workspace 범위에서 Explore를 포함하며 모델이 검증된 읽기를 통해 기존 파일의 편집 대상을 선택할 수 있게 합니다. 기존 `edit_project_file` 권한은 고정된 단일 대상을 사용합니다. 두 권한은 내부 검증용이며 공개 `/api/chat`과 Work tools 선택 엔드포인트는 프로젝트 작업의 도구로 Explore를 받습니다.
 
-파일 읽기에 성공하면 같은 구간의 모델 재생 입력에 `edit_base_ref`를 포함할 수 있습니다. 읽기 결과에 UTF-8 BOM이 포함되면 `edit_content_start: 3`으로 편집 가능한 첫 바이트를 표시합니다. `helios_project_edit_file`은 발급된 참조를 `base_ref`로 받고 교체할 내용을 순서대로 받습니다. 범위 기반 권한은 같은 실행과 구간에서 앞서 완료한 읽기 기록으로 대상을 확인합니다. 편집 기준이 없거나 일치하지 않거나 달라졌으면 도구 결과에 `proposal_base_mismatch`를 기록하고 다음 모델 호출 전에 Workspace 근거 정책을 적용합니다. 지원하지 않는 쓰기 경로나 메타데이터도 승인 요청 전에 도구 오류로 반환합니다.
+파일 읽기에 성공하면 같은 구간의 모델 재생 입력에 `edit_base_ref`를 포함할 수 있습니다. 읽기 결과에 UTF-8 BOM이 포함되면 `edit_content_start: 3`으로 편집 가능한 첫 바이트를 표시합니다. 범위 기반 권한에서 읽은 내용으로 편집 기준을 만들 수 없으면 `edit_base_error.code`에 사유를 표시합니다. 확인된 비텍스트 형식의 경우 `project_edit_unsupported_format`을 반환합니다. 이러한 필드는 같은 구간의 모델 재생 입력에만 포함하며 저장된 읽기 결과는 변경하지 않습니다.
+
+`helios_project_edit_file`은 발급된 참조를 `base_ref`로 받고 교체할 내용을 순서대로 받습니다. 범위 기반 권한은 같은 실행과 구간에서 앞서 완료한 읽기 기록으로 대상을 확인합니다. 쓰기가 확인되면 해당 파일의 기존 편집 참조를 폐기합니다. 다른 파일의 유효한 참조는 유지하며 수정한 파일은 다시 확인한 읽기로 새로운 편집 기준을 만들 수 있습니다. 편집 기준이 없거나 일치하지 않거나 폐기 또는 변경되었으면 도구 결과에 `proposal_base_mismatch`를 기록하고 다음 모델 호출 전에 Workspace 근거 정책을 적용합니다. 지원하지 않는 쓰기 경로나 메타데이터도 승인 요청 전에 도구 오류로 반환합니다.
 
 파일 변경이 승인을 기다리면 대화와 작업 이력 API가 반환하는 현재 `approval_run`에 `pending_change_review`가 포함됩니다. 페이지로 나뉜 작업 이력의 해당 항목과 활동 조회의 `run` 객체에도 같은 정보가 포함됩니다. 이 필드는 `approval_revision`, `proposal_revision`, `approval_expires_at`을 담습니다. 편집 메타데이터에는 원래 호출 인자가 포함되지 않습니다. `GET /api/conversations/{conversation_id}/work-runs/{run_id}/change-review`는 두 리비전을 쿼리 매개변수로 받아 정확한 대기 호출, 저장된 검토 자료의 체크섬, 원래 메시지와 Workspace 바인딩을 확인합니다.
 
