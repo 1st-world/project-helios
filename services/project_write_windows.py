@@ -170,9 +170,10 @@ class _WindowsFiles:
             raise ctypes.WinError(self.dos_error(status))
 
     @contextmanager
-    def directory(self, path):
-        """Keep a directory from being renamed through ordinary Windows sharing."""
-        handle = self.create(str(path), 0x80, _SHARE_READ | _SHARE_WRITE, None, _OPEN_EXISTING,
+    def directory(self, path, *, traverse=False):
+        """Pin a directory and permit native relative renames through a traversable handle."""
+        access = 0x80 | (0x20 if traverse else 0)  # Read attributes and optional traversal.
+        handle = self.create(str(path), access, _SHARE_READ | _SHARE_WRITE, None, _OPEN_EXISTING,
                              _OPEN_REPARSE_POINT | _BACKUP_SEMANTICS, None)
         if handle == _INVALID_HANDLE:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -295,16 +296,17 @@ class _WindowsFiles:
         """Mark only the opened file for deletion when its handle closes."""
         self._set(file, 4, wintypes.BOOL(True))  # FileDispositionInfo
 
-    def rename(self, file, name):
-        """Rename a verified source in its current parent without replacing a destination."""
+    def rename(self, file, name, *, parent=None):
+        """Rename a verified source without replacement, optionally relative to a pinned directory."""
         encoded = _leaf_bytes(name)
         buffer = ctypes.create_string_buffer(ctypes.sizeof(_RenameInfo) + len(encoded))
         info = _RenameInfo.from_buffer(buffer)
+        info.root = parent
         info.name_length = len(encoded)
         ctypes.memmove(ctypes.addressof(buffer) + _RenameInfo.name.offset, encoded, len(encoded))
         self._check_native(self.nt_set(
             self.handle(file), ctypes.byref(_IoStatus()), buffer, len(buffer), 10,
-        ))  # FileRenameInformation with NULL RootDirectory and one leaf.
+        ))  # FileRenameInformation with a relative leaf and optional RootDirectory.
 
 
 def _verify_open_file(file, path, expected, digest):
@@ -323,6 +325,162 @@ def _verify_open_file(file, path, expected, digest):
             or signature(path.lstat()) != signature(original)):
         raise ProjectTargetConflict("file_changed")
     return file_identity(original)
+
+
+def _pin_parent(api, files, reader, base, *, traverse=False):
+    """Hold and verify every ancestor for an approved directory entry."""
+    target = reader.root / base.path
+    for path, expected in zip(reversed(target.parents), base.parents, strict=True):
+        parent = files.enter_context(api.directory(path, traverse=traverse and path == target.parent))
+        api.inspect_directory(parent, expected)
+    api.require_ntfs(target.anchor, parent)
+    reader.check_recovery_parent(base)
+    return parent
+
+
+def _open_plain_original(api, files, parent, target, base):
+    """Hold an exact ordinary text file with supported NTFS metadata."""
+    original = files.enter_context(api.file(parent, target.name, restore_times=True))
+    _verify_open_file(original, target, base.file_identity, base.content_sha256)
+    attributes = base.file_identity[5]
+    if (not attributes or attributes & ~SUPPORTED_FILE_ATTRIBUTES or base.path.casefold() == WORKSPACE_IGNORE_FILE):
+        raise ProjectProposalError("project_write_metadata_unsupported")
+    api.require_plain_data(original)
+    return original, api.security(original)
+
+
+def _verify_vacancy(reader, base):
+    """Confirm vacancy relative to the same verified parent and exclusion policy."""
+    current = reader.capture_absence()
+    if current.path != base.path or current.parents != base.parents:
+        raise ProjectTargetConflict("path_changed")
+    if current.policy != base.policy:
+        raise ProjectTargetConflict("access_changed")
+
+
+def _plain_security_digest(api, file):
+    """Hash the security descriptor after verifying supported NTFS metadata."""
+    attrs = file_identity(os.fstat(file.fileno()))[5]
+    if not attrs or attrs & ~SUPPORTED_FILE_ATTRIBUTES:
+        raise ProjectProposalError("project_write_metadata_unsupported")
+    api.require_plain_data(file)
+    return sha256(api.security(file)).hexdigest()
+
+
+class WindowsProjectRename:
+    """Move one exact NTFS file between two pinned directory entries without replacement."""
+
+    def __init__(self, reader: ProjectTargetReader, base: ProjectTargetRevision,
+                 destination_reader: ProjectTargetReader, destination: ProjectVacantRevision):
+        """Hold both approved names and reject a move across a volume or authority boundary."""
+        if (not isinstance(base, ProjectTargetRevision) or not isinstance(destination, ProjectVacantRevision)
+                or base.workspace != destination.workspace or base.policy != destination.policy
+                or base.path.casefold() == destination.path.casefold()
+                or base.file_identity[0] != destination.parents[-1][0]):
+            raise ProjectProposalError("proposal_scope_changed")
+        require_change_target(base.path, b"")
+        require_change_target(destination.path, b"")
+        self.api = _WindowsFiles()
+        self.files = ExitStack()
+        self.reader, self.base = reader, base
+        self.destination_reader, self.destination = destination_reader, destination
+        self.source_path = reader.root / base.path
+        self.destination_path = destination_reader.root / destination.path
+
+    def __enter__(self):
+        """Own the native directory and file handles until the operation finishes."""
+        return self
+
+    def __exit__(self, *error):
+        """Release both directory chains and the original file handle."""
+        return self.files.__exit__(*error)
+
+    def pin_parents(self, *, publishing=False):
+        """Pin both chains, requesting traversal on the destination parent only for publication."""
+        self.source_parent = _pin_parent(self.api, self.files, self.reader, self.base)
+        self.destination_parent = _pin_parent(self.api, self.files, self.destination_reader, self.destination, traverse=publishing)
+        self.check_scope()
+
+    def check_scope(self):
+        """Revalidate the parent chains and policy at both approved entries."""
+        self.reader.check_recovery_parent(self.base)
+        self.destination_reader.check_recovery_parent(self.destination)
+
+    def prepare(self) -> str:
+        """Hold the approved source and verify the destination before reserving both names."""
+        self.pin_parents(publishing=True)
+        self.original, security = _open_plain_original(self.api, self.files, self.source_parent, self.source_path, self.base)
+        self.destination_reader.verify_absence(self.destination)
+        self.check_scope()
+        return sha256(security).hexdigest()
+
+    def _verify_original(self, file, path, attempt):
+        """Confirm the exact original's identity, bytes, and supported security metadata."""
+        _verify_open_file(file, path, self.base.file_identity, self.base.content_sha256)
+        if _plain_security_digest(self.api, file) != attempt.security_sha256:
+            raise ProjectProposalError("project_write_metadata_unsupported")
+
+    def publish(self, attempt):
+        """Move the held file to the pinned destination and verify both resulting names."""
+        if (attempt.kind != "rename" or attempt.status != "pending" or attempt.base != self.base
+                or attempt.destination != self.destination or attempt.artifact_id is not None):
+            raise ProjectProposalError("project_write_stage_changed")
+        self._verify_original(self.original, self.source_path, attempt)
+        self.check_scope()
+        self.destination_reader.verify_absence(self.destination)
+        self.api.rename(self.original, self.destination_path.name, parent=self.destination_parent)
+        self.check_scope()
+        actual = _verify_open_file(self.original, self.destination_path, None, self.base.content_sha256)
+        expected = self.base.file_identity
+        if actual[:2] == expected[:2] and actual[3:] == expected[3:] and actual[2] != expected[2]:
+            self.api.set_creation_time(self.original, expected[2])
+        try:
+            self._verify_original(self.original, self.destination_path, attempt)
+        except ProjectProposalError:
+            raise ProjectWriteMetadataUnverified("original_metadata_unverified") from None
+        _verify_vacancy(self.reader, self.base)
+        self.check_scope()
+
+    @staticmethod
+    def _entry(path):
+        """Observe occupancy and file identity without following or reading a competing entry."""
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino
+
+    def inspect(self, attempt) -> tuple[str, str]:
+        """Reconcile both names without moving, replacing, or deleting any entry."""
+        self.pin_parents()
+        source, destination = self._entry(self.source_path), self._entry(self.destination_path)
+        identity = self.base.file_identity[:2]
+        if source == destination == identity or (source != identity and destination != identity):
+            self.check_scope()
+            return "needs_recovery", "rename_original_unverified"
+        at_source = source == identity
+        parent = self.source_parent if at_source else self.destination_parent
+        path = self.source_path if at_source else self.destination_path
+        try:
+            original = self.files.enter_context(self.api.file(parent, path.name))
+            self._verify_original(original, path, attempt)
+        except ProjectProposalError:
+            return "needs_recovery", "original_metadata_unverified"
+        except (OSError, ProjectReadError):
+            return "needs_recovery", "rename_original_unverified"
+        if at_source:
+            if self._entry(self.destination_path) is None:
+                _verify_vacancy(self.destination_reader, self.destination)
+                result = "unchanged", "base_verified"
+            else:
+                result = "unchanged", "publication_target_occupied"
+        elif self._entry(self.source_path) is None:
+            _verify_vacancy(self.reader, self.base)
+            result = "applied", "rename_verified"
+        else:
+            result = "needs_recovery", "rename_source_occupied"
+        self.check_scope()
+        return result
 
 
 class WindowsProjectWrite:
@@ -351,13 +509,7 @@ class WindowsProjectWrite:
 
     def pin_parent(self):
         """Hold and verify each ancestor before opening any file relative to its parent."""
-        paths = tuple(reversed(self.target.parents))
-        for path, expected in zip(paths, self.base.parents, strict=True):
-            parent = self.files.enter_context(self.api.directory(path))
-            self.api.inspect_directory(parent, expected)
-        self.parent = parent
-        self.api.require_ntfs(self.target.anchor, parent)
-        self.check_scope()
+        self.parent = _pin_parent(self.api, self.files, self.reader, self.base)
 
     def check_scope(self):
         """Recheck the approved parent and the policy without opening the target by path."""
@@ -368,14 +520,7 @@ class WindowsProjectWrite:
         if not isinstance(self.base, ProjectTargetRevision):
             raise ProjectProposalError("proposal_scope_changed")
         self.pin_parent()
-        self.original = self.files.enter_context(self.api.file(self.parent, self.target.name, restore_times=True))
-        _verify_open_file(self.original, self.target, self.base.file_identity, self.base.content_sha256)
-        attributes = self.base.file_identity[5]
-        if (not attributes or attributes & ~SUPPORTED_FILE_ATTRIBUTES
-                or self.base.path.casefold() == WORKSPACE_IGNORE_FILE):
-            raise ProjectProposalError("project_write_metadata_unsupported")
-        self.api.require_plain_data(self.original)
-        self.original_security = self.api.security(self.original)
+        self.original, self.original_security = _open_plain_original(self.api, self.files, self.parent, self.target, self.base)
 
     def stage_edit(self, replacement, result_sha256):
         """Create and flush the replacement while holding the exact original file."""
@@ -415,11 +560,7 @@ class WindowsProjectWrite:
 
     def _plain_security_digest(self, file) -> str:
         """Verify the supported plain metadata and hash the security descriptor."""
-        attrs = file_identity(os.fstat(file.fileno()))[5]
-        if not attrs or attrs & ~SUPPORTED_FILE_ATTRIBUTES:
-            raise ProjectProposalError("project_write_metadata_unsupported")
-        self.api.require_plain_data(file)
-        return sha256(self.api.security(file)).hexdigest()
+        return _plain_security_digest(self.api, file)
 
     def _verify_creation_file(self, file, path, attempt):
         """Verify the recorded file identity, contents, and inherited security."""
@@ -517,11 +658,7 @@ class WindowsProjectWrite:
 
     def _verify_vacant_target(self):
         """Check that the approved name is absent under the same parent and policy."""
-        current = self.reader.capture_absence()
-        if current.path != self.base.path or current.parents != self.base.parents:
-            raise ProjectTargetConflict("path_changed")
-        if current.policy != self.base.policy:
-            raise ProjectTargetConflict("access_changed")
+        _verify_vacancy(self.reader, self.base)
 
     def verify_creation_stage(self, attempt) -> bool:
         """Confirm a private creation stage or its absence under the pinned parent."""

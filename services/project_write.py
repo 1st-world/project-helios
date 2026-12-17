@@ -18,10 +18,10 @@ from services.context_budget import ContextChangedError
 from services.local_work import run_local
 from services.project_access import ProjectReadError
 from services.project_change_set import ProjectChangeSet, verify_project_change_set
-from services.project_proposal import PreparedProjectCreate, PreparedProjectDelete, PreparedProjectProposal, ProjectProposalError, verify_project_edit
+from services.project_proposal import PreparedProjectCreate, PreparedProjectDelete, PreparedProjectProposal, PreparedProjectRename, ProjectProposalError, verify_project_edit
 from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision
 from services.project_write_journal import ProjectWriteAttempt, ProjectWriteJournal, inspect_project_write
-from services.project_write_windows import ProjectWriteMetadataUnverified, WindowsProjectWrite
+from services.project_write_windows import ProjectWriteMetadataUnverified, WindowsProjectRename, WindowsProjectWrite
 from services.work_resume import WorkspaceCheckpoint, _entry_signature, workspace_checkpoint
 from services.work_resume_evidence import WorkspaceEvidenceChanged
 from services.work_run_store import WorkRunStore
@@ -166,35 +166,44 @@ async def publish_claimed_project_create(
 
 async def publish_claimed_project_change(
     journal: ProjectWriteJournal, workspace: WorkspaceService, protected: list[Path],
-    proposal: PreparedProjectCreate | PreparedProjectDelete, *, run_id: str, conversation_id: str,
+    proposal: PreparedProjectCreate | PreparedProjectDelete | PreparedProjectRename, *, run_id: str, conversation_id: str,
     response_id: str, call_id: str, expected_execution_revision: int,
     reserve: Callable[..., tuple[ProjectWriteAttempt, bool]], check_authority: Callable[[], None],
     selected_files: list[str] | None = None,
 ) -> ProjectWriteAttempt:
-    """Prepare a creation or deletion and atomically reserve the exact approved attempt."""
-    if not isinstance(proposal, (PreparedProjectCreate, PreparedProjectDelete)):
+    """Prepare an additional operation and atomically reserve the exact approved attempt."""
+    if not isinstance(proposal, (PreparedProjectCreate, PreparedProjectDelete, PreparedProjectRename)):
         raise ProjectProposalError("proposal_scope_changed")
     creating = isinstance(proposal, PreparedProjectCreate)
-    kind = "create" if creating else "delete"
+    renaming = isinstance(proposal, PreparedProjectRename)
+    kind = "create" if creating else "rename" if renaming else "delete"
+    destination = proposal.destination if renaming else None
     result_sha256 = proposal.result_sha256 if creating else None
     previous = journal.previous(run_id, conversation_id, response_id, call_id, expected_execution_revision)
     if previous is not None:
-        if previous.kind != kind or previous.base != proposal.base or previous.result_sha256 != result_sha256:
+        if (previous.kind != kind or previous.base != proposal.base or previous.result_sha256 != result_sha256
+                or previous.destination != destination):
             raise ProjectProposalError("proposal_scope_changed")
         return previous
-    artifact_id = uuid4().hex
+    artifact_id = None if renaming else uuid4().hex
     with ExitStack() as resources:
         with _checked_workspace_snapshot(lambda: workspace) as snapshot:
             replacement, = await run_local(verify_project_change_set, snapshot, protected,
                                            ProjectChangeSet((proposal,)), selected_files=selected_files)
             reader = ProjectTargetReader(snapshot, proposal.base.path, protected)
-            writer = resources.enter_context(WindowsProjectWrite(reader, proposal.base, artifact_id))
             try:
-                if creating:
-                    identity, security = await run_local(writer.stage_create, replacement, result_sha256)
-                else:
+                if renaming:
+                    destination_reader = ProjectTargetReader(snapshot, destination.path, protected)
+                    writer = resources.enter_context(WindowsProjectRename(reader, proposal.base, destination_reader, destination))
                     identity = None
-                    security = await run_local(writer.prepare_delete)
+                    security = await run_local(writer.prepare)
+                else:
+                    writer = resources.enter_context(WindowsProjectWrite(reader, proposal.base, artifact_id))
+                    if creating:
+                        identity, security = await run_local(writer.stage_create, replacement, result_sha256)
+                    else:
+                        identity = None
+                        security = await run_local(writer.prepare_delete)
                 await anyio.lowlevel.checkpoint()
             except OSError:
                 raise ProjectProposalError("project_write_target_unavailable") from None
@@ -202,6 +211,7 @@ async def publish_claimed_project_change(
         attempt, acquired = reserve(staged_sha256=result_sha256, staged_identity=identity,
                                     artifact_id=artifact_id, security_sha256=security)
         if (attempt.kind != kind or attempt.base != proposal.base or attempt.result_sha256 != result_sha256
+                or attempt.destination != destination
                 or (attempt.run_id, attempt.conversation_id, attempt.response_id, attempt.call_id, attempt.execution_revision)
                 != (run_id, conversation_id, response_id, call_id, expected_execution_revision)
                 or journal.get(attempt.id) != attempt):
@@ -216,7 +226,7 @@ async def publish_claimed_project_change(
 
 async def _finish_claimed_publication(
     journal: ProjectWriteJournal, workspace: WorkspaceService, protected: list[Path],
-    writer: WindowsProjectWrite, resources: ExitStack, attempt: ProjectWriteAttempt,
+    writer: WindowsProjectWrite | WindowsProjectRename, resources: ExitStack, attempt: ProjectWriteAttempt,
 ) -> ProjectWriteAttempt:
     """Finish a journal-owned operation before releasing the caller's Workspace lease."""
     with anyio.CancelScope(shield=True):
@@ -232,7 +242,7 @@ async def _finish_claimed_publication(
             except _WorkspaceBindingConflict as exc:
                 outcome, reason = "needs_recovery", exc.recovery_reason
         else:
-            outcome, reason = "applied", "deletion_verified" if attempt.kind == "delete" else "replacement_verified"
+            outcome, reason = "applied", {"delete": "deletion_verified", "rename": "rename_verified"}.get(attempt.kind, "replacement_verified")
         settled = journal.settle(attempt, outcome, reason)
         resources.close()
         return await cleanup_project_write_artifacts(journal, settled, lambda: workspace, protected)
@@ -316,7 +326,10 @@ async def review_project_write_recovery(
         actions.append("recheck")
         if attempt.status == "needs_recovery" and binding is not None and binding.root == attempt.base.workspace[0]:
             with _checked_workspace_snapshot(workspace_for) as snapshot:
-                if attempt.artifact_id is not None:
+                if attempt.kind == "rename":
+                    observed = await run_local(inspect_project_write, attempt, snapshot, protected)
+                    observed_reason = observed[1]
+                elif attempt.artifact_id is not None:
                     observed = await run_local(inspect_project_write, attempt, snapshot, protected)
                     observed_reason = observed[1]
                     if (observed == ("needs_recovery", "original_parked")

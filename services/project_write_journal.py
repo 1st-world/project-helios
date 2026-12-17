@@ -17,15 +17,16 @@ from uuid import uuid4
 from services.json_storage import decode_storage_json
 from services.project_access import PROJECT_WRITE_ARTIFACT_ID, ProjectReadError
 from services.project_change_set import read_project_target_revision, read_project_vacant_revision
-from services.project_proposal import PreparedProjectCreate, PreparedProjectDelete, PreparedProjectProposal, ProjectProposalError, require_change_target
+from services.project_proposal import PreparedProjectCreate, PreparedProjectDelete, PreparedProjectProposal, PreparedProjectRename, ProjectProposalError, require_change_target
 from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision, ProjectVacantRevision
-from services.project_write_windows import ProjectWriteMetadataUnverified, SUPPORTED_FILE_ATTRIBUTES, WindowsProjectWrite
+from services.project_write_windows import ProjectWriteMetadataUnverified, SUPPORTED_FILE_ATTRIBUTES, WindowsProjectRename, WindowsProjectWrite
 from services.workspace_service import WorkspaceService
 
 
 JOURNAL_TABLE = "work_project_writes"
 _UNRESOLVED = "(status='pending' OR (status='needs_recovery' AND acknowledged_at IS NULL))"
 _EVIDENCE_TARGET_KEY = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.target_key') END"
+_EVIDENCE_DESTINATION_KEY = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.destination_key') END"
 _ACKNOWLEDGED_TARGET_COLUMN = (
     "acknowledged_target_ref TEXT CHECK("
     "(acknowledged_at IS NULL AND acknowledged_target_ref IS NULL) OR "
@@ -44,6 +45,7 @@ _CLEANUP_COLUMN = (
     f"(status='unchanged' OR NOT ({_DELETION_EVIDENCE}) OR discard_requested_at IS NOT NULL)) OR "
     f"(discard_requested_at IS NOT NULL AND {_RETAINED_DELETION} AND ({_DELETION_EVIDENCE})))"
 )
+_DESTINATION_COLUMN = "destination_key TEXT CHECK(destination_key IS NULL OR (length(destination_key)>0 AND destination_key!=target_key))"
 JOURNAL_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS work_project_writes ("
     "id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, run_id TEXT NOT NULL, segment_id TEXT NOT NULL, "
@@ -51,7 +53,7 @@ JOURNAL_SCHEMA = (
     "target_key TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN "
     "('pending', 'applied', 'unchanged', 'conflicted', 'needs_recovery')), "
     "created_at TEXT NOT NULL, checked_at TEXT, reason TEXT, evidence TEXT NOT NULL, evidence_sha256 TEXT NOT NULL, "
-    f"acknowledged_at TEXT, {_ACKNOWLEDGED_TARGET_COLUMN}, {_DISCARD_COLUMN}, {_CLEANUP_COLUMN}, "
+    f"acknowledged_at TEXT, {_ACKNOWLEDGED_TARGET_COLUMN}, {_DISCARD_COLUMN}, {_CLEANUP_COLUMN}, {_DESTINATION_COLUMN}, "
     "UNIQUE(run_id, response_id, call_id, execution_revision));"
 )
 _BINDING_FIELDS = ("id", "conversation_id", "run_id", "segment_id", "response_id", "call_id",
@@ -62,7 +64,8 @@ LEGACY_JOURNAL_COLUMNS = f"{_STATE_COLUMNS}, evidence, evidence_sha256"
 _ACKNOWLEDGED_COLUMNS = f"{_STATE_COLUMNS}, acknowledged_at, acknowledged_target_ref"
 PRE_CLEANUP_JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, evidence, evidence_sha256"
 PRE_DISCARD_JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, evidence, evidence_sha256"
-JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, discard_requested_at, evidence, evidence_sha256"
+PRE_RENAME_JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, discard_requested_at, evidence, evidence_sha256"
+JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, discard_requested_at, destination_key, evidence, evidence_sha256"
 WriteOutcome = Literal["applied", "unchanged", "conflicted", "needs_recovery"]
 _WRITE_OUTCOMES = get_args(WriteOutcome)
 _LEGACY_EVIDENCE_FIELDS = {
@@ -73,12 +76,14 @@ _EVIDENCE_FIELDS = _LEGACY_EVIDENCE_FIELDS | set(_BINDING_FIELDS)
 _PARKED_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {"artifact_id"}
 _CREATE_EVIDENCE_FIELDS = _PARKED_EVIDENCE_FIELDS | {"kind", "security_sha256"}
 _DELETE_EVIDENCE_FIELDS = _CREATE_EVIDENCE_FIELDS - {"result_sha256", "replacement_identity"}
+_RENAME_EVIDENCE_FIELDS = (_DELETE_EVIDENCE_FIELDS - {"artifact_id"}) | {"destination", "destination_key"}
 _RECOVERY_SCOPE_CONFLICTS = {"workspace_changed", "path_changed", "access_changed"}
 _PUBLIC_WRITE_REASONS = _RECOVERY_SCOPE_CONFLICTS | {
     "workspace_unavailable", "write_interrupted", "target_unverified", "target_differs", "base_verified",
     "original_parked", "parked_original_unverified", "publication_target_occupied", "replacement_verified",
     "replacement_identity_unverified", ProjectWriteMetadataUnverified.code,
     "vacancy_verified", "creation_stage_unverified", "deletion_verified", "original_metadata_unverified",
+    "rename_verified", "rename_original_unverified", "rename_source_occupied",
 }
 
 
@@ -163,12 +168,31 @@ def _valid_parked_evidence(artifact_id: object, base: ProjectTargetRevision, ide
             and base.file_identity[2] is not None and identity[2] is not None)
 
 
-def _valid_native_artifact_evidence(artifact_id: object, identity: tuple, security_sha256: object) -> bool:
-    """Require a plain native file artifact with a creation time and security digest."""
-    return (isinstance(artifact_id, str) and PROJECT_WRITE_ARTIFACT_ID.fullmatch(artifact_id) is not None
-            and isinstance(identity, tuple) and len(identity) == 6 and type(identity[2]) is int
+def _valid_native_file_evidence(identity: tuple, security_sha256: object) -> bool:
+    """Require a plain native file with a creation time and security digest."""
+    return (isinstance(identity, tuple) and len(identity) == 6 and type(identity[2]) is int
             and type(identity[5]) is int and bool(identity[5]) and not identity[5] & ~SUPPORTED_FILE_ATTRIBUTES
             and _digest(security_sha256))
+
+
+def _valid_native_artifact_evidence(artifact_id: object, identity: tuple, security_sha256: object) -> bool:
+    """Also require the private name of an operation that retains an artifact."""
+    return (isinstance(artifact_id, str) and PROJECT_WRITE_ARTIFACT_ID.fullmatch(artifact_id) is not None
+            and _valid_native_file_evidence(identity, security_sha256))
+
+
+def _validate_rename_scope(base: ProjectTargetRevision, destination: ProjectVacantRevision) -> str:
+    """Bind two distinct, authorized directory entries on the same native volume."""
+    require_change_target(base.path, b"")
+    require_change_target(destination.path, b"")
+    key = _target_key(destination)
+    if (base.workspace != destination.workspace or base.policy != destination.policy
+            or base.file_identity[0] != base.parents[-1][0] or base.file_identity[0] != destination.parents[-1][0]
+            or type(base.file_identity[1]) is not int or base.file_identity[1] <= 0
+            or _target_key(base) == key
+            or base.path.casefold() == destination.path.casefold()):
+        raise ProjectProposalError("proposal_scope_changed")
+    return key
 
 
 @dataclass(frozen=True)
@@ -191,6 +215,7 @@ class ProjectWriteAttempt:
     acknowledged_target_ref: str | None = field(repr=False)
     artifacts_cleaned_at: str | None
     discard_requested_at: str | None
+    destination_key: str | None = field(repr=False)
     approval_revision: int
     review_revision: int
     review_sha256: str = field(repr=False)
@@ -199,7 +224,8 @@ class ProjectWriteAttempt:
     replacement_identity: tuple | None = field(repr=False)
     artifact_id: str | None = field(default=None, repr=False)
     security_sha256: str | None = field(default=None, repr=False)
-    kind: Literal["edit", "create", "delete"] = "edit"
+    kind: Literal["edit", "create", "delete", "rename"] = "edit"
+    destination: ProjectVacantRevision | None = field(default=None, repr=False)
 
     def public_result(self) -> dict:
         """Expose the recorded write outcome without disclosing journal evidence."""
@@ -212,6 +238,7 @@ class ProjectWriteAttempt:
             "reason": self.reason if self.reason in _PUBLIC_WRITE_REASONS else None,
             "recovery_required": self.status == "needs_recovery" and self.acknowledged_at is None,
             **({"operation": self.kind} if self.kind != "edit" else {}),
+            **({"destination": self.destination.path} if self.destination is not None else {}),
         }
 
     def matches_replacement_identity(self, identity: tuple) -> bool:
@@ -230,7 +257,7 @@ class ProjectWriteAttempt:
         """Reconstruct one durable attempt or fail closed on damaged evidence."""
         try:
             binding = dict(zip(_BINDING_FIELDS, row[:_BINDING_SIZE], strict=True))
-            status, created, checked, reason, acknowledged, acknowledged_ref, cleaned, discard, raw, checksum = row[_BINDING_SIZE:]
+            status, created, checked, reason, acknowledged, acknowledged_ref, cleaned, discard, destination_key, raw, checksum = row[_BINDING_SIZE:]
             evidence = _decode_evidence(raw, checksum)
             revision = binding["execution_revision"]
             kind = evidence.get("kind", "edit")
@@ -238,7 +265,8 @@ class ProjectWriteAttempt:
             retained_deletion = kind == "delete" and (status == "applied" or (status == "needs_recovery" and acknowledged is not None))
             if (not ((kind == "edit" and fields in (_EVIDENCE_FIELDS, _PARKED_EVIDENCE_FIELDS))
                      or (kind == "create" and fields == _CREATE_EVIDENCE_FIELDS)
-                     or (kind == "delete" and fields == _DELETE_EVIDENCE_FIELDS))
+                     or (kind == "delete" and fields == _DELETE_EVIDENCE_FIELDS)
+                     or (kind == "rename" and fields == _RENAME_EVIDENCE_FIELDS))
                     or any(type(evidence[key]) is not type(value) or evidence[key] != value
                            for key, value in binding.items())
                     or type(revision) is not int or revision < 1
@@ -250,14 +278,15 @@ class ProjectWriteAttempt:
                                                 or not reason.strip()))
                     or (acknowledged is None and acknowledged_ref is not None)
                     or (acknowledged is not None and (status != "needs_recovery" or not _timestamp(acknowledged)
-                                                    or not _digest(acknowledged_ref)))
+                                                    or not _digest(acknowledged_ref) or kind == "rename"))
+                    or (kind != "rename" and destination_key is not None)
                     or (discard is not None and (not retained_deletion or not _timestamp(discard)))
                     or (cleaned is not None and ("artifact_id" not in evidence or not _timestamp(cleaned)
                         or (retained_deletion and discard is None)
                         or (not retained_deletion and status not in {"applied", "unchanged"})))):
                 raise ValueError
             base = (read_project_vacant_revision(evidence["base"]) if kind == "create"
-                    else read_project_target_revision(evidence["base"], current=kind == "delete"))
+                    else read_project_target_revision(evidence["base"], current=kind in {"delete", "rename"}))
             if _target_key(base) != binding["target_key"]:
                 raise ValueError
             if (not _digest(evidence["review_sha256"]) or not all(type(evidence[key]) is int and evidence[key] > 0
@@ -265,9 +294,16 @@ class ProjectWriteAttempt:
                 raise ValueError
             result = evidence.get("result_sha256")
             identity = None
+            destination = None
             if kind == "delete":
                 require_change_target(base.path, b"")
                 if not _valid_native_artifact_evidence(evidence["artifact_id"], base.file_identity, evidence["security_sha256"]):
+                    raise ValueError
+            elif kind == "rename":
+                destination = read_project_vacant_revision(evidence["destination"])
+                if (_validate_rename_scope(base, destination) != destination_key
+                        or evidence["destination_key"] != destination_key
+                        or not _valid_native_file_evidence(base.file_identity, evidence["security_sha256"])):
                     raise ValueError
             else:
                 if not isinstance(evidence["replacement_identity"], list) or not _digest(result):
@@ -283,7 +319,7 @@ class ProjectWriteAttempt:
                   or ("artifact_id" in evidence and not _valid_parked_evidence(evidence["artifact_id"], base, identity))):
                 raise ValueError
             return cls(*row[:-2], evidence["approval_revision"], evidence["review_revision"], evidence["review_sha256"],
-                       base, result, identity, evidence.get("artifact_id"), evidence.get("security_sha256"), kind)
+                       base, result, identity, evidence.get("artifact_id"), evidence.get("security_sha256"), kind, destination)
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError, OverflowError):
             raise ProjectProposalError("project_write_journal_unavailable") from None
 
@@ -319,7 +355,7 @@ class ProjectWriteJournal:
                 target = _target_key(read_project_target_revision(evidence["base"]))
                 binding["target_key"] = target
                 upgraded = _encode_evidence({**evidence, **binding})
-                ProjectWriteAttempt.from_row((*binding.values(), *row[_BINDING_SIZE:-2], None, *upgraded))
+                ProjectWriteAttempt.from_row((*binding.values(), *row[_BINDING_SIZE:-2], None, None, *upgraded))
                 raw, checksum = upgraded
             except (ValueError, TypeError, RecursionError):
                 # Preserve damaged evidence and fall back to the old reservation if needed.
@@ -353,11 +389,20 @@ class ProjectWriteJournal:
         connection.execute("DROP TABLE work_project_writes_before_discard")
 
     @staticmethod
+    def add_rename_destination_column(connection: sqlite3.Connection) -> None:
+        """Extend existing receipts with an optional second directory-entry reservation."""
+        connection.execute(f"ALTER TABLE work_project_writes ADD COLUMN {_DESTINATION_COLUMN}")
+
+    @staticmethod
     def ensure_indexes(connection: sqlite3.Connection) -> None:
         """Protect new claims and retain any number of legacy recovery records per target."""
         connection.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS work_project_writes_pending_target "
             "ON work_project_writes(target_key) WHERE status='pending'",
+        )
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS work_project_writes_pending_destination "
+            "ON work_project_writes(destination_key) WHERE status='pending' AND destination_key IS NOT NULL",
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS work_project_writes_unresolved_target "
@@ -366,6 +411,14 @@ class ProjectWriteJournal:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS work_project_writes_unresolved_evidence_target "
             f"ON work_project_writes(({_EVIDENCE_TARGET_KEY})) WHERE {_UNRESOLVED}",
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS work_project_writes_unresolved_destination "
+            f"ON work_project_writes(destination_key) WHERE {_UNRESOLVED}",
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS work_project_writes_unresolved_evidence_destination "
+            f"ON work_project_writes(({_EVIDENCE_DESTINATION_KEY})) WHERE {_UNRESOLVED}",
         )
 
     def get(self, attempt_id: str) -> ProjectWriteAttempt:
@@ -394,22 +447,28 @@ class ProjectWriteJournal:
         return attempt
 
     def record(
-        self, run: dict, response_id: str, call_id: str, proposal: PreparedProjectProposal | PreparedProjectCreate | PreparedProjectDelete, *,
+        self, run: dict, response_id: str, call_id: str, proposal: PreparedProjectProposal | PreparedProjectCreate | PreparedProjectDelete | PreparedProjectRename, *,
         review: dict, staged_sha256: str | None, staged_identity: tuple | None, artifact_id: str | None = None,
         security_sha256: str | None = None,
     ) -> ProjectWriteAttempt:
         """Reserve one publication within the caller's approved and locked transaction."""
         if not self.connection.in_transaction:
             raise ProjectProposalError("project_write_journal_unavailable")
-        if not isinstance(proposal, (PreparedProjectProposal, PreparedProjectCreate, PreparedProjectDelete)):
+        if not isinstance(proposal, (PreparedProjectProposal, PreparedProjectCreate, PreparedProjectDelete, PreparedProjectRename)):
             raise ProjectProposalError("proposal_scope_changed")
         base = proposal.base
         creating = isinstance(proposal, PreparedProjectCreate)
         deleting = isinstance(proposal, PreparedProjectDelete)
+        renaming = isinstance(proposal, PreparedProjectRename)
         if (creating and not isinstance(base, ProjectVacantRevision)) or (not creating and not isinstance(base, ProjectTargetRevision)):
             raise ProjectProposalError("proposal_scope_changed")
         if deleting:
             if staged_sha256 is not None or staged_identity is not None or not _valid_native_artifact_evidence(artifact_id, base.file_identity, security_sha256):
+                raise ProjectProposalError("project_write_stage_changed")
+        elif renaming:
+            if (staged_sha256 is not None or staged_identity is not None or artifact_id is not None
+                    or not isinstance(proposal.destination, ProjectVacantRevision)
+                    or not _valid_native_file_evidence(base.file_identity, security_sha256)):
                 raise ProjectProposalError("project_write_stage_changed")
         elif staged_sha256 != proposal.result_sha256 or not _valid_replacement_identity(staged_identity, base):
             raise ProjectProposalError("project_write_stage_changed")
@@ -421,15 +480,18 @@ class ProjectWriteJournal:
             raise ProjectProposalError("project_write_stage_changed")
         try:
             target = _target_key(base)
+            destination_key = _validate_rename_scope(base, proposal.destination) if renaming else None
+        except ProjectProposalError:
+            raise
         except ValueError:
             raise ProjectProposalError("project_write_journal_unavailable") from None
-        # A mismatched row still reserves the target named in its evidence.
+        # A mismatched row still reserves both entries named in its evidence.
+        keys = (target, destination_key)
         blocking = self.connection.execute(
-            "SELECT status FROM ("
-            f"SELECT status FROM work_project_writes WHERE {_UNRESOLVED} AND target_key=? UNION ALL "
-            f"SELECT status FROM work_project_writes WHERE {_UNRESOLVED} AND {_EVIDENCE_TARGET_KEY}=?"
-            ") ORDER BY status='pending' DESC LIMIT 1",
-            (target, target),
+            f"SELECT status FROM work_project_writes WHERE {_UNRESOLVED} AND ("
+            f"target_key IN (?,?) OR {_EVIDENCE_TARGET_KEY} IN (?,?) OR "
+            f"destination_key IN (?,?) OR {_EVIDENCE_DESTINATION_KEY} IN (?,?)) "
+            "ORDER BY status='pending' DESC LIMIT 1", keys * 4,
         ).fetchone()
         if blocking:
             code = "project_write_target_busy" if blocking[0] == "pending" else "project_write_recovery_required"
@@ -447,21 +509,23 @@ class ProjectWriteJournal:
         evidence, checksum = _encode_evidence({
             **binding,
             "base": asdict(base),
-            **({"result_sha256": staged_sha256, "replacement_identity": staged_identity} if not deleting else {}),
+            **({"result_sha256": staged_sha256, "replacement_identity": staged_identity} if not (deleting or renaming) else {}),
             "approval_revision": run["approval_revision"],
             "review_revision": review["revision"],
             "review_sha256": review["sha256"],
             **({"artifact_id": artifact_id} if artifact_id is not None else {}),
             **({"kind": "create", "security_sha256": security_sha256} if creating else {}),
             **({"kind": "delete", "security_sha256": security_sha256} if deleting else {}),
+            **({"kind": "rename", "security_sha256": security_sha256, "destination_key": destination_key,
+                "destination": asdict(proposal.destination)} if renaming else {}),
         })
         self.connection.execute(
             "INSERT INTO work_project_writes "
             "(id, conversation_id, run_id, segment_id, response_id, call_id, execution_revision, "
-            "target_key, status, created_at, evidence, evidence_sha256) "
+            "target_key, destination_key, status, created_at, evidence, evidence_sha256) "
             "VALUES (:id, :conversation_id, :run_id, :segment_id, :response_id, :call_id, :execution_revision, "
-            ":target_key, 'pending', :created_at, :evidence, :checksum)",
-            {**binding, "created_at": _utc(), "evidence": evidence, "checksum": checksum},
+            ":target_key, :destination_key, 'pending', :created_at, :evidence, :checksum)",
+            {**binding, "destination_key": destination_key, "created_at": _utc(), "evidence": evidence, "checksum": checksum},
         )
         return self.get(binding["id"])
 
@@ -557,6 +621,8 @@ class ProjectWriteJournal:
         self, attempt: ProjectWriteAttempt, target: ProjectTargetRevision,
     ) -> None:
         """Require the exact directory entry and the current recoverable attempt without reading the file."""
+        if attempt.kind == "rename":
+            raise ProjectProposalError("project_write_recovery_required")
         try:
             same_entry = (_target_key(target) == attempt.target_key
                           and PurePosixPath(target.path).name == PurePosixPath(attempt.base.path).name)
@@ -605,6 +671,10 @@ def inspect_project_write(
         reader = ProjectTargetReader(workspace, base.path, protected)
         if reader.root_identity != base.workspace[5]:
             return "needs_recovery", "workspace_changed"
+        if attempt.kind == "rename":
+            destination = ProjectTargetReader(workspace, attempt.destination.path, protected)
+            with WindowsProjectRename(reader, base, destination, attempt.destination) as writer:
+                return writer.inspect(attempt)
         if attempt.kind == "create":
             with WindowsProjectWrite(reader, base, attempt.artifact_id) as writer:
                 return writer.inspect_creation(attempt)
