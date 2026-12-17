@@ -67,7 +67,7 @@ def _read_entry_evidence(data: dict) -> dict:
     return {name: _tuple_tree(value) for name, value in data.items()}
 
 
-def read_project_target_revision(data: object) -> ProjectTargetRevision:
+def read_project_target_revision(data: object, *, current: bool = False) -> ProjectTargetRevision:
     """Recover typed existing-file evidence without consulting the filesystem."""
     if not isinstance(data, dict) or set(data) != _BASE_FIELDS or not _digest(data["content_sha256"]):
         raise ValueError("Invalid edit base.")
@@ -75,7 +75,10 @@ def read_project_target_revision(data: object) -> ProjectTargetRevision:
     if (not isinstance(identity, list) or len(identity) != 6
             or not all(type(item) is int for item in identity[:2])):
         raise ValueError("Invalid file identity.")
-    return ProjectTargetRevision(**_read_entry_evidence(data))
+    base = ProjectTargetRevision(**_read_entry_evidence(data))
+    if current:
+        _validate_current_entry(base)
+    return base
 
 
 def read_project_vacant_revision(data: object) -> ProjectVacantRevision:

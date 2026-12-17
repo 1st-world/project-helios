@@ -1,4 +1,4 @@
-"""Prepare approved edits, publish them on supported NTFS volumes, and reconcile interrupted writes."""
+"""Publish approved Workspace file changes on supported NTFS volumes and reconcile interrupted writes."""
 
 import json
 import logging
@@ -18,7 +18,7 @@ from services.context_budget import ContextChangedError
 from services.local_work import run_local
 from services.project_access import ProjectReadError
 from services.project_change_set import ProjectChangeSet, verify_project_change_set
-from services.project_proposal import PreparedProjectCreate, PreparedProjectProposal, ProjectProposalError, verify_project_edit
+from services.project_proposal import PreparedProjectCreate, PreparedProjectDelete, PreparedProjectProposal, ProjectProposalError, verify_project_edit
 from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision
 from services.project_write_journal import ProjectWriteAttempt, ProjectWriteJournal, inspect_project_write
 from services.project_write_windows import ProjectWriteMetadataUnverified, WindowsProjectWrite
@@ -154,10 +154,32 @@ async def publish_claimed_project_create(
     reserve: Callable[..., tuple[ProjectWriteAttempt, bool]], check_authority: Callable[[], None],
     selected_files: list[str] | None = None,
 ) -> ProjectWriteAttempt:
-    """Stage a verified creation and let the approval owner atomically reserve its exact attempt."""
+    """Publish a reviewed creation using the shared additional-operation writer."""
+    if not isinstance(proposal, PreparedProjectCreate):
+        raise ProjectProposalError("proposal_scope_changed")
+    return await publish_claimed_project_change(
+        journal, workspace, protected, proposal, run_id=run_id, conversation_id=conversation_id,
+        response_id=response_id, call_id=call_id, expected_execution_revision=expected_execution_revision,
+        reserve=reserve, check_authority=check_authority, selected_files=selected_files,
+    )
+
+
+async def publish_claimed_project_change(
+    journal: ProjectWriteJournal, workspace: WorkspaceService, protected: list[Path],
+    proposal: PreparedProjectCreate | PreparedProjectDelete, *, run_id: str, conversation_id: str,
+    response_id: str, call_id: str, expected_execution_revision: int,
+    reserve: Callable[..., tuple[ProjectWriteAttempt, bool]], check_authority: Callable[[], None],
+    selected_files: list[str] | None = None,
+) -> ProjectWriteAttempt:
+    """Prepare a creation or deletion and atomically reserve the exact approved attempt."""
+    if not isinstance(proposal, (PreparedProjectCreate, PreparedProjectDelete)):
+        raise ProjectProposalError("proposal_scope_changed")
+    creating = isinstance(proposal, PreparedProjectCreate)
+    kind = "create" if creating else "delete"
+    result_sha256 = proposal.result_sha256 if creating else None
     previous = journal.previous(run_id, conversation_id, response_id, call_id, expected_execution_revision)
     if previous is not None:
-        if previous.kind != "create" or previous.base != proposal.base or previous.result_sha256 != proposal.result_sha256:
+        if previous.kind != kind or previous.base != proposal.base or previous.result_sha256 != result_sha256:
             raise ProjectProposalError("proposal_scope_changed")
         return previous
     artifact_id = uuid4().hex
@@ -168,14 +190,18 @@ async def publish_claimed_project_create(
             reader = ProjectTargetReader(snapshot, proposal.base.path, protected)
             writer = resources.enter_context(WindowsProjectWrite(reader, proposal.base, artifact_id))
             try:
-                identity, security = await run_local(writer.stage_create, replacement, proposal.result_sha256)
+                if creating:
+                    identity, security = await run_local(writer.stage_create, replacement, result_sha256)
+                else:
+                    identity = None
+                    security = await run_local(writer.prepare_delete)
                 await anyio.lowlevel.checkpoint()
             except OSError:
                 raise ProjectProposalError("project_write_target_unavailable") from None
         check_authority()
-        attempt, acquired = reserve(staged_sha256=proposal.result_sha256, staged_identity=identity,
+        attempt, acquired = reserve(staged_sha256=result_sha256, staged_identity=identity,
                                     artifact_id=artifact_id, security_sha256=security)
-        if (attempt.kind != "create" or attempt.base != proposal.base or attempt.result_sha256 != proposal.result_sha256
+        if (attempt.kind != kind or attempt.base != proposal.base or attempt.result_sha256 != result_sha256
                 or (attempt.run_id, attempt.conversation_id, attempt.response_id, attempt.call_id, attempt.execution_revision)
                 != (run_id, conversation_id, response_id, call_id, expected_execution_revision)
                 or journal.get(attempt.id) != attempt):
@@ -206,7 +232,7 @@ async def _finish_claimed_publication(
             except _WorkspaceBindingConflict as exc:
                 outcome, reason = "needs_recovery", exc.recovery_reason
         else:
-            outcome, reason = "applied", "replacement_verified"
+            outcome, reason = "applied", "deletion_verified" if attempt.kind == "delete" else "replacement_verified"
         settled = journal.settle(attempt, outcome, reason)
         resources.close()
         return await cleanup_project_write_artifacts(journal, settled, lambda: workspace, protected)
@@ -225,16 +251,23 @@ def _write_from_evidence(
 
 async def cleanup_project_write_artifacts(
     journal: ProjectWriteJournal, attempt: ProjectWriteAttempt, workspace_for: Callable[[], WorkspaceService | None],
-    protected: list[Path],
+    protected: list[Path], *, discard_retained: bool = False,
 ) -> ProjectWriteAttempt:
     """Finish idempotent artifact cleanup while preserving a settled result on every failure."""
-    if attempt.status not in {"applied", "unchanged"} or attempt.artifact_id is None or attempt.artifacts_cleaned_at:
+    if attempt.artifact_id is None or attempt.artifacts_cleaned_at:
+        return attempt
+    if discard_retained:
+        attempt = journal.request_retained_discard(attempt)
+    discard = attempt.kind == "delete" and attempt.discard_requested_at is not None
+    if not discard and not (attempt.status == "unchanged" or (attempt.status == "applied" and attempt.kind != "delete")):
+        return attempt
+    if discard and journal.has_live_run(attempt):
         return attempt
 
     def clean(snapshot: WorkspaceService) -> bool:
         """Remove exact artifacts using handles with the current Workspace authority."""
         with _write_from_evidence(snapshot, attempt, protected) as writer:
-            return writer.clean(attempt)
+            return writer.discard_deleted_original(attempt) if discard else writer.clean(attempt)
 
     try:
         current = journal.get(attempt.id)
@@ -286,18 +319,22 @@ async def review_project_write_recovery(
                 if attempt.artifact_id is not None:
                     observed = await run_local(inspect_project_write, attempt, snapshot, protected)
                     observed_reason = observed[1]
-                    if observed == ("needs_recovery", "original_parked"):
+                    if (observed == ("needs_recovery", "original_parked")
+                            or (attempt.kind == "delete" and observed == ("applied", "deletion_verified"))):
                         actions.append("restore")
-                    elif attempt.kind == "create" and observed[0] == "needs_recovery":
-                        def read_creation_target():
-                            """Review the current entry and ensure any retained stage is verifiable."""
+                    elif attempt.kind in {"create", "delete"} and observed[0] == "needs_recovery":
+                        def read_artifact_target():
+                            """Review the current entry and verify the operation's protected artifact."""
                             with _write_from_evidence(snapshot, attempt, protected) as writer:
                                 writer.pin_parent()
-                                writer.verify_creation_stage(attempt)
+                                if attempt.kind == "create":
+                                    writer.verify_creation_stage(attempt)
+                                elif not writer.verify_deleted_original(attempt):
+                                    raise ProjectProposalError("project_write_recovery_required")
                                 return writer.reader.read()
 
                         try:
-                            current = await run_local(read_creation_target)
+                            current = await run_local(read_artifact_target)
                             journal.require_recovery_acknowledgement(attempt, current.revision)
                         except (OSError, ProjectReadError, ProjectProposalError):
                             pass
@@ -334,7 +371,7 @@ async def restore_interrupted_project_write(
     protected: list[Path],
 ) -> ProjectWriteAttempt:
     """Restore a reviewed parked original only into a vacant name and reconcile the result."""
-    if (attempt.kind != "edit" or attempt.status != "needs_recovery" or attempt.artifact_id is None or attempt.acknowledged_at is not None
+    if (attempt.kind not in {"edit", "delete"} or attempt.status != "needs_recovery" or attempt.artifact_id is None or attempt.acknowledged_at is not None
             or journal.get(attempt.id) != attempt or journal.has_live_run(attempt)):
         raise ProjectProposalError("project_write_recovery_changed")
 
@@ -342,13 +379,19 @@ async def restore_interrupted_project_write(
         with ExitStack() as resources:
             with _checked_workspace_snapshot(workspace_for) as snapshot:
                 writer = resources.enter_context(_write_from_evidence(snapshot, attempt, protected))
-                original = await run_local(writer.open_parked)
+                if attempt.kind == "delete":
+                    original = await run_local(writer.open_deleted_original, attempt)
+                else:
+                    original = await run_local(writer.open_parked)
                 await anyio.lowlevel.checkpoint()
             if journal.get(attempt.id) != attempt or journal.has_live_run(attempt):
                 raise ProjectProposalError("project_write_recovery_changed")
             with anyio.CancelScope(shield=True):
-                await run_local(writer.restore, original)
-    except (OSError, ProjectReadError):
+                if attempt.kind == "delete":
+                    await run_local(writer.restore_deleted_original, attempt, original)
+                else:
+                    await run_local(writer.restore, original)
+    except (OSError, ProjectReadError, ProjectWriteMetadataUnverified):
         pass  # Even a raced restore must retain the observed outcome and any competing file.
     with anyio.CancelScope(shield=True):
         recovered = await recheck_project_write(journal, attempt, workspace_for, protected)
@@ -372,12 +415,20 @@ async def acknowledge_project_write_recovery(
                 if not writer.clean_creation_stage(attempt):
                     raise ProjectProposalError("project_write_recovery_required")
                 return reader.verify(reviewed_target).revision
+        if attempt.kind == "delete":
+            with _write_from_evidence(snapshot, attempt, protected) as writer:
+                writer.pin_parent()
+                reader.verify(reviewed_target)
+                if not writer.verify_deleted_original(attempt):
+                    raise ProjectProposalError("project_write_recovery_required")
+                return reader.verify(reviewed_target).revision
         return reader.verify(reviewed_target).revision
 
     with _checked_workspace_snapshot(workspace_for) as snapshot:
         verified_target = await run_local(verify, snapshot)
     return journal.acknowledge_recovery(attempt, verified_target=verified_target,
-                                        creation_stage_cleared=attempt.kind == "create")
+                                        creation_stage_cleared=attempt.kind == "create",
+                                        deletion_original_verified=attempt.kind == "delete")
 
 
 async def recheck_project_write(

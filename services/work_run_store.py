@@ -41,8 +41,8 @@ from services.work_handoff import (
 )
 from services.work_resume_evidence import observation_depends_on_write
 
-WORK_RUN_SCHEMA_VERSION = "0.7"
-OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6"}
+WORK_RUN_SCHEMA_VERSION = "0.8"
+OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7"}
 ACTIVE_STATES = {"preparing", "model", "tools", "ready"}
 TERMINAL_STATES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
 DORMANT_DEADLINES = {"paused": "pause_expires_at", "waiting_approval": "approval_expires_at"}
@@ -162,10 +162,10 @@ class WorkRunStore:
                 if (row[0] != "0.1"
                         and "work_execution_segments" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if (row[0] in {"0.3", "0.4", "0.5", "0.6", WORK_RUN_SCHEMA_VERSION}
+                if (row[0] in {"0.3", "0.4", "0.5", "0.6", "0.7", WORK_RUN_SCHEMA_VERSION}
                         and "work_segment_contexts" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if row[0] in {"0.5", "0.6", WORK_RUN_SCHEMA_VERSION} and JOURNAL_TABLE not in existing:
+                if row[0] in {"0.5", "0.6", "0.7", WORK_RUN_SCHEMA_VERSION} and JOURNAL_TABLE not in existing:
                     raise ValueError("Unsupported work run schema.")
             self.connection.executescript(
                 "BEGIN IMMEDIATE;"
@@ -214,6 +214,8 @@ class WorkRunStore:
                     ProjectWriteJournal.add_artifact_cleanup_column(self.connection)
                 if schema_version == "0.5":
                     ProjectWriteJournal.migrate_legacy_rows(self.connection)
+                if schema_version in {"0.5", "0.6", "0.7"}:
+                    ProjectWriteJournal.migrate_retained_deletion_cleanup(self.connection)
                 self.connection.execute(f"SELECT {JOURNAL_COLUMNS} FROM {JOURNAL_TABLE} LIMIT 0")
                 ProjectWriteJournal.ensure_indexes(self.connection)
                 self.connection.execute(

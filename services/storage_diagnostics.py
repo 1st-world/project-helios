@@ -19,7 +19,7 @@ from services.local_work import check_local_cancelled, local_work_cancelled
 from services.profile_service import ProfileService
 from services.project_proposal import ProjectProposalError
 from services.project_write_journal import (
-    JOURNAL_COLUMNS, JOURNAL_TABLE, LEGACY_JOURNAL_COLUMNS, PRE_CLEANUP_JOURNAL_COLUMNS, ProjectWriteAttempt,
+    JOURNAL_COLUMNS, JOURNAL_TABLE, LEGACY_JOURNAL_COLUMNS, PRE_CLEANUP_JOURNAL_COLUMNS, PRE_DISCARD_JOURNAL_COLUMNS, ProjectWriteAttempt,
 )
 from services.settings_service import SETTINGS_SCHEMA_VERSION, SettingsService
 from services.storage_references import (
@@ -325,17 +325,21 @@ class StorageScan:
             if ((version != "0.1" and "work_execution_segments" not in tables)
                     or (version not in {"0.1", "0.2"} and "work_segment_contexts" not in tables)
                     or (version not in {"0.1", "0.2", "0.3"} and "work_resume_contexts" not in tables)
-                    or (version in {"0.5", "0.6", current} and JOURNAL_TABLE not in tables)):
+                    or (version in {"0.5", "0.6", "0.7", current} and JOURNAL_TABLE not in tables)):
                 return "invalid_data", None
             db.execute("SELECT id, conversation_id, status, data FROM work_runs LIMIT 0")
-            if version in {"0.6", current}:
-                columns = JOURNAL_COLUMNS if version == current else PRE_CLEANUP_JOURNAL_COLUMNS
+            if version in {"0.6", "0.7", current}:
+                columns = {"0.6": PRE_CLEANUP_JOURNAL_COLUMNS, "0.7": PRE_DISCARD_JOURNAL_COLUMNS, current: JOURNAL_COLUMNS}[version]
                 query = f"SELECT {columns} FROM {JOURNAL_TABLE}"
                 rows = db.execute(query if self.deep else f"{query} LIMIT 0")
                 try:
                     for row in rows:
                         check_local_cancelled()
-                        ProjectWriteAttempt.from_row(row if version == current else (*row[:-2], None, *row[-2:]))
+                        if version == "0.6":
+                            row = (*row[:-2], None, None, *row[-2:])
+                        elif version == "0.7":
+                            row = (*row[:-2], None, *row[-2:])
+                        ProjectWriteAttempt.from_row(row)
                 except ProjectProposalError:
                     return "invalid_data", None
             elif version == "0.5":
