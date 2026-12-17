@@ -2336,6 +2336,8 @@ class WorkRunStore:
             previous = self.write_journal.previous(run_id, conversation_id, response_id, call_id,
                                                    expected_execution_revision)
             if previous is not None:
+                if previous.kind != "edit":
+                    raise ProjectProposalError("proposal_scope_changed")
                 return previous, False
             run, _ = self._read_run(run_id, conversation_id)
             proposal, review = self._claimed_project_change(

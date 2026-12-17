@@ -112,6 +112,11 @@ class ProjectVacantRevision:
     parents: tuple = field(repr=False)
     policy: tuple = field(repr=False)
 
+    def matches_saved_scope(self, root: Path | str | None, options: WorkspaceReadOptions) -> bool:
+        """Match the persistent Workspace root and exclusion options after restart."""
+        return (root is not None and self.workspace[0] == str(root)
+                and self.workspace[3:5] == (options.ignore_hidden, False))
+
     @property
     def reference(self) -> str:
         """Distinguish an absent entry from any existing file revision."""

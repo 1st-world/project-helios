@@ -12,10 +12,11 @@ from struct import Struct
 from services.bounded_io import read_bounded
 from services.local_work import check_local_cancelled
 from services.project_access import (
-    PROJECT_WRITE_ARTIFACT_PREFIX, WORKSPACE_IGNORE_FILE, ProjectReadError, final_handle_path, is_link, signature,
+    PROJECT_WRITE_ARTIFACT_ID, PROJECT_WRITE_ARTIFACT_PREFIX, WORKSPACE_IGNORE_FILE,
+    ProjectReadError, final_handle_path, is_link, signature,
 )
-from services.project_proposal import ProjectProposalError
-from services.project_target import MAX_TARGET_BYTES, ProjectTargetConflict, ProjectTargetReader, file_identity
+from services.project_proposal import MAX_EDIT_BYTES, ProjectProposalError, require_change_target
+from services.project_target import MAX_TARGET_BYTES, ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision, ProjectVacantRevision, file_identity
 
 
 _READ = 0x80000000
@@ -28,7 +29,7 @@ _OPEN_EXISTING = 3
 _OPEN_REPARSE_POINT = 0x00200000
 _BACKUP_SEMANTICS = 0x02000000
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
-_SUPPORTED_ATTRIBUTES = 0x20 | 0x80 | 0x2000  # Archive, normal, and not content indexed.
+SUPPORTED_FILE_ATTRIBUTES = 0x20 | 0x80 | 0x2000  # Archive, normal, and not content indexed.
 _MAX_EA_BYTES = 64 * 1024
 _EA_HEADER = Struct("<IBBH")  # FILE_FULL_EA_INFORMATION through EaValueLength.
 _KERNEL_EA_PREFIX = b"$KERNEL."
@@ -244,7 +245,8 @@ class _WindowsFiles:
         """Read a bounded owner, group, discretionary ACL, and integrity label descriptor."""
         descriptor = ctypes.create_string_buffer(64 * 1024)
         length = wintypes.DWORD()
-        if not self.get_security(self.handle(file), 0x17, descriptor, len(descriptor), ctypes.byref(length)):
+        if (not self.get_security(self.handle(file), 0x17, descriptor, len(descriptor), ctypes.byref(length))
+                or not 0 < length.value <= len(descriptor)):
             raise ProjectProposalError("project_write_metadata_unsupported")
         return descriptor.raw[:length.value]
 
@@ -328,9 +330,12 @@ class WindowsProjectWrite:
 
     def __init__(self, reader: ProjectTargetReader, base, artifact_id):
         """Bind one NTFS operation to the approved target and adjacent artifact names."""
+        if not isinstance(artifact_id, str) or not PROJECT_WRITE_ARTIFACT_ID.fullmatch(artifact_id):
+            raise ProjectProposalError("project_write_stage_changed")
         self.api = _WindowsFiles()
         self.reader = reader
         self.base = base
+        self.artifact_id = artifact_id
         self.files = ExitStack()
         self.target = reader.root / base.path
         self.stage_path = self.target.with_name(f"{PROJECT_WRITE_ARTIFACT_PREFIX}{artifact_id}.stage")
@@ -360,11 +365,13 @@ class WindowsProjectWrite:
 
     def open_edit_target(self):
         """Verify the original file and supported metadata without creating a stage."""
+        if not isinstance(self.base, ProjectTargetRevision):
+            raise ProjectProposalError("proposal_scope_changed")
         self.pin_parent()
         self.original = self.files.enter_context(self.api.file(self.parent, self.target.name, restore_times=True))
         _verify_open_file(self.original, self.target, self.base.file_identity, self.base.content_sha256)
         attributes = self.base.file_identity[5]
-        if (not attributes or attributes & ~_SUPPORTED_ATTRIBUTES
+        if (not attributes or attributes & ~SUPPORTED_FILE_ATTRIBUTES
                 or self.base.path.casefold() == WORKSPACE_IGNORE_FILE):
             raise ProjectProposalError("project_write_metadata_unsupported")
         self.api.require_plain_data(self.original)
@@ -383,6 +390,44 @@ class WindowsProjectWrite:
         self._check_metadata(self.stage)
         return _verify_open_file(self.stage, self.stage_path, None, result_sha256)
 
+    def stage_create(self, replacement: bytes, result_sha256: str) -> tuple[tuple, str]:
+        """Stage exact new text under the verified parent with its inherited security."""
+        if not isinstance(self.base, ProjectVacantRevision):
+            raise ProjectProposalError("proposal_scope_changed")
+        if len(replacement) > MAX_EDIT_BYTES or b"\0" in replacement or sha256(replacement).hexdigest() != result_sha256:
+            raise ProjectProposalError("project_write_stage_changed")
+        try:
+            replacement.decode("utf-8")
+        except UnicodeError:
+            raise ProjectProposalError("proposal_invalid_text") from None
+        require_change_target(self.base.path, replacement)
+        self.pin_parent()
+        self.reader.verify_absence(self.base)
+        check_local_cancelled()
+        self.stage = self.files.enter_context(self.api.file(self.parent, self.stage_path.name, create=True))
+        if self.stage.write(replacement) != len(replacement):
+            raise ProjectProposalError("project_write_stage_changed")
+        os.fsync(self.stage.fileno())
+        security = self._creation_security(self.stage)
+        identity = _verify_open_file(self.stage, self.stage_path, None, result_sha256)
+        self.reader.verify_absence(self.base)
+        return identity, security
+
+    def _creation_security(self, file) -> str:
+        """Verify the supported plain metadata and hash the inherited descriptor."""
+        attrs = file_identity(os.fstat(file.fileno()))[5]
+        if not attrs or attrs & ~SUPPORTED_FILE_ATTRIBUTES:
+            raise ProjectProposalError("project_write_metadata_unsupported")
+        self.api.require_plain_data(file)
+        return sha256(self.api.security(file)).hexdigest()
+
+    def _verify_creation_file(self, file, path, attempt):
+        """Verify the recorded file identity, contents, and inherited security."""
+        identity = _verify_open_file(file, path, attempt.replacement_identity, attempt.result_sha256)
+        if self._creation_security(file) != attempt.security_sha256:
+            raise ProjectProposalError("project_write_metadata_unsupported")
+        return identity
+
     def _check_metadata(self, file):
         """Require the stage and original to retain the supported security and stream metadata."""
         self.api.require_plain_data(file)
@@ -391,6 +436,9 @@ class WindowsProjectWrite:
 
     def publish(self, attempt):
         """Place and verify the replacement or restore the original into a vacant entry."""
+        if isinstance(self.base, ProjectVacantRevision):
+            self._publish_create(attempt)
+            return
         self.check_scope()
         _verify_open_file(self.original, self.target, self.base.file_identity, self.base.content_sha256)
         _verify_open_file(self.stage, self.stage_path, attempt.replacement_identity, attempt.result_sha256)
@@ -414,6 +462,75 @@ class WindowsProjectWrite:
         except ProjectProposalError:
             raise ProjectWriteMetadataUnverified() from None
 
+    def _publish_create(self, attempt):
+        """Place the journal-owned stage without replacing any newly occupied name."""
+        if attempt.base != self.base or attempt.artifact_id != self.artifact_id or attempt.status != "pending":
+            raise ProjectProposalError("project_write_stage_changed")
+        self._verify_creation_file(self.stage, self.stage_path, attempt)
+        self.reader.verify_absence(self.base)
+        self.api.keep_stage(self.stage)
+        self.check_scope()
+        self.api.rename(self.stage, self.target.name)
+        self.check_scope()
+        # NTFS can tunnel the creation time of a recently removed destination.
+        actual = _verify_open_file(self.stage, self.target, None, attempt.result_sha256)
+        expected = attempt.replacement_identity
+        if actual[:2] == expected[:2] and actual[3:] == expected[3:] and actual[2] != expected[2]:
+            self.api.set_creation_time(self.stage, expected[2])
+        try:
+            self._verify_creation_file(self.stage, self.target, attempt)
+        except ProjectProposalError:
+            raise ProjectWriteMetadataUnverified() from None
+
+    def verify_creation_stage(self, attempt) -> bool:
+        """Confirm a private creation stage or its absence under the pinned parent."""
+        try:
+            file = self.api.file(self.parent, self.stage_path.name)
+        except FileNotFoundError:
+            return False
+        with file:
+            self._verify_creation_file(file, self.stage_path, attempt)
+        return True
+
+    def inspect_creation(self, attempt) -> tuple[str, str]:
+        """Classify current creation evidence without performing a filesystem change."""
+        self.pin_parent()
+        try:
+            stage_exists = self.verify_creation_stage(attempt)
+        except (OSError, ProjectReadError, ProjectProposalError):
+            return "needs_recovery", "creation_stage_unverified"
+        try:
+            occupied = self.target.lstat()
+        except FileNotFoundError:
+            current = self.reader.capture_absence()
+            if current.path != self.base.path or current.parents != self.base.parents:
+                raise ProjectTargetConflict("path_changed")
+            if current.policy != self.base.policy:
+                raise ProjectTargetConflict("access_changed")
+            return "unchanged", "vacancy_verified"
+        if (occupied.st_dev, occupied.st_ino) != attempt.replacement_identity[:2]:
+            # A different entry is a collision even if the text reader cannot inspect its contents.
+            self.check_scope()
+            return "needs_recovery", "publication_target_occupied"
+        current = self.reader.read().revision
+        if current.path != self.base.path or current.parents != self.base.parents:
+            raise ProjectTargetConflict("path_changed")
+        if current.policy != self.base.policy:
+            raise ProjectTargetConflict("access_changed")
+        if current.file_identity[:2] != attempt.replacement_identity[:2] or current.content_sha256 != attempt.result_sha256:
+            return "needs_recovery", "publication_target_occupied"
+        if not attempt.matches_replacement_identity(current.file_identity):
+            return "needs_recovery", "replacement_identity_unverified"
+        if stage_exists:
+            return "needs_recovery", "creation_stage_unverified"
+        try:
+            with self.api.file(self.parent, self.target.name) as placed:
+                self._verify_creation_file(placed, self.target, attempt)
+                self.check_scope()
+        except ProjectProposalError:
+            return "needs_recovery", ProjectWriteMetadataUnverified.code
+        return "applied", "replacement_verified"
+
     def verify_published_metadata(self, attempt):
         """Reopen the exact placed pair and verify the metadata before recovering an applied result."""
         self.pin_parent()
@@ -435,6 +552,8 @@ class WindowsProjectWrite:
 
     def restore(self, original):
         """Restore a verified parked original only if the kernel finds the original name vacant."""
+        if not isinstance(self.base, ProjectTargetRevision):
+            raise ProjectProposalError("project_write_recovery_changed")
         self.check_scope()
         _verify_open_file(original, self.parked, self.base.file_identity, self.base.content_sha256)
         self.api.rename(original, self.target.name)
@@ -446,6 +565,8 @@ class WindowsProjectWrite:
 
     def open_parked(self):
         """Hold and verify the journal's original before committing a restore decision."""
+        if not isinstance(self.base, ProjectTargetRevision):
+            raise ProjectProposalError("project_write_recovery_changed")
         self.pin_parent()
         original = self.files.enter_context(self.api.file(self.parent, self.parked.name, restore_times=True))
         _verify_open_file(original, self.parked, self.base.file_identity, self.base.content_sha256)
@@ -454,6 +575,8 @@ class WindowsProjectWrite:
     def clean(self, attempt):
         """Remove verified private files after settlement without touching the destination."""
         self.pin_parent()
+        if isinstance(self.base, ProjectVacantRevision):
+            return self.clean_creation_stage(attempt)
         self._clean_file(self.stage_path, attempt.replacement_identity, attempt.result_sha256)
         if attempt.status == "applied" and not self._absent(self.parked):
             with self.api.file(self.parent, self.target.name) as destination:
@@ -463,6 +586,19 @@ class WindowsProjectWrite:
                                  security=self.api.security(destination))
         self.check_scope()
         return self._absent(self.stage_path) and self._absent(self.parked)
+
+    def clean_creation_stage(self, attempt) -> bool:
+        """Remove only the identified stage owned by a creation attempt."""
+        try:
+            file = self.api.file(self.parent, self.stage_path.name)
+        except FileNotFoundError:
+            return True
+        with file:
+            self._verify_creation_file(file, self.stage_path, attempt)
+            self.check_scope()
+            self.api.remove(file)
+        self.check_scope()
+        return self._absent(self.stage_path)
 
     @staticmethod
     def _absent(path):

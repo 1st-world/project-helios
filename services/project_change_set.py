@@ -82,7 +82,9 @@ def read_project_vacant_revision(data: object) -> ProjectVacantRevision:
     """Recover typed absence evidence without conflating it with an empty file."""
     if not isinstance(data, dict) or set(data) != _VACANT_FIELDS:
         raise ValueError("Invalid vacant base.")
-    return ProjectVacantRevision(**_read_entry_evidence(data))
+    base = ProjectVacantRevision(**_read_entry_evidence(data))
+    _validate_current_entry(base)
+    return base
 
 
 def _diff_rows(diff: dict, *, allow_empty: bool = False) -> int:

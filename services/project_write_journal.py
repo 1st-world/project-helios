@@ -16,10 +16,10 @@ from uuid import uuid4
 
 from services.json_storage import decode_storage_json
 from services.project_access import PROJECT_WRITE_ARTIFACT_ID, ProjectReadError
-from services.project_change_set import read_project_target_revision
-from services.project_proposal import PreparedProjectProposal, ProjectProposalError
-from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision
-from services.project_write_windows import ProjectWriteMetadataUnverified, WindowsProjectWrite
+from services.project_change_set import read_project_target_revision, read_project_vacant_revision
+from services.project_proposal import PreparedProjectCreate, PreparedProjectProposal, ProjectProposalError, require_change_target
+from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision, ProjectVacantRevision
+from services.project_write_windows import ProjectWriteMetadataUnverified, SUPPORTED_FILE_ATTRIBUTES, WindowsProjectWrite
 from services.workspace_service import WorkspaceService
 
 
@@ -59,11 +59,13 @@ _LEGACY_EVIDENCE_FIELDS = {
 }
 _EVIDENCE_FIELDS = _LEGACY_EVIDENCE_FIELDS | set(_BINDING_FIELDS)
 _PARKED_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {"artifact_id"}
+_CREATE_EVIDENCE_FIELDS = _PARKED_EVIDENCE_FIELDS | {"kind", "security_sha256"}
 _RECOVERY_SCOPE_CONFLICTS = {"workspace_changed", "path_changed", "access_changed"}
 _PUBLIC_WRITE_REASONS = _RECOVERY_SCOPE_CONFLICTS | {
     "workspace_unavailable", "write_interrupted", "target_unverified", "target_differs", "base_verified",
     "original_parked", "parked_original_unverified", "publication_target_occupied", "replacement_verified",
     "replacement_identity_unverified", ProjectWriteMetadataUnverified.code,
+    "vacancy_verified", "creation_stage_unverified",
 }
 
 
@@ -80,7 +82,7 @@ def _directory_entry_key(parent: tuple | list, name: str) -> str:
     )
 
 
-def _target_key(base: ProjectTargetRevision) -> str:
+def _target_key(base: ProjectTargetRevision | ProjectVacantRevision) -> str:
     """Keep the lock key separate from the exact approved file spelling."""
     if not isinstance(base.path, str) or not isinstance(base.parents, tuple) or not base.parents:
         raise ValueError("Invalid write journal target path or parent.")
@@ -121,16 +123,18 @@ def _decode_evidence(raw: str, checksum: str) -> dict:
     return evidence
 
 
-def _valid_replacement_identity(identity: tuple, base: ProjectTargetRevision) -> bool:
+def _valid_replacement_identity(identity: tuple, base: ProjectTargetRevision | ProjectVacantRevision) -> bool:
     """Require a distinct ordinary single-link staging file on the target device."""
     if not isinstance(identity, tuple) or len(identity) != 6:
         return False
     device, inode, birth, mode, links, attrs = identity
     reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    target_device = base.file_identity[0] if isinstance(base, ProjectTargetRevision) else base.parents[-1][0]
+    distinct = not isinstance(base, ProjectTargetRevision) or inode != base.file_identity[1]
     return (
         all(type(value) is int for value in (device, inode, mode, links, attrs))
         and (birth is None or type(birth) is int)
-        and device == base.file_identity[0] and inode > 0 and inode != base.file_identity[1]
+        and device == target_device and inode > 0 and distinct
         and 0 <= mode <= 0xFFFF and stat.S_ISREG(mode) and links == 1 and attrs >= 0 and not attrs & reparse
     )
 
@@ -144,6 +148,13 @@ def _valid_parked_evidence(artifact_id: object, base: ProjectTargetRevision, ide
     """Require a private artifact name and both creation times for the NTFS publication method."""
     return (isinstance(artifact_id, str) and PROJECT_WRITE_ARTIFACT_ID.fullmatch(artifact_id) is not None
             and base.file_identity[2] is not None and identity[2] is not None)
+
+
+def _valid_creation_evidence(artifact_id: object, identity: tuple, security_sha256: object) -> bool:
+    """Require a fully identified plain stage and its inherited security digest."""
+    return (isinstance(artifact_id, str) and PROJECT_WRITE_ARTIFACT_ID.fullmatch(artifact_id) is not None
+            and identity[2] is not None and bool(identity[5]) and not identity[5] & ~SUPPORTED_FILE_ATTRIBUTES
+            and _digest(security_sha256))
 
 
 @dataclass(frozen=True)
@@ -168,10 +179,16 @@ class ProjectWriteAttempt:
     approval_revision: int
     review_revision: int
     review_sha256: str = field(repr=False)
-    base: ProjectTargetRevision = field(repr=False)
+    base: ProjectTargetRevision | ProjectVacantRevision = field(repr=False)
     result_sha256: str = field(repr=False)
     replacement_identity: tuple = field(repr=False)
     artifact_id: str | None = field(default=None, repr=False)
+    security_sha256: str | None = field(default=None, repr=False)
+
+    @property
+    def kind(self) -> Literal["edit", "create"]:
+        """Identify the distinct absent-base operation without changing legacy row bindings."""
+        return "create" if isinstance(self.base, ProjectVacantRevision) else "edit"
 
     def public_result(self) -> dict:
         """Expose the recorded write outcome without disclosing journal evidence."""
@@ -183,12 +200,15 @@ class ProjectWriteAttempt:
             "checked_at": self.checked_at,
             "reason": self.reason if self.reason in _PUBLIC_WRITE_REASONS else None,
             "recovery_required": self.status == "needs_recovery" and self.acknowledged_at is None,
+            **({"operation": "create"} if self.kind == "create" else {}),
         }
 
     def matches_replacement_identity(self, identity: tuple) -> bool:
         """Match the staged file, allowing tunneling only for attempts with parked-original evidence."""
         staged = self.replacement_identity
-        creation_times = (staged[2],) if self.artifact_id is None else (staged[2], self.base.file_identity[2])
+        creation_times = (staged[2],)
+        if self.artifact_id is not None and isinstance(self.base, ProjectTargetRevision):
+            creation_times += (self.base.file_identity[2],)
         return (staged[2] is not None and identity[:2] == staged[:2]
                 and identity[2] in creation_times and identity[3:] == staged[3:])
 
@@ -200,7 +220,9 @@ class ProjectWriteAttempt:
             status, created, checked, reason, acknowledged, acknowledged_ref, cleaned, raw, checksum = row[_BINDING_SIZE:]
             evidence = _decode_evidence(raw, checksum)
             revision = binding["execution_revision"]
-            if (set(evidence) not in (_EVIDENCE_FIELDS, _PARKED_EVIDENCE_FIELDS)
+            creating = set(evidence) == _CREATE_EVIDENCE_FIELDS
+            if (set(evidence) not in (_EVIDENCE_FIELDS, _PARKED_EVIDENCE_FIELDS, _CREATE_EVIDENCE_FIELDS)
+                    or (creating and evidence["kind"] != "create")
                     or any(type(evidence[key]) is not type(value) or evidence[key] != value
                            for key, value in binding.items())
                     or type(revision) is not int or revision < 1
@@ -216,21 +238,26 @@ class ProjectWriteAttempt:
                     or (cleaned is not None and (status not in {"applied", "unchanged"}
                                                  or "artifact_id" not in evidence or not _timestamp(cleaned)))):
                 raise ValueError
-            base = read_project_target_revision(evidence["base"])
+            base = (read_project_vacant_revision(evidence["base"]) if creating
+                    else read_project_target_revision(evidence["base"]))
             if _target_key(base) != binding["target_key"] or not isinstance(evidence["replacement_identity"], list):
                 raise ValueError
             identity = tuple(evidence["replacement_identity"])
             digests = (evidence["review_sha256"], evidence["result_sha256"])
             if (not _valid_replacement_identity(identity, base)
-                    or not _same_mode_and_attributes(identity, base)
-                    or ("artifact_id" in evidence and not _valid_parked_evidence(evidence["artifact_id"], base, identity))
                     or not all(map(_digest, digests))
-                    or base.content_sha256 == digests[1]
                     or not all(type(evidence[key]) is int and evidence[key] > 0
                                for key in ("approval_revision", "review_revision"))):
                 raise ValueError
+            if creating:
+                require_change_target(base.path, b"")
+                if not _valid_creation_evidence(evidence["artifact_id"], identity, evidence["security_sha256"]):
+                    raise ValueError
+            elif (not _same_mode_and_attributes(identity, base) or base.content_sha256 == digests[1]
+                  or ("artifact_id" in evidence and not _valid_parked_evidence(evidence["artifact_id"], base, identity))):
+                raise ValueError
             return cls(*row[:-2], evidence["approval_revision"], evidence["review_revision"], digests[0],
-                       base, digests[1], identity, evidence.get("artifact_id"))
+                       base, digests[1], identity, evidence.get("artifact_id"), evidence.get("security_sha256"))
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError, OverflowError):
             raise ProjectProposalError("project_write_journal_unavailable") from None
 
@@ -330,17 +357,26 @@ class ProjectWriteJournal:
         return attempt
 
     def record(
-        self, run: dict, response_id: str, call_id: str, proposal: PreparedProjectProposal, *,
+        self, run: dict, response_id: str, call_id: str, proposal: PreparedProjectProposal | PreparedProjectCreate, *,
         review: dict, staged_sha256: str, staged_identity: tuple, artifact_id: str | None = None,
+        security_sha256: str | None = None,
     ) -> ProjectWriteAttempt:
         """Reserve one publication within the caller's approved and locked transaction."""
         if not self.connection.in_transaction:
             raise ProjectProposalError("project_write_journal_unavailable")
+        if not isinstance(proposal, (PreparedProjectProposal, PreparedProjectCreate)):
+            raise ProjectProposalError("proposal_scope_changed")
         base = proposal.base
-        if (staged_sha256 != proposal.result_sha256
-                or not _valid_replacement_identity(staged_identity, base)
-                or not _same_mode_and_attributes(staged_identity, base)
-                or (artifact_id is not None and not _valid_parked_evidence(artifact_id, base, staged_identity))):
+        creating = isinstance(proposal, PreparedProjectCreate)
+        if (creating and not isinstance(base, ProjectVacantRevision)) or (not creating and not isinstance(base, ProjectTargetRevision)):
+            raise ProjectProposalError("proposal_scope_changed")
+        if staged_sha256 != proposal.result_sha256 or not _valid_replacement_identity(staged_identity, base):
+            raise ProjectProposalError("project_write_stage_changed")
+        if creating:
+            if not _valid_creation_evidence(artifact_id, staged_identity, security_sha256):
+                raise ProjectProposalError("project_write_stage_changed")
+        elif (security_sha256 is not None or not _same_mode_and_attributes(staged_identity, base)
+              or (artifact_id is not None and not _valid_parked_evidence(artifact_id, base, staged_identity))):
             raise ProjectProposalError("project_write_stage_changed")
         try:
             target = _target_key(base)
@@ -376,6 +412,7 @@ class ProjectWriteJournal:
             "review_revision": review["revision"],
             "review_sha256": review["sha256"],
             **({"artifact_id": artifact_id} if artifact_id is not None else {}),
+            **({"kind": "create", "security_sha256": security_sha256} if creating else {}),
         })
         self.connection.execute(
             "INSERT INTO work_project_writes "
@@ -468,20 +505,26 @@ class ProjectWriteJournal:
             raise ProjectProposalError("project_write_recovery_changed") from None
         if not same_entry:
             raise ProjectProposalError("project_write_recovery_changed")
+        if attempt.kind == "create" and (target.path != attempt.base.path or target.parents != attempt.base.parents
+                or target.workspace[0] != attempt.base.workspace[0] or target.workspace[3:] != attempt.base.workspace[3:]
+                or target.policy != attempt.base.policy):
+            raise ProjectProposalError("project_write_recovery_changed")
         current = self.get(attempt.id)
         if (current != attempt or current.status != "needs_recovery" or current.acknowledged_at is not None
                 or self.has_live_run(current)):
             raise ProjectProposalError("project_write_recovery_changed")
-        if current.artifact_id is not None:
+        if current.artifact_id is not None and current.kind != "create":
             raise ProjectProposalError("project_write_recovery_required")
 
     def acknowledge_recovery(
-        self, attempt: ProjectWriteAttempt, *, verified_target: ProjectTargetRevision,
+        self, attempt: ProjectWriteAttempt, *, verified_target: ProjectTargetRevision, creation_stage_cleared: bool = False,
     ) -> ProjectWriteAttempt:
         """Record a caller-verified target after rechecking the attempt inside the write transaction."""
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             self.require_recovery_acknowledgement(attempt, verified_target)
+            if attempt.kind == "create" and creation_stage_cleared is not True:
+                raise ProjectProposalError("project_write_recovery_required")
             self.connection.execute(
                 "UPDATE work_project_writes SET acknowledged_at=?, acknowledged_target_ref=? WHERE id=?",
                 (_utc(), verified_target.reference, attempt.id),
@@ -500,10 +543,13 @@ def inspect_project_write(
         reader = ProjectTargetReader(workspace, base.path, protected)
         if reader.root_identity != base.workspace[5]:
             return "needs_recovery", "workspace_changed"
+        if attempt.kind == "create":
+            with WindowsProjectWrite(reader, base, attempt.artifact_id) as writer:
+                return writer.inspect_creation(attempt)
         if attempt.artifact_id is not None:
             return _inspect_parked_write(attempt, reader, attempt.artifact_id)
         current = reader.read().revision
-    except (ProjectReadError, OSError, RuntimeError) as exc:
+    except (ProjectReadError, OSError, RuntimeError, ProjectProposalError) as exc:
         if isinstance(exc, ProjectTargetConflict) and exc.reason in _RECOVERY_SCOPE_CONFLICTS:
             return "needs_recovery", exc.reason
         return "needs_recovery", "target_unverified"

@@ -17,7 +17,8 @@ from services.conversation_workspaces import ConversationWorkspaces
 from services.context_budget import ContextChangedError
 from services.local_work import run_local
 from services.project_access import ProjectReadError
-from services.project_proposal import PreparedProjectProposal, ProjectProposalError, verify_project_edit
+from services.project_change_set import ProjectChangeSet, verify_project_change_set
+from services.project_proposal import PreparedProjectCreate, PreparedProjectProposal, ProjectProposalError, verify_project_edit
 from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision
 from services.project_write_journal import ProjectWriteAttempt, ProjectWriteJournal, inspect_project_write
 from services.project_write_windows import ProjectWriteMetadataUnverified, WindowsProjectWrite
@@ -120,6 +121,8 @@ async def publish_claimed_project_edit(
     journal = store.write_journal
     previous = journal.previous(run_id, conversation_id, response_id, call_id, expected_execution_revision)
     if previous is not None:
+        if previous.kind != "edit":
+            raise ProjectProposalError("proposal_scope_changed")
         return previous
     claim = {"run_id": run_id, "conversation_id": conversation_id, "response_id": response_id, "call_id": call_id,
              "expected_conversation_version": expected_conversation_version,
@@ -142,24 +145,71 @@ async def publish_claimed_project_edit(
         )
         if not acquired:
             return attempt
-        # After reservation, finish this bounded local operation before releasing the conversation lease.
-        with anyio.CancelScope(shield=True):
+        return await _finish_claimed_publication(journal, workspace, protected, writer, resources, attempt)
+
+
+async def publish_claimed_project_create(
+    journal: ProjectWriteJournal, workspace: WorkspaceService, protected: list[Path], proposal: PreparedProjectCreate, *,
+    run_id: str, conversation_id: str, response_id: str, call_id: str, expected_execution_revision: int,
+    reserve: Callable[..., tuple[ProjectWriteAttempt, bool]], check_authority: Callable[[], None],
+    selected_files: list[str] | None = None,
+) -> ProjectWriteAttempt:
+    """Stage a verified creation and let the approval owner atomically reserve its exact attempt."""
+    previous = journal.previous(run_id, conversation_id, response_id, call_id, expected_execution_revision)
+    if previous is not None:
+        if previous.kind != "create" or previous.base != proposal.base or previous.result_sha256 != proposal.result_sha256:
+            raise ProjectProposalError("proposal_scope_changed")
+        return previous
+    artifact_id = uuid4().hex
+    with ExitStack() as resources:
+        with _checked_workspace_snapshot(lambda: workspace) as snapshot:
+            replacement, = await run_local(verify_project_change_set, snapshot, protected,
+                                           ProjectChangeSet((proposal,)), selected_files=selected_files)
+            reader = ProjectTargetReader(snapshot, proposal.base.path, protected)
+            writer = resources.enter_context(WindowsProjectWrite(reader, proposal.base, artifact_id))
             try:
-                await run_local(writer.publish, attempt)
-            except ProjectWriteMetadataUnverified as exc:
-                outcome, reason = "needs_recovery", exc.code
-            except (OSError, ProjectReadError, ProjectProposalError):
-                resources.close()
-                try:
-                    with _checked_workspace_snapshot(lambda: workspace) as snapshot:
-                        outcome, reason = await run_local(inspect_project_write, attempt, snapshot, protected)
-                except _WorkspaceBindingConflict as exc:
-                    outcome, reason = "needs_recovery", exc.recovery_reason
-            else:
-                outcome, reason = "applied", "replacement_verified"
-            settled = journal.settle(attempt, outcome, reason)
+                identity, security = await run_local(writer.stage_create, replacement, proposal.result_sha256)
+                await anyio.lowlevel.checkpoint()
+            except OSError:
+                raise ProjectProposalError("project_write_target_unavailable") from None
+        check_authority()
+        attempt, acquired = reserve(staged_sha256=proposal.result_sha256, staged_identity=identity,
+                                    artifact_id=artifact_id, security_sha256=security)
+        if (attempt.kind != "create" or attempt.base != proposal.base or attempt.result_sha256 != proposal.result_sha256
+                or (attempt.run_id, attempt.conversation_id, attempt.response_id, attempt.call_id, attempt.execution_revision)
+                != (run_id, conversation_id, response_id, call_id, expected_execution_revision)
+                or journal.get(attempt.id) != attempt):
+            raise ProjectProposalError("proposal_scope_changed")
+        if not acquired:
+            return attempt
+        if (attempt.status != "pending" or attempt.artifact_id != artifact_id or attempt.replacement_identity != identity
+                or attempt.security_sha256 != security):
+            raise ProjectProposalError("project_write_stage_changed")
+        return await _finish_claimed_publication(journal, workspace, protected, writer, resources, attempt)
+
+
+async def _finish_claimed_publication(
+    journal: ProjectWriteJournal, workspace: WorkspaceService, protected: list[Path],
+    writer: WindowsProjectWrite, resources: ExitStack, attempt: ProjectWriteAttempt,
+) -> ProjectWriteAttempt:
+    """Finish a journal-owned operation before releasing the caller's Workspace lease."""
+    with anyio.CancelScope(shield=True):
+        try:
+            await run_local(writer.publish, attempt)
+        except ProjectWriteMetadataUnverified as exc:
+            outcome, reason = "needs_recovery", exc.code
+        except (OSError, ProjectReadError, ProjectProposalError):
             resources.close()
-            return await cleanup_project_write_artifacts(journal, settled, lambda: workspace, protected)
+            try:
+                with _checked_workspace_snapshot(lambda: workspace) as snapshot:
+                    outcome, reason = await run_local(inspect_project_write, attempt, snapshot, protected)
+            except _WorkspaceBindingConflict as exc:
+                outcome, reason = "needs_recovery", exc.recovery_reason
+        else:
+            outcome, reason = "applied", "replacement_verified"
+        settled = journal.settle(attempt, outcome, reason)
+        resources.close()
+        return await cleanup_project_write_artifacts(journal, settled, lambda: workspace, protected)
 
 
 def _write_from_evidence(
@@ -238,6 +288,22 @@ async def review_project_write_recovery(
                     observed_reason = observed[1]
                     if observed == ("needs_recovery", "original_parked"):
                         actions.append("restore")
+                    elif attempt.kind == "create" and observed[0] == "needs_recovery":
+                        def read_creation_target():
+                            """Review the current entry and ensure any retained stage is verifiable."""
+                            with _write_from_evidence(snapshot, attempt, protected) as writer:
+                                writer.pin_parent()
+                                writer.verify_creation_stage(attempt)
+                                return writer.reader.read()
+
+                        try:
+                            current = await run_local(read_creation_target)
+                            journal.require_recovery_acknowledgement(attempt, current.revision)
+                        except (OSError, ProjectReadError, ProjectProposalError):
+                            pass
+                        else:
+                            actions.append("acknowledge")
+                            target, target_bytes = current.revision, len(current.data)
                 else:
                     def read_target():
                         """Read the current entry under the selected Workspace policy."""
@@ -268,7 +334,7 @@ async def restore_interrupted_project_write(
     protected: list[Path],
 ) -> ProjectWriteAttempt:
     """Restore a reviewed parked original only into a vacant name and reconcile the result."""
-    if (attempt.status != "needs_recovery" or attempt.artifact_id is None or attempt.acknowledged_at is not None
+    if (attempt.kind != "edit" or attempt.status != "needs_recovery" or attempt.artifact_id is None or attempt.acknowledged_at is not None
             or journal.get(attempt.id) != attempt or journal.has_live_run(attempt)):
         raise ProjectProposalError("project_write_recovery_changed")
 
@@ -298,11 +364,20 @@ async def acknowledge_project_write_recovery(
 
     def verify(snapshot: WorkspaceService) -> ProjectTargetRevision:
         """Verify both the reviewed file revision and the active Workspace policy in the worker."""
-        return ProjectTargetReader(snapshot, reviewed_target.path, protected).verify(reviewed_target).revision
+        reader = ProjectTargetReader(snapshot, reviewed_target.path, protected)
+        if attempt.kind == "create":
+            with _write_from_evidence(snapshot, attempt, protected) as writer:
+                writer.pin_parent()
+                reader.verify(reviewed_target)
+                if not writer.clean_creation_stage(attempt):
+                    raise ProjectProposalError("project_write_recovery_required")
+                return reader.verify(reviewed_target).revision
+        return reader.verify(reviewed_target).revision
 
     with _checked_workspace_snapshot(workspace_for) as snapshot:
         verified_target = await run_local(verify, snapshot)
-    return journal.acknowledge_recovery(attempt, verified_target=verified_target)
+    return journal.acknowledge_recovery(attempt, verified_target=verified_target,
+                                        creation_stage_cleared=attempt.kind == "create")
 
 
 async def recheck_project_write(
