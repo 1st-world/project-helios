@@ -104,6 +104,23 @@ class ProjectTargetRevision:
 
 
 @dataclass(frozen=True)
+class ProjectVacantRevision:
+    """Bind a vacant file name to an authorized Workspace and its existing parent chain."""
+
+    path: str
+    workspace: tuple = field(repr=False)
+    parents: tuple = field(repr=False)
+    policy: tuple = field(repr=False)
+
+    @property
+    def reference(self) -> str:
+        """Distinguish an absent entry from any existing file revision."""
+        return sha256(json.dumps((
+            "project-vacant-v1", self.path, self.workspace, self.parents, self.policy,
+        ), ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
 class ProjectTargetSnapshot:
     """Keep verified UTF-8 bytes and encoding details for local proposal work."""
 
@@ -216,7 +233,7 @@ class ProjectTargetReader:
                 or signature(opened) != signature(original) or signature(current) != signature(original)):
             raise ProjectTargetConflict("file_changed")
 
-    def check_recovery_parent(self, expected: ProjectTargetRevision) -> Path:
+    def check_recovery_parent(self, expected: ProjectTargetRevision | ProjectVacantRevision) -> Path:
         """Verify parent spelling, identity, and access even when the target name is vacant."""
         if self.approved_path != expected.path:
             raise ProjectTargetConflict("path_changed")
@@ -235,6 +252,44 @@ class ProjectTargetReader:
         except (OSError, ProjectReadError) as exc:
             raise ProjectTargetConflict(_target_failure_reason(exc)) from None
         return parent
+
+    def capture_absence(self) -> ProjectVacantRevision:
+        """Capture a vacant leaf with two policy, spelling, and parent identity checks."""
+        access = self._access()
+        try:
+            policy = access.policy_stamp()
+            path = access.resolve_vacant(self.approved_path)
+            parents = directory_identity(path.parent)
+            current = self._access()
+            if (str(current.resolve_vacant(self.approved_path)) != str(path)
+                    or directory_identity(path.parent) != parents):
+                raise ProjectTargetConflict("path_changed")
+            if self._binding() != self.binding:
+                raise ProjectTargetConflict("workspace_changed")
+            if current.policy_stamp() != policy:
+                raise ProjectTargetConflict("access_changed")
+        except OSError as exc:
+            raise ProjectReadError("project_target_unavailable", reason=_target_failure_reason(exc)) from None
+        return ProjectVacantRevision(path.relative_to(self.root).as_posix(), (*self.binding, self.root_identity),
+                                     parents, policy)
+
+    def verify_absence(self, expected: ProjectVacantRevision) -> None:
+        """Require the same authorized vacant entry before a later conditional operation."""
+        if expected.workspace != (*self.binding, self.root_identity):
+            raise ProjectTargetConflict("workspace_changed")
+        if self.root / self.approved_path != self.root / expected.path:
+            raise ProjectTargetConflict("path_changed")
+        try:
+            current = self.capture_absence()
+        except ProjectTargetConflict:
+            raise
+        except ProjectReadError as exc:
+            reason = "target_exists" if exc.code == "project_target_exists" else _target_failure_reason(exc)
+            raise ProjectTargetConflict(reason) from None
+        if current.path != expected.path or current.parents != expected.parents:
+            raise ProjectTargetConflict("path_changed")
+        if current.policy != expected.policy:
+            raise ProjectTargetConflict("access_changed")
 
     def inspect_parked_original(self, expected: ProjectTargetRevision, artifact_id: str) -> tuple[bool, bool]:
         """Verify the private original and report observed absence of the approved target."""

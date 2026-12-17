@@ -13,9 +13,12 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from services.attachment_service import AttachmentService
 from services.local_work import check_local_cancelled
 from services.project_access import WORKSPACE_IGNORE_FILE, ProjectReadError
-from services.project_target import MAX_TARGET_BYTES, ProjectTargetReader, ProjectTargetRevision, ProjectTargetSnapshot
+from services.project_target import (
+    MAX_TARGET_BYTES, ProjectTargetReader, ProjectTargetRevision, ProjectTargetSnapshot, ProjectVacantRevision,
+)
 from services.workspace_service import WorkspaceAccessError, WorkspaceService
 
 
@@ -65,6 +68,65 @@ class PreparedProjectProposal:
     edits: tuple[ProjectEdit, ...] = field(repr=False)
     result_sha256: str
     diff: dict = field(repr=False)
+
+
+@dataclass(frozen=True)
+class PreparedProjectCreate:
+    """Review exact UTF-8 content to be placed at a verified vacant name."""
+
+    base: ProjectVacantRevision = field(repr=False)
+    content: str = field(repr=False)
+    result_sha256: str
+    diff: dict = field(repr=False)
+
+
+@dataclass(frozen=True)
+class PreparedProjectDelete:
+    """Review the removal of the exact existing file and its complete text."""
+
+    base: ProjectTargetRevision = field(repr=False)
+    diff: dict = field(repr=False)
+
+
+@dataclass(frozen=True)
+class PreparedProjectRename:
+    """Review the transfer of an unchanged file to a verified vacant name."""
+
+    base: ProjectTargetRevision = field(repr=False)
+    destination: ProjectVacantRevision = field(repr=False)
+    byte_count: int
+    diff: dict = field(repr=False)
+
+
+PreparedProjectOperation = PreparedProjectProposal | PreparedProjectCreate | PreparedProjectDelete | PreparedProjectRename
+
+
+def require_editable_text(path: str, data: bytes) -> None:
+    """Exclude recognized non-text formats even when their bytes decode as UTF-8."""
+    extension = Path(path).suffix.lower()
+    if (extension in AttachmentService.OFFICE_EXTENSIONS | AttachmentService.IMAGE_EXTENSIONS
+            | AttachmentService.UNSUPPORTED_EXTENSIONS | {".pdf"} or data.startswith(b"%PDF-")):
+        raise ProjectProposalError("project_edit_unsupported_format")
+
+
+def require_change_target(path: str, data: bytes) -> None:
+    """Protect the root policy and apply the current bounded text operation policy."""
+    if path.casefold() == WORKSPACE_IGNORE_FILE:
+        raise ProjectProposalError("proposal_policy_target")
+    require_editable_text(path, data)
+
+
+def _require_change_source(target: ProjectTargetSnapshot) -> None:
+    """Verify the exact bounded UTF-8 source used by delete and rename reviews."""
+    if len(target.data) > MAX_TARGET_BYTES or sha256(target.data).hexdigest() != target.revision.content_sha256:
+        raise ProjectProposalError("proposal_base_mismatch")
+    if b"\0" in target.data:
+        raise ProjectProposalError("proposal_invalid_text")
+    try:
+        target.data.decode("utf-8-sig")
+    except UnicodeError:
+        raise ProjectProposalError("proposal_invalid_text") from None
+    require_change_target(target.revision.path, target.data)
 
 
 def encode_project_edit(edit: ProjectEdit) -> tuple[bytes, bytes]:
@@ -186,13 +248,51 @@ def prepare_project_proposal(target: ProjectTargetSnapshot, edits: ProjectPropos
                                    _review_diff(target.data[bom:], after[bom:]))
 
 
+def prepare_project_create(base: ProjectVacantRevision, content: str) -> PreparedProjectCreate:
+    """Build a complete creation review, including empty files and any explicit UTF-8 BOM."""
+    if not isinstance(content, str):
+        raise ProjectProposalError("proposal_invalid_text")
+    if len(content) > MAX_EDIT_BYTES:
+        raise ProjectProposalError("proposal_edit_limit")
+    try:
+        data = content.encode("utf-8")
+    except UnicodeError:
+        raise ProjectProposalError("proposal_invalid_text") from None
+    if b"\0" in data:
+        raise ProjectProposalError("proposal_invalid_text")
+    if len(data) > MAX_EDIT_BYTES:
+        raise ProjectProposalError("proposal_edit_limit")
+    require_change_target(base.path, data)
+    return PreparedProjectCreate(base, content, sha256(data).hexdigest(), _review_diff(b"", data))
+
+
+def prepare_project_delete(target: ProjectTargetSnapshot) -> PreparedProjectDelete:
+    """Build a complete deletion review within the shared text and diff budgets."""
+    _require_change_source(target)
+    if len(target.data) > MAX_EDIT_BYTES:
+        raise ProjectProposalError("proposal_edit_limit")
+    return PreparedProjectDelete(target.revision, _review_diff(target.data, b""))
+
+
+def prepare_project_rename(target: ProjectTargetSnapshot, destination: ProjectVacantRevision) -> PreparedProjectRename:
+    """Review an unchanged existing file and its distinct vacant destination in the same Workspace."""
+    _require_change_source(target)
+    require_change_target(destination.path, target.data)
+    if (target.revision.workspace != destination.workspace or target.revision.policy != destination.policy
+            or target.revision.path.casefold() == destination.path.casefold()):
+        raise ProjectProposalError("proposal_scope_changed")
+    return PreparedProjectRename(target.revision, destination, len(target.data), _review_diff(b"", b""))
+
+
 def verify_project_edit(
     workspace: WorkspaceService, protected: list[Path], proposal: PreparedProjectProposal, *,
-    selected_files: list[str] | None = None,
+    selected_files: list[str] | None = None, workspace_scope: bool = False,
 ) -> bytes:
     """Reopen the approved target and reconstruct the exact reviewed replacement in memory."""
     reader = ProjectTargetReader(workspace, proposal.base.path, protected)
     target = reader.verify(proposal.base)
+    if workspace_scope:
+        require_change_target(target.revision.path, target.data)
     require_unselected_edit_target(workspace, reader.root / target.revision.path, selected_files or [])
     after, _ = _replay_project_edits(target, proposal.edits, normalize_endings=False)
     if sha256(after).hexdigest() != proposal.result_sha256:

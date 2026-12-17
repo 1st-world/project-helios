@@ -2156,7 +2156,8 @@ class WorkRunStore:
         run_id = run["id"]
         payload = encoded.decode("utf-8")
         digest = sha256(encoded).hexdigest()
-        if (run["status"] not in {"preparing", "tools"}
+        if (len(change_set.operations) != 1 or not isinstance(change_set.operations[0], PreparedProjectProposal)
+                or run["status"] not in {"preparing", "tools"}
                 or run.get("pending_handoff")
                 or run["execution_segment_id"] != expected_segment_id
                 or run["execution_revision"] != expected_execution_revision
@@ -2399,7 +2400,8 @@ class WorkRunStore:
     def _proposal_change_set(self, run: dict, payload: str, digest: str, *, call: dict | None = None) -> ProjectChangeSet:
         """Read the exact review under its pinned or action-specific grant."""
         change_set = ProjectChangeSet.from_saved(payload, digest)
-        if len(change_set.operations) != 1 or not self._owns_proposal_target(run, change_set.operations[0].base, call=call):
+        if (len(change_set.operations) != 1 or not isinstance(change_set.operations[0], PreparedProjectProposal)
+                or not self._owns_proposal_target(run, change_set.operations[0].base, call=call)):
             raise ProjectProposalError("proposal_data_unavailable")
         return change_set
 

@@ -141,7 +141,8 @@ class ProjectAccess:
         except OSError:
             raise ProjectReadError("workspace_changed") from None
 
-    def normalize(self, value: str) -> str:
+    @staticmethod
+    def normalize(value: str) -> str:
         """Accept portable relative paths without Windows aliases or traversal."""
         if (not isinstance(value, str) or not value or len(value.encode("utf-8")) > 4096
                 or any(ord(char) < 32 or ord(char) == 127 for char in value)
@@ -262,16 +263,42 @@ class ProjectAccess:
                 raise ProjectReadError("linked_path")
             current = self._canonical_path(child)
             if not policy:
-                candidate = current.relative_to(self.root).as_posix()
-                if stat.S_ISDIR(info.st_mode):
-                    candidate += "/"
-                custom_match = custom.check_file(candidate).include
-                if custom_match is True:
-                    raise ProjectReadError("ignored_path")
-                hidden = current.name.startswith(".") or bool(getattr(info, "st_file_attributes", 0) & 0x6)
-                if custom_match is None and self.options.ignore_hidden and hidden:
-                    raise ProjectReadError("hidden_path")
+                self._require_visible(current, info, custom)
         return current
+
+    def _require_visible(self, path: Path, info: os.stat_result | None, custom: GitIgnoreSpec) -> None:
+        """Check optional exclusions for an existing entry or a prospective plain file."""
+        candidate = path.relative_to(self.root).as_posix()
+        if info is not None and stat.S_ISDIR(info.st_mode):
+            candidate += "/"
+        custom_match = custom.check_file(candidate).include
+        if custom_match is True:
+            raise ProjectReadError("ignored_path")
+        hidden = path.name.startswith(".") or bool(getattr(info, "st_file_attributes", 0) & 0x6)
+        if custom_match is None and self.options.ignore_hidden and hidden:
+            raise ProjectReadError("hidden_path")
+
+    def resolve_vacant(self, value: str) -> Path:
+        """Confirm an authorized missing file leaf under an existing, canonical parent."""
+        name = self.normalize(value)
+        if name == "." or name != value:
+            raise ProjectReadError("invalid_project_path")
+        parent_name, _, leaf = name.rpartition("/")
+        parent = self.resolve(parent_name or ".")
+        info = parent.lstat()
+        if is_link(info):
+            raise ProjectReadError("linked_path")
+        if not stat.S_ISDIR(info.st_mode):
+            raise ProjectReadError("directory_required")
+        child = parent / leaf
+        if self._runtime(child) or leaf.casefold() == ".git":
+            raise ProjectReadError("protected_path")
+        self._require_visible(child, None, self._policy()[1])
+        try:
+            child.lstat()
+        except FileNotFoundError:
+            return child
+        raise ProjectReadError("project_target_exists")
 
     def policy_stamp(self) -> tuple:
         """Capture the active policy using the persisted target evidence layout."""

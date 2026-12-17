@@ -10,12 +10,11 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from services.attachment_service import AttachmentService
 from services.project_proposal import (
     PreparedProjectProposal, ProjectProposalError, ProjectProposalInput, prepare_project_proposal,
-    require_unselected_edit_target,
+    require_editable_text, require_unselected_edit_target,
 )
-from services.project_target import ProjectTargetReader, ProjectTargetRevision, ProjectTargetSnapshot
+from services.project_target import ProjectTargetReader, ProjectTargetRevision
 from services.project_tools import MAX_TOOL_ARGUMENT_BYTES, PROJECT_EDIT_FUNCTION
 from services.project_write_windows import WindowsProjectWrite
 from services.workspace_service import WorkspaceService
@@ -150,17 +149,8 @@ def capture_edit_target(
                    for item in page["items"])):
         raise ProjectProposalError("proposal_base_mismatch")
     if workspace_scope:
-        require_editable_text(target)
+        require_editable_text(target.revision.path, target.data)
     return VerifiedEditRead(target.revision, path, target.file_version)
-
-
-def require_editable_text(target: ProjectTargetSnapshot) -> None:
-    """Exclude recognized non-text formats even if their bytes happen to decode as UTF-8."""
-    extension = Path(target.revision.path).suffix.lower()
-    if (extension in AttachmentService.OFFICE_EXTENSIONS | AttachmentService.IMAGE_EXTENSIONS
-            | AttachmentService.UNSUPPORTED_EXTENSIONS | {".pdf"}
-            or target.data.startswith(b"%PDF-")):
-        raise ProjectProposalError("project_edit_unsupported_format")
 
 
 def parse_model_edit(call: dict) -> ProjectProposalInput:
@@ -207,7 +197,7 @@ def prepare_model_edit(
             or requested.base_ref != edit_base_reference(run_id, segment_id, target.revision.reference)):
         raise ProjectProposalError("proposal_base_mismatch")
     if workspace_scope:
-        require_editable_text(target)
+        require_editable_text(target.revision.path, target.data)
     require_unselected_edit_target(workspace, reader.root / path, selected_files)
     proposal = prepare_project_proposal(target, requested.model_copy(update={"base_ref": target.revision.reference}))
     if workspace_scope:
