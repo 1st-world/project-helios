@@ -8,7 +8,7 @@ import hashlib
 import json
 import os
 import stat
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 
 from models.app_settings import MEMORY_POLICY_FIELDS
@@ -22,6 +22,7 @@ from services.workspace_service import WorkspaceAccessError
 WORKSPACE_MANIFEST_LIMIT = 100_000
 CONNECTION_FINGERPRINT_VERSION = 2
 _EXCLUDED_PATH_REASONS = {"hidden_path", "ignored_path", "protected_path"}
+_DIRECTORY_ARCHIVE = getattr(stat, "FILE_ATTRIBUTE_ARCHIVE", 0x20)
 _MEMORY_PLANNING_FIELDS = {
     "configured_trigger_tokens", "trigger_adjusted", "effective_keep_recent_tokens",
     "summary_target_tokens", "compaction_target_tokens",
@@ -31,12 +32,18 @@ _MEMORY_PLANNING_FIELDS = {
 
 @dataclass(frozen=True)
 class WorkspaceCheckpoint:
-    """Keep Workspace authority separate from its changing visible entries."""
+    """Keep Workspace authority separate from visible entries and optional write evidence."""
 
     manifest: str
     authority: str
     other_entries: str | None = None
-    write_entry: tuple | None = None
+    write_entries: tuple[tuple[str, tuple | None], ...] = ()
+    overview_sha256: str | None = None
+    legacy_manifest: str | None = field(default=None, compare=False, repr=False)
+
+    def matches_manifest(self, saved: str | None) -> bool:
+        """Recognize the current manifest or a positively verified prior representation."""
+        return saved == self.manifest or (self.legacy_manifest is not None and saved == self.legacy_manifest)
 
 
 def _digest(value: object) -> str:
@@ -100,10 +107,10 @@ def _entry_signature(info: os.stat_result) -> tuple:
 
 
 def _directory_identity(info: os.stat_result) -> tuple:
-    """Ignore directory timestamps affected by excluded runtime and hidden children."""
+    """Ignore directory timestamps and the archive marker affected by child changes."""
     return (
         info.st_dev, info.st_ino, info.st_mode,
-        getattr(info, "st_file_attributes", 0),
+        getattr(info, "st_file_attributes", 0) & ~_DIRECTORY_ARCHIVE,
     )
 
 
@@ -116,12 +123,14 @@ def workspace_fingerprint(
 
 def workspace_checkpoint(
     workspace, protected: list[Path], *, max_entries: int = WORKSPACE_MANIFEST_LIMIT,
-    write_path: str | None = None,
+    write_paths: tuple[str, ...] = (), previous_manifest: str | None = None,
 ) -> WorkspaceCheckpoint:
     """Hash an authorized metadata manifest or fail closed on changes and resource limits.
 
     Access checks read only bounded ignore-policy files; source file contents are not read.
     Hidden, ignored, and protected trees are excluded, and links are never traversed.
+    When write paths are provided, record their present or vacant entries separately.
+    Compare a prior directory-attribute representation only when a saved digest differs.
     """
     if type(max_entries) is not int or max_entries < 1:
         raise ValueError("Workspace manifest limit must be a positive integer.")
@@ -143,6 +152,7 @@ def workspace_checkpoint(
         except FileNotFoundError:
             policy_info = None
         records = {("policy", WORKSPACE_IGNORE_FILE): policy_info}
+        archived_directories = {}
         checked = [(policy_path, policy_info, True)]
         pending = [access.root]
         visited = 0
@@ -153,7 +163,11 @@ def workspace_checkpoint(
             access.resolve(relative_folder)
             folder_info = folder.lstat()
             directory_before = _entry_signature(folder_info)
-            records[("directory", relative_folder)] = _directory_identity(folder_info)
+            identity = _directory_identity(folder_info)
+            records[("directory", relative_folder)] = identity
+            attributes = getattr(folder_info, "st_file_attributes", 0)
+            if previous_manifest is not None and attributes & _DIRECTORY_ARCHIVE:
+                archived_directories[relative_folder] = (*identity[:-1], attributes)
             checked.append((folder, directory_before, False))
             children = []
             with os.scandir(folder) as entries:
@@ -214,6 +228,18 @@ def workspace_checkpoint(
                 current = None
             if current != previous:
                 raise ProjectReadError("workspace_changed")
+        if (any(not isinstance(name, str) or name == "." or access.normalize(name) != name for name in write_paths)
+                or len({name.casefold() for name in write_paths}) != len(write_paths)):
+            raise ProjectReadError("invalid_project_path")
+        write_entries = []
+        for name in write_paths:
+            entry = records.get(("file", name))
+            if entry is None:
+                # An excluded, linked, or newly occupied name is not verified vacancy.
+                vacant = access.resolve_vacant(name)
+                if vacant.relative_to(access.root).as_posix() != name:
+                    raise ProjectReadError("workspace_changed")
+            write_entries.append((name, entry))
         access.check_root()
         if (binding != (str(workspace.root), workspace.revision, workspace.session_id, workspace.read_options)
                 or directory_identity(access.root) != root_identity or access.policy_stamp() != policy_before):
@@ -226,19 +252,23 @@ def workspace_checkpoint(
             "entries": [[*key, value] for key, value in sorted(records.items())],
         }
         manifest = _digest(manifest_data)
+        legacy_manifest = None
+        if previous_manifest is not None and previous_manifest != manifest and archived_directories:
+            legacy_entries = [[kind, name, archived_directories.get(name, value) if kind == "directory" else value]
+                              for kind, name, value in manifest_data["entries"]]
+            if _digest({**manifest_data, "entries": legacy_entries}) == previous_manifest:
+                legacy_manifest = previous_manifest
         authority = _digest({
             "workspace": binding[:3], "root_identity": root_identity,
             "read_options": read_options,
             "protected": sorted({str(path) for path in access.protected}),
             "rules": rules,
         })
-        if write_path is None:
-            return WorkspaceCheckpoint(manifest, authority)
-        write_entry = records.get(("file", write_path))
-        if write_entry is None:
-            raise ProjectReadError("project_write_target_unavailable")
-        manifest_data["entries"] = [entry for entry in manifest_data["entries"] if entry[:2] != ["file", write_path]]
-        return WorkspaceCheckpoint(manifest, authority, _digest(manifest_data), write_entry)
+        if not write_paths:
+            return WorkspaceCheckpoint(manifest, authority, legacy_manifest=legacy_manifest)
+        targets = {("file", name) for name in write_paths}
+        manifest_data["entries"] = [entry for entry in manifest_data["entries"] if tuple(entry[:2]) not in targets]
+        return WorkspaceCheckpoint(manifest, authority, _digest(manifest_data), tuple(write_entries), legacy_manifest=legacy_manifest)
     except (OSError, ProjectReadError, TypeError, ValueError):
         raise ContextChangedError(
             "The Workspace could not be verified for resumption. Prepare a new request."

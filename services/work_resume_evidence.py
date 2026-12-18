@@ -4,6 +4,7 @@ Prepare a current overview and bounded tool results when active or paused work r
 """
 
 import json
+import re
 from contextlib import closing
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -31,16 +32,36 @@ _INCONCLUSIVE_READ_ERRORS = _NON_EVIDENCE_ERRORS | {
 }
 
 
-def observation_depends_on_write(tool: str, arguments: dict, path: str) -> bool:
-    """Identify previous file reads and text searches made historical by an edit."""
-    if tool not in {FUNCTION_PREFIX + "read_file", FUNCTION_PREFIX + "search_text"} or not isinstance(arguments, dict):
+def observation_depends_on_write(tool: str, arguments: dict, path: str, *, entry_changed: bool = False) -> bool:
+    """Identify reads and searches whose coverage is affected by a content or entry change."""
+    if not isinstance(arguments, dict):
         return False
     scope = arguments.get("path", ".")
     if not isinstance(scope, str):
         return False
     # Case folding conservatively retires alternate spellings of the edited Windows entry.
     target, scope = PurePosixPath(path.casefold()), PurePosixPath(scope.casefold())
-    return target == scope if tool == FUNCTION_PREFIX + "read_file" else target.is_relative_to(scope)
+    if tool == FUNCTION_PREFIX + "read_file":
+        return target == scope
+    if tool == FUNCTION_PREFIX + "search_text" or (entry_changed and tool == FUNCTION_PREFIX + "search_filename"):
+        return target.is_relative_to(scope)
+    return entry_changed and tool == FUNCTION_PREFIX + "list_files" and scope in {target, target.parent}
+
+
+def workspace_write_boundaries(saved: dict) -> tuple[dict, dict]:
+    """Validate legacy content boundaries and the optional independent directory-entry boundaries."""
+    writes = saved.get("workspace_write_boundaries", {})
+    entries = saved.get("workspace_entry_boundaries", {})
+    for boundaries in (writes, entries):
+        if not isinstance(boundaries, dict) or any(
+            not isinstance(path, str) or not path or not isinstance(position, list) or len(position) != 2
+            or any(type(index) is not int or index < 0 for index in position)
+            for path, position in boundaries.items()
+        ):
+            raise ValueError("Saved Workspace write boundaries are unavailable.")
+    if any(path not in writes or position > writes[path] for path, position in entries.items()):
+        raise ValueError("Saved Workspace entry boundaries are unavailable.")
+    return writes, entries
 
 
 class WorkspaceEvidenceChanged(ContextChangedError):
@@ -192,12 +213,12 @@ def require_workspace_authority(workspace, protected, saved: dict, *, for_resume
     """Check pinned authority, allowing Resume to retain a modern checkpoint on scan failure."""
     authority = saved.get("workspace_authority")
     try:
-        current = workspace_checkpoint(workspace, protected)
+        current = workspace_checkpoint(workspace, protected, previous_manifest=saved.get("workspace_fingerprint"))
     except ContextChangedError:
         if not for_resume or authority is None:
             raise
         raise _evidence_unverified() from None
-    if authority is None and current.manifest != saved.get("workspace_fingerprint"):
+    if authority is None and not current.matches_manifest(saved.get("workspace_fingerprint")):
         raise ContextChangedError("Workspace files changed while paused. Prepare a new request instead of resuming saved work.")
     if authority is not None and current.authority != authority:
         raise ContextChangedError("Workspace access or identity changed. Prepare a new request to continue.")
@@ -209,9 +230,14 @@ def require_workspace_evidence(
 ) -> WorkspaceCheckpoint:
     """Permit changed entries only after confirming the pinned authority and saved observations."""
     current = require_workspace_authority(workspace, protected, saved, for_resume=True)
-    if current.manifest == saved.get("workspace_fingerprint"):
+    write_overview_digest = saved.get("workspace_write_overview_sha256")
+    if write_overview_digest is not None and (
+        not isinstance(write_overview_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", write_overview_digest)
+    ):
+        raise _evidence_unverified()
+    if current.matches_manifest(saved.get("workspace_fingerprint")):
         return current
-    overview_digest = saved.get("workspace_overview_sha256")
+    overview_digest = write_overview_digest if write_overview_digest is not None else saved.get("workspace_overview_sha256")
     if not overview_digest:
         raise _evidence_unverified()
     try:

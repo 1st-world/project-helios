@@ -19,6 +19,7 @@ from services.project_access import PROJECT_WRITE_ARTIFACT_ID, ProjectReadError
 from services.project_change_set import read_project_target_revision, read_project_vacant_revision
 from services.project_proposal import PreparedProjectCreate, PreparedProjectDelete, PreparedProjectProposal, PreparedProjectRename, ProjectProposalError, require_change_target
 from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision, ProjectVacantRevision
+from services.project_tools import RESULT_CONTRACT_VERSION
 from services.project_write_windows import ProjectWriteMetadataUnverified, SUPPORTED_FILE_ATTRIBUTES, WindowsProjectRename, WindowsProjectWrite
 from services.workspace_service import WorkspaceService
 
@@ -227,6 +228,11 @@ class ProjectWriteAttempt:
     kind: Literal["edit", "create", "delete", "rename"] = "edit"
     destination: ProjectVacantRevision | None = field(default=None, repr=False)
 
+    @property
+    def affected_paths(self) -> tuple[str, ...]:
+        """Identify every approved directory entry affected by the operation."""
+        return (self.base.path, self.destination.path) if self.destination is not None else (self.base.path,)
+
     def public_result(self) -> dict:
         """Expose the recorded write outcome without disclosing journal evidence."""
         return {
@@ -240,6 +246,23 @@ class ProjectWriteAttempt:
             **({"operation": self.kind} if self.kind != "edit" else {}),
             **({"destination": self.destination.path} if self.destination is not None else {}),
         }
+
+    def model_result(self) -> dict:
+        """Report the file effect and its historical coverage without sending review or journal evidence."""
+        result = {"contract_version": RESULT_CONTRACT_VERSION, "status": self.status, "path": self.base.path}
+        if self.kind != "edit":
+            result["operation"] = self.kind
+            if self.destination is not None:
+                result["destination"] = self.destination.path
+        if self.status != "applied":
+            result["error"] = {"code": f"project_write_{self.status}"}
+        elif self.kind == "edit":
+            result["note"] = "Earlier file reads and text searches covering this path are historical. Read again if needed."
+        else:
+            result["note"] = "Earlier reads, searches and directory listings covering the changed entries are historical. Check again if needed."
+            if any("/" not in path for path in self.affected_paths):
+                result["note"] += " The earlier root overview may contain old entries."
+        return result
 
     def matches_replacement_identity(self, identity: tuple) -> bool:
         """Match the staged file, allowing tunneling only for attempts with parked-original evidence."""

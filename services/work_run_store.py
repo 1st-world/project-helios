@@ -29,7 +29,7 @@ from services.project_edit_tool import (
 )
 from services.project_proposal import MAX_PROPOSAL_RECORD_BYTES, PreparedProjectProposal, ProjectProposalError
 from services.project_target import ProjectTargetRevision
-from services.project_tools import PROJECT_EDIT_FUNCTION, RESULT_CONTRACT_VERSION
+from services.project_tools import FUNCTION_PREFIX, PROJECT_EDIT_FUNCTION, RESULT_CONTRACT_VERSION, TOOL_NAMES
 from services.project_write_journal import JOURNAL_COLUMNS, JOURNAL_SCHEMA, JOURNAL_TABLE, ProjectWriteAttempt, ProjectWriteJournal
 from services.response_outcome import ResponseOutcome
 from services.usage_store_calls import CallUsageStore
@@ -39,7 +39,8 @@ from services.work_approval import (
 from services.work_handoff import (
     WorkHandoffError, build_handoff_material, build_work_history, render_handoff_history,
 )
-from services.work_resume_evidence import observation_depends_on_write
+from services.work_resume import WorkspaceCheckpoint
+from services.work_resume_evidence import observation_depends_on_write, workspace_write_boundaries
 
 WORK_RUN_SCHEMA_VERSION = "0.9"
 OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8"}
@@ -1657,7 +1658,7 @@ class WorkRunStore:
     def tool_result(
         self, run_id: str, response_id: str, call_id: str, output: str, *,
         failed: bool = False, references: list[dict] | None = None,
-        workspace_write: tuple[ProjectWriteAttempt, str] | None = None, edit_base_ref: str | None = None,
+        workspace_write: tuple[ProjectWriteAttempt, WorkspaceCheckpoint] | None = None, edit_base_ref: str | None = None,
         edit_base: VerifiedEditRead | None = None, edit_base_error: str | None = None,
     ) -> None:
         """Record the original tool result once, rejecting conflicting retransmissions."""
@@ -1721,13 +1722,13 @@ class WorkRunStore:
                 if saved != (status, _json(result)):
                     raise ValueError("The tool result could no longer be recorded.")
             if workspace_write is not None:
-                attempt, manifest = workspace_write
-                if (failed or attempt.status != "applied" or row[0] != "in_progress"
+                attempt, checkpoint = workspace_write
+                if (failed or not isinstance(checkpoint, WorkspaceCheckpoint) or attempt.status != "applied" or row[0] != "in_progress"
                         or (attempt.run_id, attempt.segment_id, attempt.response_id, attempt.call_id, attempt.execution_revision)
                         != (run_id, segment_id, response_id, call_id, run["execution_revision"])
-                        or self.write_journal.get(attempt.id) != attempt):
+                        or self.write_journal.get(attempt.id) != attempt or decode_storage_json(output) != attempt.model_result()):
                     raise ValueError("The verified write no longer matches the claimed action.")
-                self._advance_workspace_write(attempt, manifest)
+                self._advance_workspace_write(attempt, checkpoint)
 
     def has_edit_base_reference(self, run_id: str, segment_id: str, reference: str) -> bool:
         """Accept a base reference only after it was issued by a saved read in this segment."""
@@ -1761,30 +1762,44 @@ class WorkRunStore:
             try:
                 row = self.connection.execute(
                     "SELECT json_type(context), json_type(context, '$.workspace_write_boundaries'), "
-                    "json_extract(context, '$.workspace_write_boundaries') FROM ("
+                    "json_extract(context, '$.workspace_write_boundaries'), "
+                    "json_type(context, '$.workspace_entry_boundaries'), "
+                    "json_extract(context, '$.workspace_entry_boundaries') FROM ("
                     "SELECT CASE WHEN s.position=0 THEN r.data ELSE c.data END AS context "
                     "FROM work_execution_segments s LEFT JOIN work_resume_contexts r ON r.run_id=s.run_id "
                     "LEFT JOIN work_segment_contexts c ON c.run_id=s.run_id AND c.segment_id=s.id "
                     "WHERE s.run_id=? AND s.id=?)", (run_id, segment_id),
                 ).fetchone()
-                if row is None or row[0] != "object" or row[1] not in {None, "object"}:
+                if row is None or row[0] != "object" or row[1] not in {None, "object"} or row[3] not in {None, "object"}:
                     return None
-                boundaries = decode_storage_json(row[2]) if row[1] == "object" else {}
-                if path in boundaries:
-                    boundary = boundaries[path]
-                    if (not isinstance(boundary, list) or len(boundary) != 2
-                            or not all(type(position) is int and position >= 0 for position in boundary)
-                            or not any([model, tool] > boundary for _, model, tool in rows)):
-                        return None
+                boundaries, _ = workspace_write_boundaries({
+                    "workspace_write_boundaries": decode_storage_json(row[2]) if row[1] == "object" else {},
+                    "workspace_entry_boundaries": decode_storage_json(row[4]) if row[3] == "object" else {},
+                })
+                boundary = max((position for name, position in boundaries.items() if name.casefold() == path.casefold()), default=None)
+                if boundary is not None and not any([model, tool] > boundary for _, model, tool in rows):
+                    return None
             except (sqlite3.Error, TypeError, ValueError, RecursionError):
                 return None
         return path
 
-    def _advance_workspace_write(self, attempt: ProjectWriteAttempt, manifest: str) -> None:
+    def _advance_workspace_write(self, attempt: ProjectWriteAttempt, checkpoint: WorkspaceCheckpoint) -> None:
         """Persist the new manifest and the retirement boundary in the tool result transaction."""
         saved = self.segment_context(attempt.run_id, attempt.segment_id)
         if not saved:
-            raise WorkContextUnavailableError("Saved Workspace input for the applied edit is unavailable.")
+            raise WorkContextUnavailableError("Saved Workspace input for the applied change is unavailable.")
+        try:
+            boundaries, entry_boundaries = workspace_write_boundaries(saved)
+        except ValueError as exc:
+            raise WorkContextUnavailableError(str(exc)) from None
+        tracks_overview = saved.get("workspace_overview_sha256") is not None
+        root_entries_changed = attempt.kind != "edit" and any("/" not in path for path in attempt.affected_paths)
+        if (not isinstance(checkpoint.manifest, str) or not re.fullmatch(r"[a-f0-9]{64}", checkpoint.manifest)
+                or (saved.get("workspace_authority") is not None and checkpoint.authority != saved["workspace_authority"])
+                or (checkpoint.overview_sha256 is not None) != (tracks_overview and root_entries_changed)
+                or (checkpoint.overview_sha256 is not None and (not isinstance(checkpoint.overview_sha256, str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", checkpoint.overview_sha256)))):
+            raise WorkContextUnavailableError("The verified Workspace boundary for the applied change is unavailable.")
         model_position, tool_position, segment_position = self.connection.execute(
             "SELECT m.position, t.position, s.position FROM tool_steps t JOIN model_steps m "
             "ON m.run_id=t.run_id AND m.segment_id=t.segment_id AND m.response_id=t.response_id "
@@ -1792,9 +1807,16 @@ class WorkRunStore:
             "WHERE t.run_id=? AND t.segment_id=? AND t.response_id=? AND t.call_id=?",
             (attempt.run_id, attempt.segment_id, attempt.response_id, attempt.call_id),
         ).fetchone()
-        boundaries = saved.setdefault("workspace_write_boundaries", {})
-        boundaries[attempt.base.path] = [model_position, tool_position]
-        saved["workspace_fingerprint"] = manifest
+        for path in attempt.affected_paths:
+            boundaries[path] = [model_position, tool_position]
+            if attempt.kind != "edit":
+                entry_boundaries[path] = [model_position, tool_position]
+        saved["workspace_write_boundaries"] = boundaries
+        if entry_boundaries:
+            saved["workspace_entry_boundaries"] = entry_boundaries
+        saved["workspace_fingerprint"] = checkpoint.manifest
+        if checkpoint.overview_sha256 is not None:
+            saved["workspace_write_overview_sha256"] = checkpoint.overview_sha256
         if segment_position == 0:
             self.connection.execute("UPDATE work_resume_contexts SET data=? WHERE run_id=?",
                                     (_json(saved), attempt.run_id))
@@ -1860,12 +1882,16 @@ class WorkRunStore:
 
     def verification_observations(
         self, run_id: str, *, limit: int, from_position: int = 0, write_boundaries: dict | None = None,
+        entry_boundaries: dict | None = None,
     ) -> list[dict]:
         """Read bounded Workspace evidence without counting actions skipped by approval."""
         if not limit:
             return []
         observations = []
-        boundaries = write_boundaries or {}
+        boundaries = [(path, position, False) for path, position in (write_boundaries or {}).items()]
+        boundaries.extend((path, position, True) for path, position in (entry_boundaries or {}).items())
+        reads = tuple(FUNCTION_PREFIX + name for name in TOOL_NAMES)
+        # Exclude journaled changes while retaining unknown, unclaimed results for fail-closed verification.
         rows = self.connection.execute(
             "SELECT t.data, m.position, t.position FROM tool_steps t JOIN work_execution_segments s "
             "ON s.run_id=t.run_id AND s.id=t.segment_id LEFT JOIN model_steps m "
@@ -1874,17 +1900,20 @@ class WorkRunStore:
             "AND t.status IN ('completed', 'failed') "
             "AND COALESCE(json_extract(s.data, '$.state'), 'committed')='committed' "
             "AND COALESCE(json_extract(t.data, '$.name'), '') != ? "
+            f"AND (json_extract(t.data, '$.name') IN ({', '.join('?' for _ in reads)}) OR NOT EXISTS ("
+            "SELECT 1 FROM work_project_writes w WHERE w.run_id=t.run_id AND w.segment_id=t.segment_id "
+            "AND w.response_id=t.response_id AND w.call_id=t.call_id)) "
             "AND COALESCE(CASE WHEN json_valid(json_extract(t.data, '$.output')) "
             "THEN json_extract(json_extract(t.data, '$.output'), '$.error.code') END, '') NOT IN (?, ?) "
             "ORDER BY t.rowid LIMIT ?",
-            (run_id, from_position, PROJECT_EDIT_FUNCTION, APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, -1 if boundaries else limit),
+            (run_id, from_position, PROJECT_EDIT_FUNCTION, *reads, APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, -1 if boundaries else limit),
         )
         for raw, model_position, tool_position in rows:
             tool = json.loads(raw)
             if model_position is not None and any(
                 (model_position, tool_position) < tuple(position)
-                and observation_depends_on_write(tool.get("name"), tool.get("parsed_arguments"), path)
-                for path, position in boundaries.items()
+                and observation_depends_on_write(tool.get("name"), tool.get("parsed_arguments"), path, entry_changed=entry_changed)
+                for path, position, entry_changed in boundaries
             ):
                 continue
             observations.append({"tool": tool.get("name"), "arguments": tool.get("parsed_arguments"),

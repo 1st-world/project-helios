@@ -79,6 +79,7 @@ from services.work_resume import (
 from services.work_resume_evidence import (
     MAX_RECHECK_PAGES, WorkspaceEvidenceChanged, WorkspaceEvidenceStale, WorkspaceRefresh,
     observation_depends_on_write, prepare_workspace_refresh, require_workspace_authority, require_workspace_evidence,
+    workspace_write_boundaries,
 )
 from services.work_handoff import render_handoff_history
 from services.work_tool_registry import ResolvedWorkTools, WorkToolSelectionError, resolve_work_tools, restore_work_tools
@@ -94,7 +95,7 @@ from services.local_work import check_local_cancelled, run_local
 from services.model_context import reply_input_capacity
 from services.prompt_builder import PromptBuilder
 from services.project_write import (
-    acknowledge_project_write_recovery, cleanup_project_write_artifacts, publish_claimed_project_edit,
+    acknowledge_project_write_recovery, cleanup_project_write_artifacts, prepare_project_write_baseline, publish_claimed_project_edit,
     recheck_project_write, reconcile_interrupted_project_writes, restore_interrupted_project_write,
     review_project_write_recovery, verify_project_write_baseline,
 )
@@ -110,7 +111,7 @@ from services.project_overview import (
 )
 from services.project_proposal import ProjectProposalError, proposal_freshness, verify_project_edit
 from services.project_reader import ProjectReadLimits
-from services.project_tools import PROJECT_EDIT_FUNCTION, RESULT_CONTRACT_VERSION
+from services.project_tools import PROJECT_EDIT_FUNCTION
 from services.profile_service import (
     ProfileNotFoundError, ProfileStorageError,
 )
@@ -1550,7 +1551,7 @@ def require_resume_local_inputs(
     except WorkspaceEvidenceStale:
         if saved.get("workspace_write_boundaries"):
             raise WorkspaceEvidenceChanged(
-                "Workspace evidence changed after an applied edit. Prepare a new request.",
+                "Workspace evidence changed after an applied file change. Prepare a new request.",
                 issue="workspace_changed_after_write",
             ) from None
         if not allow_refresh:
@@ -1560,18 +1561,18 @@ def require_resume_local_inputs(
 
 def resume_observations(store: WorkRunStore, run_id: str, saved: dict) -> list[dict]:
     """Combine the refreshed input observations with subsequent results from its execution scope."""
-    boundaries = saved.get("workspace_write_boundaries", {})
-    if not isinstance(boundaries, dict) or any(
-        not isinstance(path, str) or not isinstance(position, list) or len(position) != 2
-        or any(type(index) is not int or index < 0 for index in position)
-        for path, position in boundaries.items()
-    ):
-        raise WorkContextUnavailableError("Saved Workspace write boundaries are unavailable.")
+    try:
+        boundaries, entry_boundaries = workspace_write_boundaries(saved)
+    except ValueError as exc:
+        raise WorkContextUnavailableError(str(exc)) from None
     seed = [{**item, "refresh_seed": True} for item in saved.get("workspace_refresh_observations", [])
-            if not any(observation_depends_on_write(item["tool"], item["arguments"], path) for path in boundaries)]
+            if not (any(observation_depends_on_write(item["tool"], item["arguments"], path) for path in boundaries)
+                    or any(observation_depends_on_write(item["tool"], item["arguments"], path, entry_changed=True)
+                           for path in entry_boundaries))]
     position = saved.get("workspace_refresh_position", 0)
     return [*seed, *store.verification_observations(
         run_id, limit=max(0, MAX_RECHECK_PAGES + 1 - len(seed)), from_position=position, write_boundaries=boundaries,
+        entry_boundaries=entry_boundaries,
     )]
 
 
@@ -1600,6 +1601,8 @@ def refreshed_workspace_inputs(base_context: dict, saved: dict, refresh: Workspa
         "workspace_refresh_base_count": len(base),
         "workspace_refresh_observations": refresh.observations,
         "workspace_write_boundaries": {},
+        "workspace_entry_boundaries": {},
+        "workspace_write_overview_sha256": None,
     }
 
 
@@ -2027,10 +2030,8 @@ async def continue_work_run(
 
                     protected = project_protected_paths()
                     before = await run_local(
-                        workspace_checkpoint, copy(workspace), protected, write_path=approved_change.proposal.base.path,
+                        prepare_project_write_baseline, copy(workspace), protected, checkpoint, approved_change.proposal,
                     )
-                    if (before.manifest, before.authority) != (checkpoint.manifest, checkpoint.authority):
-                        raise WorkspaceEvidenceStale("Workspace evidence changed before the approved edit could start.")
                     check_write_claim()
                     tool_event = {
                         "type": "work_progress", "run_id": run_id, "segment_id": claimed_run["execution_segment_id"],
@@ -2053,20 +2054,20 @@ async def continue_work_run(
                                                stopped=True) from None
                     check_write_claim()
                     failed = attempt.status != "applied"
-                    result = {"contract_version": RESULT_CONTRACT_VERSION, "status": attempt.status, "path": attempt.base.path}
+                    result = attempt.model_result()
                     evidence_error = None
-                    if failed:
-                        result["error"] = {"code": f"project_write_{attempt.status}"}
-                    else:
-                        result["note"] = "Earlier file reads and text searches covering this path are historical. Read again if needed."
+                    if not failed:
                         try:
-                            checkpoint = await run_local(verify_project_write_baseline, copy(workspace), protected, before, attempt)
+                            checkpoint = await run_local(
+                                verify_project_write_baseline, copy(workspace), protected, before, attempt,
+                                track_overview=active_saved.get("workspace_overview_sha256") is not None,
+                            )
                         except WorkspaceEvidenceChanged as exc:
                             evidence_error = exc
                     check_write_claim()
                     store.tool_result(
                         run_id, attempt.response_id, attempt.call_id, json.dumps(result, ensure_ascii=False), failed=failed,
-                        workspace_write=(attempt, checkpoint.manifest) if not failed and evidence_error is None else None,
+                        workspace_write=(attempt, checkpoint) if not failed and evidence_error is None else None,
                     )
                     yield f"data: {json.dumps({**tool_event, 'phase': 'tool_completed', 'failed': failed, 'edit_review_available': True, 'write_result': attempt.public_result()})}\n\n"
                     if evidence_error is not None:

@@ -18,12 +18,13 @@ from services.context_budget import ContextChangedError
 from services.local_work import run_local
 from services.project_access import ProjectReadError
 from services.project_change_set import ProjectChangeSet, verify_project_change_set
-from services.project_proposal import PreparedProjectCreate, PreparedProjectDelete, PreparedProjectProposal, PreparedProjectRename, ProjectProposalError, verify_project_edit
+from services.project_overview import build_project_overview
+from services.project_proposal import PreparedProjectCreate, PreparedProjectDelete, PreparedProjectOperation, PreparedProjectProposal, PreparedProjectRename, ProjectProposalError, verify_project_edit
 from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision
 from services.project_write_journal import ProjectWriteAttempt, ProjectWriteJournal, inspect_project_write
 from services.project_write_windows import ProjectWriteMetadataUnverified, WindowsProjectRename, WindowsProjectWrite
 from services.work_resume import WorkspaceCheckpoint, _entry_signature, workspace_checkpoint
-from services.work_resume_evidence import WorkspaceEvidenceChanged
+from services.work_resume_evidence import WorkspaceEvidenceChanged, WorkspaceEvidenceStale
 from services.work_run_store import WorkRunStore
 from services.workspace_service import WorkspaceService
 
@@ -31,27 +32,66 @@ from services.workspace_service import WorkspaceService
 logger = logging.getLogger(__name__)
 
 
+def prepare_project_write_baseline(
+    workspace: WorkspaceService, protected: list[Path], verified: WorkspaceCheckpoint, proposal: PreparedProjectOperation,
+) -> WorkspaceCheckpoint:
+    """Capture the exact present and vacant entries before an approved operation can take effect."""
+    paths = (proposal.base.path, proposal.destination.path) if isinstance(proposal, PreparedProjectRename) else (proposal.base.path,)
+    before = workspace_checkpoint(workspace, protected, write_paths=paths)
+    expected = (True, False) if isinstance(proposal, PreparedProjectRename) else (not isinstance(proposal, PreparedProjectCreate),)
+    if ((before.manifest, before.authority) != (verified.manifest, verified.authority)
+            or tuple(entry is not None for _, entry in before.write_entries) != expected):
+        raise WorkspaceEvidenceStale("Workspace evidence changed before the approved file change could start.")
+    return before
+
+
 def verify_project_write_baseline(
     workspace: WorkspaceService, protected: list[Path], before: WorkspaceCheckpoint, attempt: ProjectWriteAttempt,
+    *, track_overview: bool = False,
 ) -> WorkspaceCheckpoint:
-    """Advance evidence only when the observed replacement is the sole manifest change."""
-    name = attempt.base.path
+    """Advance evidence only when all affected entries match the verified journaled operation."""
+    paths = attempt.affected_paths
     try:
-        after = workspace_checkpoint(workspace, protected, write_path=name)
-        target = ProjectTargetReader(workspace, name, protected).read().revision
-        if (after.authority != before.authority or after.other_entries != before.other_entries
-                or target.path != name or target.workspace != attempt.base.workspace
-                or target.parents != attempt.base.parents or target.policy != attempt.base.policy
-                or target.content_sha256 != attempt.result_sha256
-                or not attempt.matches_replacement_identity(target.file_identity)
-                or _entry_signature((workspace.root / name).lstat()) != after.write_entry):
+        after = workspace_checkpoint(workspace, protected, write_paths=paths)
+        expected_before, expected_after = {
+            "edit": ((True,), (True,)), "create": ((False,), (True,)),
+            "delete": ((True,), (False,)), "rename": ((True, False), (False, True)),
+        }[attempt.kind]
+        if (attempt.status != "applied" or after.authority != before.authority or after.other_entries != before.other_entries
+                or tuple(path for path, _ in before.write_entries) != paths
+                or tuple(entry is not None for _, entry in before.write_entries) != expected_before
+                or tuple(entry is not None for _, entry in after.write_entries) != expected_after):
             raise ProjectTargetConflict("file_changed")
-    except (ContextChangedError, OSError, ProjectReadError):
+        if attempt.kind == "edit":
+            name = attempt.base.path
+            target = ProjectTargetReader(workspace, name, protected).read().revision
+            if (target.path != name or target.workspace != attempt.base.workspace
+                    or target.parents != attempt.base.parents or target.policy != attempt.base.policy
+                    or target.content_sha256 != attempt.result_sha256
+                    or not attempt.matches_replacement_identity(target.file_identity)):
+                raise ProjectTargetConflict("file_changed")
+        elif inspect_project_write(attempt, workspace, protected)[0] != "applied":
+            raise ProjectTargetConflict("file_changed")
+        for name, entry in after.write_entries:
+            try:
+                current = _entry_signature((workspace.root / name).lstat())
+            except FileNotFoundError:
+                current = None
+            if current != entry:
+                raise ProjectTargetConflict("file_changed")
+        updated_overview = None
+        if track_overview and attempt.kind != "edit" and any("/" not in path for path in paths):
+            # The digest is a verification baseline. Keep the original provider input intact.
+            overview = build_project_overview(workspace, protected, require_available=True)
+            updated_overview = sha256(overview.encode("utf-8")).hexdigest()
+            if workspace_checkpoint(workspace, protected, write_paths=paths) != after:
+                raise ProjectTargetConflict("file_changed")
+    except (ContextChangedError, OSError, ProjectReadError, ProjectProposalError):
         raise WorkspaceEvidenceChanged(
-            "The edit was applied, but Workspace evidence changed. Prepare a new request.",
+            "The file change was applied, but Workspace evidence changed. Prepare a new request.",
             issue="workspace_changed_after_write",
         ) from None
-    return WorkspaceCheckpoint(after.manifest, after.authority)
+    return WorkspaceCheckpoint(after.manifest, after.authority, overview_sha256=updated_overview)
 
 
 class _WorkspaceBindingConflict(ProjectTargetConflict):
