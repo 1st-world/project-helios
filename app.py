@@ -111,7 +111,7 @@ from services.project_exploration import (
 from services.project_overview import (
     build_project_overview, describe_project_policy, validate_project_policy,
 )
-from services.project_proposal import PreparedProjectProposal, ProjectProposalError, proposal_freshness, verify_project_edit
+from services.project_proposal import PreparedProjectProposal, ProjectProposalError, project_operation_kind, proposal_freshness, verify_project_edit
 from services.project_reader import ProjectReadLimits
 from services.project_tools import PROJECT_CHANGE_FUNCTIONS, PROJECT_EDIT_FUNCTION
 from services.profile_service import (
@@ -2440,9 +2440,10 @@ async def work_change_review(
     store = runtime.work_run_store
     conversation = runtime.conversation_manager.get(conversation_id)
     try:
-        review = store.pending_project_change_review(
+        group = store.pending_project_group_review(run, approval_revision=approval_revision, proposal_revision=proposal_revision)
+        review = (group.reviews[0] if group is not None else store.pending_project_change_review(
             run, approval_revision=approval_revision, proposal_revision=proposal_revision,
-        )
+        ))
     except ProjectProposalError as exc:
         raise HTTPException(status_code=409, headers=headers, detail={
             "code": exc.code, "message": "The pending change review could not be verified.",
@@ -2463,12 +2464,15 @@ async def work_change_review(
         raise HTTPException(status_code=409, headers=headers, detail={
             "code": "approval_context_changed", "message": "The conversation or Workspace changed since this review.",
         })
+    details = ({"operations": [{"operation": project_operation_kind(member.proposal), **project_review_fields(member.proposal)}
+                               for member in group.reviews]}
+               if group is not None else project_review_fields(review.proposal))
     return JSONResponse({
         "run_id": run_id, "revision": proposal_revision, "approval_revision": approval_revision,
         "approval_expires_at": run["approval_expires_at"], "created_at": review.created_at,
         "review_sha256": review.identity["sha256"],
         "workspace_name": Path(base.workspace[0]).name or "Workspace", "status": "waiting_approval",
-        **project_review_fields(review.proposal),
+        **details,
     }, headers=headers)
 
 

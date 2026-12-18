@@ -10,6 +10,7 @@ ApprovalRule = Literal["block", "ask", "allow"]
 ActionEffect = Literal["read", "change", "command", "search", "private_search", "apply"]
 APPROVAL_DENIED = "approval_denied"
 SKIPPED_AFTER_DENIAL = "skipped_after_denial"
+SKIPPED_AFTER_GROUP_PAUSE = "skipped_after_group_pause"
 
 
 @dataclass(frozen=True)

@@ -28,7 +28,7 @@ from services.project_edit_tool import (
     recorded_change_arguments, recorded_edit_base_ref, recorded_workspace_edit_grant, workspace_edit_granted,
 )
 from services.project_proposal import (
-    MAX_EDIT_BYTES, MAX_PROPOSAL_RECORD_BYTES, PreparedProjectCreate, PreparedProjectOperation, PreparedProjectProposal,
+    MAX_EDITS, MAX_EDIT_BYTES, MAX_PROPOSAL_RECORD_BYTES, PreparedProjectCreate, PreparedProjectOperation, PreparedProjectProposal,
     PreparedProjectRename, ProjectCreateInput, ProjectRenameInput, ProjectProposalError, project_operation_kind,
 )
 from services.project_target import MAX_TARGET_BYTES, ProjectTargetRevision, ProjectVacantRevision
@@ -37,7 +37,7 @@ from services.project_write_journal import JOURNAL_COLUMNS, JOURNAL_SCHEMA, JOUR
 from services.response_outcome import ResponseOutcome
 from services.usage_store_calls import CallUsageStore
 from services.work_approval import (
-    APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, ApprovalRule, WorkActionIntent, approval_rule,
+    APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, SKIPPED_AFTER_GROUP_PAUSE, ApprovalRule, WorkActionIntent, approval_rule,
 )
 from services.work_handoff import (
     WorkHandoffError, build_handoff_material, build_work_history, render_handoff_history,
@@ -91,6 +91,24 @@ class ProjectActionReview:
     intent: WorkActionIntent = field(repr=False)
     identity: dict
     created_at: str
+
+
+@dataclass(frozen=True)
+class ProjectGroupReview:
+    """Bind ordered independent operations to the same private review revision."""
+
+    calls: tuple[dict, ...] = field(repr=False)
+    reviews: tuple[ProjectActionReview, ...] = field(repr=False)
+
+    @property
+    def identity(self) -> dict:
+        """Return the shared private review identity."""
+        return self.reviews[0].identity
+
+    def approval_members(self) -> list[dict]:
+        """Identify every call by its exact arguments and the shared review checksum."""
+        return [{"call_id": call["call_id"], "fingerprint": review.intent.fingerprint(call)}
+                for call, review in zip(self.calls, self.reviews)]
 
 
 def _now() -> str:
@@ -943,13 +961,15 @@ class WorkRunStore:
         self, run_id: str, *, checkpoint: dict | None = None,
         reason: str = "user_requested",
     ) -> bool:
-        """Commit a dormant boundary without marking pending tool requests as cancelled."""
+        """Commit a dormant boundary, closing any unused grouped approval before continuation."""
         with self.connection:
             run = self.get(run_id)
             if run["status"] == "paused":
                 return True
             if not self._checkpoint_valid(run_id, run["status"]):
                 return False
+            if run["status"] == "tools":
+                self._skip_group_for_pause(run)
             revision = run.get("checkpoint_revision", 0) + 1
             self._state(
                 run_id, "paused", paused_at=_now(), pause_reason=reason,
@@ -964,6 +984,36 @@ class WorkRunStore:
         self._notify_pause_changed()
         self._active_segments.pop(run_id, None)
         return True
+
+    def _skip_group_for_pause(self, run: dict) -> None:
+        """Close the unused group approval at a safe member boundary before pausing."""
+        batch = self._pending_tools_for_run(run)
+        if not batch:
+            return
+        approval = batch[0].get("approval")
+        if not isinstance(approval, dict) or "members" not in approval:
+            return
+        members = self._approval_group_members(approval)
+        segment_id = self._segment_id(run)
+        position = self._approval_group_position(approval)
+        if (members is None or position is None or position["member_index"] < 2 or approval.get("decision") != "approve"
+                or approval.get("segment_id") != segment_id or approval.get("response_id") != batch[0]["response_id"]
+                or approval.get("call_id") != batch[0]["call_id"] or approval.get("revision") != run.get("approval_revision")
+                or type(approval.get("execution_revision")) is not int
+                or approval.get("execution_revision") != run["execution_revision"] - 1):
+            raise WorkContextUnavailableError("The approved change group cannot be paused safely.")
+        remaining = members[position["member_index"] - 1:]
+        if (len(batch) < len(remaining) or any(call.get("started") or call["response_id"] != approval["response_id"]
+                or call["call_id"] != member["call_id"] or call.get("approval") != {**approval, **member}
+                for call, member in zip(batch, remaining))):
+            raise WorkContextUnavailableError("The approved change group cannot be paused safely.")
+        for index, call in enumerate(batch):
+            if call["response_id"] != approval["response_id"]:
+                break
+            fields = {} if index < len(remaining) else {"approval": None}
+            self._write_approval_step(run["id"], segment_id, call, "failed", {**fields, "output": _json({
+                "contract_version": RESULT_CONTRACT_VERSION, "error": {"code": SKIPPED_AFTER_GROUP_PAUSE},
+            })})
 
     def claim_resume(self, run_id: str, *, expected_run: dict | None = None) -> dict:
         """Atomically claim one paused boundary before any external work is restarted."""
@@ -1241,14 +1291,18 @@ class WorkRunStore:
 
     def pending_tools(self, run_id: str) -> list[dict]:
         """Return only unclaimed persisted calls in their original response order."""
-        segment_id = self._segment_id(self.get(run_id))
+        return self._pending_tools_for_run(self.get(run_id))
+
+    def _pending_tools_for_run(self, run: dict) -> list[dict]:
+        """Read the current segment without causing an expiration inside another transaction."""
+        segment_id = self._segment_id(run)
         return [{"response_id": response_id, **json.loads(raw)}
                 for response_id, raw in self.connection.execute(
                     "SELECT t.response_id, t.data FROM tool_steps t "
                     "JOIN model_steps m ON m.run_id=t.run_id AND m.segment_id=t.segment_id "
                     "AND m.response_id=t.response_id WHERE t.run_id=? "
                     "AND t.segment_id=? AND t.status='pending' ORDER BY m.position, t.position",
-                    (run_id, segment_id),
+                    (run["id"], segment_id),
                 )]
 
     def request_tool_approval(
@@ -1278,15 +1332,17 @@ class WorkRunStore:
         if (run["status"] != "tools" or run["execution_revision"] != expected_execution_revision
                 or self.segment_context(run_id) is None or not self._checkpoint_valid(run_id, "tools")):
             raise ValueError("This work run cannot wait for tool approval.")
-        call = next(iter(self.pending_tools(run_id)), None)
+        call = next(iter(self._pending_tools_for_run(run)), None)
         if call is None or (call["response_id"], call["call_id"]) != (response_id, call_id):
             raise ValueError("Only the next pending action can request approval.")
+        if isinstance(call.get("approval"), dict) and "members" in call["approval"] and call["approval"].get("decision") == "approve":
+            raise ValueError("The next action already belongs to an approved change group.")
         return call
 
     def _record_approval_request(
         self, run: dict, call: dict, intent: WorkActionIntent, review: dict | None,
-        matched_rules: tuple[ApprovalRule, ...] = (),
-    ) -> None:
+        matched_rules: tuple[ApprovalRule, ...] = (), *, members: list[dict] | None = None,
+    ) -> dict:
         """Bind the exact call and optional review to a new approval revision."""
         if approval_rule(intent.effect, *matched_rules, eligible=True) != "ask":
             raise ValueError("The verified action does not require an approval decision.")
@@ -1298,10 +1354,15 @@ class WorkRunStore:
         }
         if review is not None:
             approval["change_review"] = review
+        if members is not None:
+            approval["members"] = members
+            if review is None or self._approval_group_members(approval) is None or members[0]["call_id"] != call["call_id"]:
+                raise ValueError("The approval does not match the ordered change group.")
         self._state(
             run["id"], "waiting_approval", approval_revision=revision, pending_approval=approval,
             approval_expires_at=(datetime.now(timezone.utc) + PAUSE_RETENTION).isoformat(),
         )
+        return approval
 
     def _finish_approval_request(self, run_id: str) -> dict:
         """Release the active clock and notify listeners after approval commits."""
@@ -1339,6 +1400,7 @@ class WorkRunStore:
                 != (approval.get("response_id"), approval.get("call_id"))):
             raise ValueError("The approved action is no longer next in the response.")
         call = batch[0]
+        group_calls = self._pending_group_calls(run, batch) if "members" in approval else ()
         resumed = None
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
@@ -1347,24 +1409,36 @@ class WorkRunStore:
                 raise ValueError("The pending approval was already resolved.")
             decision_time = datetime.now(timezone.utc)
             if not self._dormant_expired(run, decision_time):
+                if self._pending_tools_for_run(current) != batch:
+                    raise ValueError("The pending tool requests changed before the decision.")
                 saved_review = None
+                saved_group = None
                 if review is not None and (decision == "approve" or call["name"] in PROJECT_CHANGE_FUNCTIONS):
                     try:
-                        candidate = self._project_action_review(run, review["revision"], call=call)
-                        if candidate.identity != review or candidate.intent.fingerprint(call) != approval["fingerprint"]:
-                            raise ProjectProposalError("proposal_revision_changed")
-                        saved_review = candidate
+                        if group_calls:
+                            group = self._project_group_review(run, review["revision"], group_calls)
+                            if not self._pending_group_matches(run["id"], approval, group):
+                                raise ProjectProposalError("proposal_revision_changed")
+                            saved_group = group
+                        else:
+                            candidate = self._project_action_review(run, review["revision"], call=call)
+                            if candidate.identity != review or candidate.intent.fingerprint(call) != approval["fingerprint"]:
+                                raise ProjectProposalError("proposal_revision_changed")
+                            saved_review = candidate
                     except ProjectProposalError:
                         if decision == "approve":
                             raise
                 if decision == "approve":
-                    if saved_review is not None:
+                    if saved_group is not None:
+                        current_intent = saved_group.reviews[0].intent
+                    elif saved_review is not None:
                         current_intent = saved_review.intent
                     if (current_intent is None
                             or approval_rule(current_intent.effect, *matched_rules, eligible=True) == "block"
                             or current_intent.fingerprint(call) != approval["fingerprint"]):
                         raise ValueError("The action or its verified target has changed since review.")
-                resumed = self._record_tool_approval_decision(run, batch, decision, decision_time.isoformat(), saved_review)
+                resumed = self._record_tool_approval_decision(run, batch, decision, decision_time.isoformat(), saved_review,
+                                                              group_calls=group_calls, saved_group=saved_group)
         if resumed is None:
             # Expiry owns its transaction and publishes cleanup only after committing it.
             self.get(run_id, conversation_id)
@@ -1375,7 +1449,8 @@ class WorkRunStore:
 
     def _record_tool_approval_decision(
         self, run: dict, batch: list[dict], decision: Literal["approve", "deny"], decided_at: str,
-        saved_review: ProjectActionReview | None,
+        saved_review: ProjectActionReview | None, *, group_calls: tuple[dict, ...] = (),
+        saved_group: ProjectGroupReview | None = None,
     ) -> dict:
         """Write the resumed run and its ordered tool outcomes in the caller's transaction."""
         run_id = run["id"]
@@ -1390,12 +1465,7 @@ class WorkRunStore:
         resumed.pop("pending_approval")
         resumed.pop("approval_expires_at")
         recorded = {**approval, "decision": decision, "decided_at": decided_at}
-        fields = {"approval": recorded}
-        if saved_review is not None and call["name"] in PROJECT_CHANGE_FUNCTIONS:
-            content = {"created_at": saved_review.created_at, **project_review_fields(saved_review.proposal)}
-            fields["edit_review"] = {
-                "content": content, "sha256": self._edit_review_checksum(run_id, recorded, content),
-            }
+        fields = self._review_step_fields(run_id, recorded, saved_review if call["name"] in PROJECT_CHANGE_FUNCTIONS else None)
         changed = self.connection.execute(
             "UPDATE work_runs SET status='tools', data=? WHERE id=? AND conversation_id=? "
             "AND status='waiting_approval' AND json_extract(data, '$.approval_revision')=?",
@@ -1403,7 +1473,9 @@ class WorkRunStore:
         ).rowcount
         if not changed:
             raise ValueError("The pending approval was already resolved.")
-        if decision == "approve":
+        if group_calls:
+            self._record_group_approval_steps(run, batch, group_calls, recorded, saved_group)
+        elif decision == "approve":
             self._write_approval_step(run_id, segment_id, call, "in_progress", {
                 **fields, "started": True,
             })
@@ -1420,6 +1492,64 @@ class WorkRunStore:
                     }),
                 })
         return resumed
+
+    def _review_step_fields(self, run_id: str, approval: dict, review: ProjectActionReview | None) -> dict:
+        """Keep the exact member's review with its own decision and shared group identity."""
+        fields = {"approval": approval}
+        if review is not None:
+            content = {"created_at": review.created_at, **project_review_fields(review.proposal)}
+            fields["edit_review"] = {"content": content, "sha256": self._edit_review_checksum(run_id, approval, content)}
+        return fields
+
+    def _pending_group_matches(self, run_id: str, approval: dict, group: ProjectGroupReview) -> bool:
+        """Check the shared draft and every sealed member preview against the waiting approval."""
+        if group.identity != approval["change_review"] or group.approval_members() != approval["members"]:
+            return False
+        for call, review, member in zip(group.calls, group.reviews, approval["members"]):
+            recorded = {**approval, **member, "decision": None, "decided_at": None}
+            fields = self._review_step_fields(run_id, recorded, review)
+            try:
+                if any(_json(call.get(key)) != _json(value) for key, value in fields.items()):
+                    return False
+            except (TypeError, ValueError, RecursionError):
+                return False
+        return True
+
+    def _record_group_approval_steps(
+        self, run: dict, batch: list[dict], calls: tuple[dict, ...], approval: dict, saved_group: ProjectGroupReview | None,
+    ) -> None:
+        """Seal every member's decision while granting a dispatch claim to only the first member."""
+        run_id = run["id"]
+        segment_id = approval["segment_id"]
+        approving = approval["decision"] == "approve"
+        if approving and saved_group is None:
+            raise ProjectProposalError("proposal_data_unavailable")
+        for index, (call, member) in enumerate(zip(calls, approval["members"])):
+            recorded = {**approval, **member}
+            review = saved_group.reviews[index] if saved_group is not None else None
+            fields = self._review_step_fields(run_id, recorded, review)
+            if review is None:
+                # A damaged private draft must remain dismissible. Keep only independently verified review content.
+                try:
+                    self._saved_edit_review(run, segment_id, call["response_id"], call["call_id"], call)
+                    content = call["edit_review"]["content"]
+                    fields["edit_review"] = {"content": content, "sha256": self._edit_review_checksum(run_id, recorded, content)}
+                except WorkContextUnavailableError:
+                    call = {key: value for key, value in call.items() if key != "edit_review"}
+            if approving:
+                status = "in_progress" if index == 0 else "pending"
+                self._write_approval_step(run_id, segment_id, call, status, {**fields, "started": index == 0})
+            else:
+                self._write_approval_step(run_id, segment_id, call, "failed", {**fields, "output": _json({
+                    "contract_version": RESULT_CONTRACT_VERSION, "error": {"code": APPROVAL_DENIED},
+                })})
+        if not approving:
+            for pending in batch[len(calls):]:
+                if pending["response_id"] != approval["response_id"]:
+                    break
+                self._write_approval_step(run_id, segment_id, pending, "failed", {"approval": None, "output": _json({
+                    "contract_version": RESULT_CONTRACT_VERSION, "error": {"code": SKIPPED_AFTER_DENIAL},
+                })})
 
     def stop_pending_approval(self, expected_run: dict, *, reason: str) -> None:
         """Close only the reviewed approval and persist its failure in the same transaction."""
@@ -1460,6 +1590,56 @@ class WorkRunStore:
             return call
         return None
 
+    @staticmethod
+    def _approval_group_members(approval: dict) -> list[dict] | None:
+        """Validate the shared ordered membership and the current member's fingerprint."""
+        members = approval.get("members")
+        if (not isinstance(members, list) or not 2 <= len(members) <= MAX_EDITS
+                or not all(isinstance(member, dict) and set(member) == {"call_id", "fingerprint"}
+                           and isinstance(member["call_id"], str) and member["call_id"]
+                           and isinstance(member["fingerprint"], str)
+                           and re.fullmatch(r"[0-9a-f]{64}", member["fingerprint"]) for member in members)
+                or len({member["call_id"] for member in members}) != len(members)
+                or {"call_id": approval.get("call_id"), "fingerprint": approval.get("fingerprint")} not in members):
+            return None
+        return members
+
+    @staticmethod
+    def _approval_group_position(approval: dict) -> dict | None:
+        """Expose group order without disclosing the other members' identities or fingerprints."""
+        members = WorkRunStore._approval_group_members(approval)
+        if members is None or type(approval.get("revision")) is not int or approval["revision"] < 1:
+            return None
+        if approval.get("decision") not in (None, "approve", "deny"):
+            return None
+        index = next(index for index, member in enumerate(members, start=1) if member["call_id"] == approval["call_id"])
+        return {"approval_revision": approval["revision"], "member_index": index, "member_count": len(members),
+                "decision": approval.get("decision")}
+
+    def _pending_group_calls(self, run: dict, batch: list[dict]) -> tuple[dict, ...]:
+        """Match every group member to the next contiguous calls in the same model response."""
+        approval = run["pending_approval"]
+        members = self._approval_group_members(approval)
+        if members is None:
+            raise ProjectProposalError("approval_action_changed")
+        calls = tuple(batch[:len(members)])
+        if (len(calls) != len(members) or any(call["response_id"] != approval["response_id"]
+                or call["call_id"] != member["call_id"] for call, member in zip(calls, members))
+                or not self._is_contiguous_group(run, approval["response_id"], tuple(member["call_id"] for member in members))):
+            raise ProjectProposalError("approval_action_changed")
+        return calls
+
+    def _is_contiguous_group(self, run: dict, response_id: str, call_ids: tuple[str, ...]) -> bool:
+        """Check group order against all response calls, including previously completed steps."""
+        recorded = [row[0] for row in self.connection.execute(
+            "SELECT call_id FROM tool_steps WHERE run_id=? AND segment_id=? AND response_id=? ORDER BY position",
+            (run["id"], self._segment_id(run), response_id),
+        )]
+        if call_ids[0] not in recorded:
+            return False
+        first = recorded.index(call_ids[0])
+        return recorded[first:first + len(call_ids)] == list(call_ids)
+
     def renew_tool_approval(self, run: dict, call: dict, intent: WorkActionIntent) -> None:
         """Replace a stale review under the same execution, preserving the original deadline."""
         current = self.get(run["id"], run["conversation_id"])
@@ -1497,6 +1677,9 @@ class WorkRunStore:
             and isinstance(approval.get("fingerprint"), str)
             and re.fullmatch(r"[0-9a-f]{64}", approval["fingerprint"]) is not None
             and ("change_review" not in approval or WorkRunStore._change_review_matches(run, approval["change_review"]))
+            and ("members" not in approval or ("change_review" in approval
+                and WorkRunStore._approval_group_members(approval) is not None
+                and approval["members"][0]["call_id"] == approval["call_id"]))
         )
 
     @staticmethod
@@ -1649,6 +1832,10 @@ class WorkRunStore:
                 "UPDATE tool_steps SET status='in_progress', "
                 "data=json_set(data, '$.started', json('true')) WHERE run_id=? "
                 "AND segment_id=? AND response_id=? AND call_id=? AND status='pending' "
+                "AND COALESCE(json_type(data, '$.approval.members'), '')!='array' "
+                "AND NOT EXISTS (SELECT 1 FROM tool_steps grouped WHERE grouped.run_id=tool_steps.run_id "
+                "AND grouped.segment_id=tool_steps.segment_id AND grouped.status IN ('pending', 'in_progress') "
+                "AND json_type(grouped.data, '$.approval.members')='array' AND json_extract(grouped.data, '$.approval.decision')='approve') "
                 "AND EXISTS (SELECT 1 FROM work_runs WHERE id=tool_steps.run_id AND status='tools' "
                 "AND json_extract(data, '$.execution_revision')=?)",
                 (run_id, segment_id, response_id, call_id, run["execution_revision"]),
@@ -1704,6 +1891,15 @@ class WorkRunStore:
             return
         if run["status"] != "tools" or row[0] not in {"pending", "in_progress"}:
             raise ValueError("The work run no longer accepts tool results.")
+        if row[0] == "pending" and (
+            (isinstance(data.get("approval"), dict) and "members" in data["approval"])
+            or self.connection.execute(
+                "SELECT 1 FROM tool_steps WHERE run_id=? AND segment_id=? AND status IN ('pending', 'in_progress') "
+                "AND json_type(data, '$.approval.members')='array' AND json_extract(data, '$.approval.decision')='approve'",
+                (run_id, segment_id),
+            ).fetchone()
+        ):
+            raise ValueError("Pending tool results cannot bypass an approved change group.")
         with self.connection:
             changed = self.connection.execute(
                 "UPDATE tool_steps SET status=?, data=? "
@@ -1903,9 +2099,10 @@ class WorkRunStore:
             "SELECT 1 FROM work_project_writes w WHERE w.run_id=t.run_id AND w.segment_id=t.segment_id "
             "AND w.response_id=t.response_id AND w.call_id=t.call_id)) "
             "AND COALESCE(CASE WHEN json_valid(json_extract(t.data, '$.output')) "
-            "THEN json_extract(json_extract(t.data, '$.output'), '$.error.code') END, '') NOT IN (?, ?) "
+            "THEN json_extract(json_extract(t.data, '$.output'), '$.error.code') END, '') NOT IN (?, ?, ?) "
             "ORDER BY t.rowid LIMIT ?",
-            (run_id, from_position, *PROJECT_CHANGE_FUNCTIONS, *reads, APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, -1 if boundaries else limit),
+            (run_id, from_position, *PROJECT_CHANGE_FUNCTIONS, *reads, APPROVAL_DENIED, SKIPPED_AFTER_DENIAL,
+             SKIPPED_AFTER_GROUP_PAUSE, -1 if boundaries else limit),
         )
         for raw, model_position, tool_position in rows:
             tool = json.loads(raw)
@@ -2067,6 +2264,7 @@ class WorkRunStore:
                     "approval_revision": approval["revision"],
                     "proposal_revision": approval["change_review"]["revision"],
                     "approval_expires_at": run.get("approval_expires_at"),
+                    **({"member_count": len(approval["members"])} if "members" in approval else {}),
                 }
             else:
                 pending = {
@@ -2182,19 +2380,21 @@ class WorkRunStore:
         expected_segment_id: str, expected_execution_revision: int,
         expected_proposal_revision: int | None = None, for_action_review: bool = False,
         replace_action_review: bool = False,
-        call: dict | None = None,
+        call: dict | None = None, group_calls: tuple[dict, ...] = (),
     ) -> int:
         """Write an exact proposal under the caller's transaction and revision checks."""
         run_id = run["id"]
         payload = encoded.decode("utf-8")
         digest = sha256(encoded).hexdigest()
-        if (len(change_set.operations) != 1
-                or (not for_action_review and not isinstance(change_set.operations[0], PreparedProjectProposal))
+        if ((group_calls and not for_action_review)
+                or (not for_action_review and (len(change_set.operations) != 1
+                    or not isinstance(change_set.operations[0], PreparedProjectProposal)))
                 or run["status"] not in {"preparing", "tools"}
                 or run.get("pending_handoff")
                 or run["execution_segment_id"] != expected_segment_id
                 or run["execution_revision"] != expected_execution_revision
-                or not self._owns_project_operation(run, change_set.operations[0], call=call if for_action_review else None)):
+                or not self._owns_project_change_set(run, change_set, call=call if for_action_review else None,
+                                                     group_calls=group_calls)):
             raise ProjectProposalError("proposal_scope_changed")
         previous = self.connection.execute(
             "SELECT segment_id, revision, published_at, review_sha256, data FROM work_project_proposals WHERE run_id=?",
@@ -2204,11 +2404,18 @@ class WorkRunStore:
             raise ProjectProposalError("proposal_already_published")
         current_revision = previous[1] if previous is not None and previous[0] == expected_segment_id else None
         action_revision = run.get("action_review_revision")
+        if action_revision is not None and self.connection.execute(
+            "SELECT 1 FROM tool_steps WHERE run_id=? AND segment_id=? AND status IN ('pending', 'in_progress') "
+            "AND json_extract(data, '$.approval.change_review.revision')=? "
+            "AND json_type(data, '$.approval.members')='array' AND json_extract(data, '$.approval.decision')='approve'",
+            (run_id, expected_segment_id, action_revision),
+        ).fetchone():
+            raise ProjectProposalError("proposal_revision_changed")
         if current_revision is not None and (current_revision == action_revision) == for_action_review:
             if (digest, payload) == (previous[3], previous[4]):
                 return current_revision
             try:
-                if self._proposal_change_set(run, previous[4], previous[3], call=call) == change_set:
+                if self._proposal_change_set(run, previous[4], previous[3], call=call, group_calls=group_calls) == change_set:
                     return current_revision
             except ProjectProposalError:
                 # A damaged draft may be replaced only with its current draft revision.
@@ -2240,6 +2447,12 @@ class WorkRunStore:
 
     def _project_action_review(self, run: dict, revision: int, *, call: dict) -> ProjectActionReview:
         """Read the private draft and bind its exact bytes to the action intent."""
+        digest, payload, created_at = self._private_review_row(run, revision)
+        proposal = self._proposal_change_set(run, payload, digest, call=call).operations[0]
+        return self._reviewed_action(proposal, revision, digest, created_at)
+
+    def _private_review_row(self, run: dict, revision: int) -> tuple[str, str, str]:
+        """Load the current private draft without publishing or replacing its bytes."""
         if type(revision) is not int or revision < 1 or revision != run.get("action_review_revision"):
             raise ProjectProposalError("proposal_revision_changed")
         row = self.connection.execute(
@@ -2249,10 +2462,20 @@ class WorkRunStore:
         ).fetchone()
         if row is None:
             raise ProjectProposalError("proposal_revision_changed")
-        digest, payload, created_at = row
-        proposal = self._proposal_change_set(run, payload, digest, call=call).operations[0]
+        return row
+
+    @staticmethod
+    def _reviewed_action(proposal: PreparedProjectOperation, revision: int, digest: str, created_at: str) -> ProjectActionReview:
+        """Bind one operation to the revision and checksum of its complete private review."""
         intent = WorkActionIntent("workspace", proposal.base.path, "change", f"{revision}:{digest}")
         return ProjectActionReview(proposal, intent, {"revision": revision, "sha256": digest}, created_at)
+
+    def _project_group_review(self, run: dict, revision: int, calls: tuple[dict, ...], *, current: bool = True) -> ProjectGroupReview:
+        """Validate all operations in order, retaining historical bases for a partially executed group."""
+        digest, payload, created_at = self._private_review_row(run, revision)
+        changes = self._proposal_change_set(run, payload, digest, group_calls=calls, current=current)
+        return ProjectGroupReview(calls, tuple(self._reviewed_action(proposal, revision, digest, created_at)
+                                              for proposal in changes.operations))
 
     def request_project_edit_approval(
         self, run_id: str, response_id: str, call_id: str, proposal: PreparedProjectProposal, *,
@@ -2288,6 +2511,59 @@ class WorkRunStore:
             self._record_approval_request(run, call, review.intent, review.identity)
         return self._finish_approval_request(run_id)
 
+    def request_project_group_approval(
+        self, run_id: str, response_id: str, call_ids: tuple[str, ...], change_set: ProjectChangeSet, *,
+        expected_segment_id: str, expected_execution_revision: int,
+    ) -> dict:
+        """Freeze a disjoint change set and its contiguous model calls in one approval transaction."""
+        encoded = change_set.encode()
+        if (not 2 <= len(call_ids) == len(change_set.operations) <= MAX_EDITS
+                or not all(isinstance(call_id, str) and call_id for call_id in call_ids)
+                or len(set(call_ids)) != len(call_ids)):
+            raise ProjectProposalError("proposal_scope_changed")
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            run, _ = self._read_run(run_id)
+            first = self._require_pending_approval_call(run, response_id, call_ids[0], expected_execution_revision)
+            calls = tuple(self._pending_tools_for_run(run)[:len(call_ids)])
+            if (tuple(call["call_id"] for call in calls) != call_ids
+                    or any(call.get("started") or call["response_id"] != response_id for call in calls)
+                    or not self._is_contiguous_group(run, response_id, call_ids)):
+                raise ProjectProposalError("proposal_scope_changed")
+            revision = self._save_project_proposal(
+                run, change_set, encoded, expected_segment_id=expected_segment_id,
+                expected_execution_revision=expected_execution_revision, for_action_review=True,
+                replace_action_review=True, group_calls=calls,
+            )
+            group = self._project_group_review(run, revision, calls)
+            members = group.approval_members()
+            approval = self._record_approval_request(run, first, group.reviews[0].intent, group.identity, members=members)
+            # Seal each member before waiting so Stop or expiry preserves the review without granting a write.
+            for call, review, member in zip(calls, group.reviews, members):
+                recorded = {**approval, **member, "decision": None, "decided_at": None}
+                self._write_approval_step(run_id, expected_segment_id, call, "pending",
+                                          self._review_step_fields(run_id, recorded, review))
+        return self._finish_approval_request(run_id)
+
+    def pending_project_group_review(
+        self, run: dict, *, approval_revision: int, proposal_revision: int,
+    ) -> ProjectGroupReview | None:
+        """Return the complete group only for its exact outstanding approval."""
+        approval = run.get("pending_approval")
+        if run["status"] != "waiting_approval" or not isinstance(approval, dict) or "members" not in approval:
+            return None
+        if not self.approval_matches(run):
+            raise ProjectProposalError("proposal_data_unavailable")
+        if (approval_revision, proposal_revision) != (approval["revision"], approval["change_review"]["revision"]):
+            raise ProjectProposalError("approval_conflict")
+        calls = self._pending_group_calls(run, self.pending_tools(run["id"]))
+        if self.get(run["id"], run["conversation_id"]) != run:
+            raise ProjectProposalError("approval_conflict")
+        group = self._project_group_review(run, proposal_revision, calls)
+        if not self._pending_group_matches(run["id"], approval, group):
+            raise ProjectProposalError("approval_action_changed")
+        return group
+
     def pending_project_change_review(
         self, run: dict, *, approval_revision: int, proposal_revision: int,
     ) -> ProjectActionReview | None:
@@ -2297,6 +2573,8 @@ class WorkRunStore:
             return None
         if not self.approval_matches(run):
             raise ProjectProposalError("proposal_data_unavailable")
+        if "members" in approval:
+            raise ProjectProposalError("approval_action_changed")
         review = approval["change_review"]
         if (approval_revision, proposal_revision) != (approval["revision"], review["revision"]):
             raise ProjectProposalError("approval_conflict")
@@ -2362,10 +2640,85 @@ class WorkRunStore:
                 raise ValueError
         except (KeyError, TypeError, ValueError, RecursionError):
             raise ProjectProposalError("proposal_approval_required") from None
+        if "members" in approval:
+            member = self._group_member_review(run, {**call, "response_id": response_id}, pending=False)
+            return member.proposal, member.identity
         saved = self._project_action_review(run, review["revision"], call={**call, "response_id": response_id})
         if saved.identity != review or saved.intent.fingerprint(call) != fingerprint:
             raise ProjectProposalError("proposal_revision_changed")
         return saved.proposal, review
+
+    def _group_member_review(self, run: dict, call: dict, *, pending: bool) -> ProjectActionReview:
+        """Verify the ordered group, prior applied receipts, and the next member's live authorization."""
+        try:
+            approval = call["approval"]
+            members = self._approval_group_members(approval)
+            segment_id, response_id = self._segment_id(run), call["response_id"]
+            if (members is None or approval.get("decision") != "approve"
+                    or approval.get("segment_id") != segment_id or approval.get("response_id") != response_id
+                    or approval.get("call_id") != call["call_id"] or approval.get("revision") != run["approval_revision"]
+                    or type(approval.get("revision")) is not int
+                    or type(approval.get("execution_revision")) is not int
+                    or approval["execution_revision"] + 1 != run["execution_revision"]
+                    or not self._change_review_matches(run, approval.get("change_review"))):
+                raise ValueError
+            rows = self.connection.execute(
+                "SELECT t.call_id, t.status, t.data, m.position, t.position FROM tool_steps t JOIN model_steps m "
+                "ON m.run_id=t.run_id AND m.segment_id=t.segment_id AND m.response_id=t.response_id "
+                "WHERE t.run_id=? AND t.segment_id=? AND t.response_id=? ORDER BY t.position",
+                (run["id"], segment_id, response_id),
+            ).fetchall()
+            call_ids = [member["call_id"] for member in members]
+            first = next(index for index, row in enumerate(rows) if row[0] == call_ids[0])
+            rows = rows[first:first + len(members)]
+            if [row[0] for row in rows] != call_ids:
+                raise ValueError
+            position = call_ids.index(call["call_id"])
+            if pending and position == 0:
+                raise ValueError
+            calls = tuple({**decode_storage_json(row[2]), "response_id": response_id} for row in rows)
+            for index, (row, candidate, identity) in enumerate(zip(rows, calls, members)):
+                status = "completed" if index < position else "in_progress" if index == position and not pending else "pending"
+                if (row[1] != status or _json(candidate.get("approval")) != _json({**approval, **identity})
+                            or candidate.get("started") is not (status != "pending")):
+                    raise ValueError
+            group = self._project_group_review(run, approval["change_review"]["revision"], calls, current=False)
+            if group.identity != approval["change_review"] or group.approval_members() != members:
+                raise ValueError
+            review = group.reviews[position]
+            if not self._owns_project_operation(run, review.proposal, call=call):
+                raise ValueError
+            if position:
+                saved = self.segment_context(run["id"], segment_id)
+                boundaries, entries = workspace_write_boundaries(saved or {})
+                for row, previous_call in zip(rows[:position], calls[:position]):
+                    attempt = self.write_attempt(run, segment_id, response_id, row[0])
+                    if (attempt is None or attempt.status != "applied" or decode_storage_json(previous_call["output"]) != attempt.model_result()
+                            or any(boundaries.get(path) != [row[3], row[4]] for path in attempt.affected_paths)
+                            or (attempt.kind != "edit" and any(entries.get(path) != [row[3], row[4]] for path in attempt.affected_paths))):
+                        raise ValueError
+            return review
+        except (AttributeError, KeyError, StopIteration, TypeError, ValueError, RecursionError):
+            raise ProjectProposalError("proposal_approval_required") from None
+
+    def claim_project_group_member(
+        self, run_id: str, conversation_id: str, response_id: str, call_id: str, *,
+        expected_conversation_version: int, expected_execution_revision: int,
+    ) -> PreparedProjectOperation:
+        """Claim the next approved member only after its predecessors have verified applied outcomes."""
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            run, _ = self._read_run(run_id, conversation_id)
+            if (run["status"] != "tools" or run.get("pending_handoff") or run.get("pause_requested")
+                    or type(expected_conversation_version) is not int or run["base_version"] != expected_conversation_version
+                    or type(expected_execution_revision) is not int or run["execution_revision"] != expected_execution_revision):
+                raise ProjectProposalError("proposal_scope_changed")
+            call = next(iter(self._pending_tools_for_run(run)), None)
+            if call is None or (call["response_id"], call["call_id"]) != (response_id, call_id):
+                raise ProjectProposalError("proposal_approval_required")
+            review = self._group_member_review(run, call, pending=True)
+            self._write_approval_step(run_id, self._segment_id(run), call, "in_progress", {"started": True})
+        return review.proposal
 
     def begin_project_write(
         self, run_id: str, conversation_id: str, response_id: str, call_id: str, *,
@@ -2408,7 +2761,8 @@ class WorkRunStore:
         binding = (workspace.get("root"), workspace.get("session_id"), workspace.get("revision"))
         return binding == base.workspace[:3]
 
-    def _owns_project_operation(self, run: dict, operation: PreparedProjectOperation, *, call: dict | None = None) -> bool:
+    def _owns_project_operation(self, run: dict, operation: PreparedProjectOperation, *, call: dict | None = None,
+                                current: bool = True) -> bool:
         """Bind an operation to its saved grant, exact request, and any preceding read reference."""
         snapshot = run.get("snapshot", {})
         base = operation.base
@@ -2433,7 +2787,7 @@ class WorkRunStore:
             reference = edit_base_reference(run["id"], segment_id, base.reference)
             return (requested.base_ref == reference
                     and self.edit_base_path(run["id"], segment_id, reference,
-                                            before_response_id=call["response_id"]) == base.path)
+                                            before_response_id=call["response_id"], current=current) == base.path)
         except (KeyError, TypeError, ValueError):
             return False
 
@@ -2461,11 +2815,24 @@ class WorkRunStore:
             (run["id"], run["execution_segment_id"], run.get("action_review_revision"), revision, revision),
         ).fetchone()
 
-    def _proposal_change_set(self, run: dict, payload: str, digest: str, *, call: dict | None = None) -> ProjectChangeSet:
+    def _owns_project_change_set(self, run: dict, changes: ProjectChangeSet, *, call: dict | None = None,
+                                 group_calls: tuple[dict, ...] = (), current: bool = True) -> bool:
+        """Verify a legacy single-file draft or every member of an exact scoped group."""
+        if group_calls:
+            return (call is None and 2 <= len(group_calls) == len(changes.operations) <= MAX_EDITS
+                    and workspace_edit_granted(run.get("snapshot", {}))
+                    and all(self._owns_project_operation(run, operation, call=member, current=current)
+                            for operation, member in zip(changes.operations, group_calls)))
+        return (len(changes.operations) == 1 and (call is not None or isinstance(changes.operations[0], PreparedProjectProposal))
+                and self._owns_project_operation(run, changes.operations[0], call=call, current=current))
+
+    def _proposal_change_set(self, run: dict, payload: str, digest: str, *, call: dict | None = None,
+                             group_calls: tuple[dict, ...] = (), current: bool = True) -> ProjectChangeSet:
         """Read the exact review under its pinned or action-specific grant."""
         change_set = ProjectChangeSet.from_saved(payload, digest)
-        if (len(change_set.operations) != 1 or (call is None and not isinstance(change_set.operations[0], PreparedProjectProposal))
-                or not self._owns_project_operation(run, change_set.operations[0], call=call)):
+        if not self._owns_project_change_set(run, change_set, call=call, group_calls=group_calls, current=current):
+            raise ProjectProposalError("proposal_data_unavailable")
+        if group_calls and change_set.encode() != payload.encode("utf-8"):
             raise ProjectProposalError("proposal_data_unavailable")
         return change_set
 
@@ -2585,9 +2952,9 @@ class WorkRunStore:
         }
         steps = []
         for kind, call_id, status, response_id, segment_id in rows[:limit]:
-            name, available, edit_review, approval_outcome, write_result = None, False, False, None, None
+            name, available, edit_review, approval_outcome, write_result, group = None, False, False, None, None, None
             if kind == "tool":
-                name, available, edit_review, code, approval = self.connection.execute(
+                name, available, edit_review, code, approval, group_approval, started = self.connection.execute(
                     "SELECT json_extract(data, '$.name'), "
                     "json_type(data, '$.output')='text', "
                     "json_type(data, '$.edit_review')='object', "
@@ -2596,13 +2963,24 @@ class WorkRunStore:
                     "CASE WHEN json_extract(data, '$.approval.decision')='approve' "
                     "AND json_type(data, '$.approval.change_review') IS NOT NULL "
                     "THEN json_object('approval', json_extract(data, '$.approval'), "
-                    "'arguments', json_extract(data, '$.arguments')) END "
+                    "'arguments', json_extract(data, '$.arguments')) END, "
+                    "CASE WHEN json_type(data, '$.approval.members')='array' THEN json_extract(data, '$.approval') END, "
+                    "json_type(data, '$.started')='true' "
                     "FROM tool_steps "
                     "WHERE run_id=? AND segment_id=? AND response_id=? AND call_id=?",
                     (run_id, segment_id, response_id, call_id),
                 ).fetchone()
-                if code in {APPROVAL_DENIED, SKIPPED_AFTER_DENIAL}:
+                if code in {APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, SKIPPED_AFTER_GROUP_PAUSE}:
                     approval_outcome = code
+                if group_approval is not None:
+                    try:
+                        record = decode_storage_json(group_approval)
+                        if isinstance(record, dict) and (record.get("segment_id"), record.get("response_id"), record.get("call_id")) == (segment_id, response_id, call_id):
+                            group = self._approval_group_position(record)
+                            if group is not None:
+                                group["started"] = bool(started)
+                    except (ValueError, TypeError, RecursionError):
+                        pass
                 if approval is not None:
                     try:
                         attempt = self._activity_write_attempt(run, segment_id, response_id, call_id, name, approval)
@@ -2617,6 +2995,7 @@ class WorkRunStore:
                 **({"edit_review_available": True} if name in PROJECT_CHANGE_FUNCTIONS and edit_review else {}),
                 **({"approval_outcome": approval_outcome} if approval_outcome else {}),
                 **({"write_result": write_result} if write_result is not None else {}),
+                **({"approval_group": group} if group is not None else {}),
             })
             if kind == "model":
                 parts = self._call_reasoning_summary(run_id, call_id, status)
@@ -2673,7 +3052,8 @@ class WorkRunStore:
                     or review != {"revision": attempt.review_revision, "sha256": attempt.review_sha256}
                     or not isinstance(name, str) or not isinstance(claim["arguments"], str)
                     or (expected_kind != attempt.kind and not legacy_edit)
-                    or (attempt.kind != "edit" and not recorded_workspace_edit_grant(snapshot, name))
+                    or ("members" in approval and self._approval_group_members(approval) is None)
+                    or ((attempt.kind != "edit" or "members" in approval) and not recorded_workspace_edit_grant(snapshot, name))
                     or approval["fingerprint"] != intent.fingerprint({"name": name, "arguments": claim["arguments"]})):
                 raise ValueError("The write receipt does not match the historical approval.")
         except (KeyError, TypeError, ValueError, RecursionError):
@@ -2740,13 +3120,15 @@ class WorkRunStore:
             review = approval["change_review"]
             name = data["name"]
             kind = PROJECT_CHANGE_KINDS[name]
+            group = self._approval_group_position(approval) if "members" in approval else None
             fields = {"path", "created_at", "hunks", "added_lines", "removed_lines"}
             if kind != "edit":
                 fields |= {"operation", "byte_count"}
                 fields.add("destination" if kind == "rename" else "has_bom")
             if (data["call_id"] != call_id
                     or (approval["segment_id"], approval["response_id"], approval["call_id"]) != (segment_id, response_id, call_id)
-                    or approval["decision"] not in {"approve", "deny"}
+                    or ("members" in approval and group is None)
+                    or approval["decision"] not in ({"approve", "deny", None} if group is not None else {"approve", "deny"})
                     or set(content) != fields
                     or len(_json(content).encode("utf-8")) > MAX_PROPOSAL_RECORD_BYTES
                     or WorkRunStore._edit_review_checksum(run["id"], approval, content) != saved["sha256"]):
@@ -2761,7 +3143,7 @@ class WorkRunStore:
             if not isinstance(snapshot, dict):
                 raise ValueError
             if "proposal_target" in snapshot:
-                if kind != "edit":
+                if kind != "edit" or group is not None:
                     raise ValueError
                 target = pinned_edit_target(snapshot)
             elif recorded_workspace_edit_grant(snapshot, name):
@@ -2787,7 +3169,8 @@ class WorkRunStore:
         except (KeyError, TypeError, ValueError, RecursionError):
             raise WorkContextUnavailableError("This saved edit review could not be verified.") from None
         return {**content, "run_id": run["id"], "revision": review["revision"], "approval_revision": approval["revision"],
-                "decision": approval["decision"], "status": "recorded", "workspace_name": _workspace_name(run)}
+                "decision": approval["decision"], "status": "recorded", "workspace_name": _workspace_name(run),
+                **({"approval_group": group} if group is not None else {})}
 
     def model_call_count(self, run_id: str, *, segment_id: str | None = None) -> int:
         """Count submitted model steps without loading their stored response bodies."""

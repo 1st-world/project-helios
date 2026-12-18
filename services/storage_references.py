@@ -219,6 +219,23 @@ def _check_continuation(
         ).fetchone()
         if tool is None:
             raise ValueError("An approval requires its unclaimed tool step.")
+        if "members" in approval:
+            rows = db.execute(
+                "SELECT call_id, status, data FROM tool_steps WHERE run_id=? AND segment_id=? AND response_id=? ORDER BY position",
+                (run["id"], approval["segment_id"], approval["response_id"]),
+            ).fetchall()
+            first = next((index for index, row in enumerate(rows) if row[0] == approval["call_id"]), None)
+            members = approval["members"]
+            if first is None:
+                raise ValueError("The change group is missing its first member.")
+            rows = rows[first:first + len(members)]
+            if len(rows) != len(members):
+                raise ValueError("The change group is missing a member.")
+            for (call_id, state, raw), member in zip(rows, members):
+                data = _document(raw)
+                if (call_id != member["call_id"] or state != "pending" or data.get("started")
+                        or data.get("approval") != {**approval, **member, "decision": None, "decided_at": None}):
+                    raise ValueError("A change group requires each ordered unclaimed tool step.")
     if dormant:
         result.dormant.append(_source_reference(run, snapshot))
     if not separated and "resume_context" not in snapshot:
