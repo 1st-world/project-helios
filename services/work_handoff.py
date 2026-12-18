@@ -5,7 +5,7 @@ Original records stay untouched while provider state and reasoning are excluded 
 
 import json
 
-from services.project_tools import PROJECT_EDIT_FUNCTION
+from services.project_tools import PROJECT_CHANGE_FUNCTIONS
 
 HANDOFF_VERSION = 1
 HISTORY_NOTICE = (
@@ -137,7 +137,7 @@ def _base_input(items: list[dict], provenance: list[dict]) -> list[dict]:
             name, arguments = _identity(item.get("name")), _arguments(item.get("arguments"))
             entry = {
                 "kind": "tool_result", "tool": name,
-                "arguments": {} if name == PROJECT_EDIT_FUNCTION else arguments,
+                "arguments": {} if name in PROJECT_CHANGE_FUNCTIONS else arguments,
                 "status": "recorded",
             }
             pending[call_id] = (entry, origin)
@@ -189,8 +189,8 @@ def _tool_entry(item: dict, call: dict, tool: dict, output_index: int) -> dict:
             or tool.get("item_id") != item.get("id")):
         raise WorkHandoffError("Saved tool request and result identities do not match.")
     name = _identity(item.get("name"))
-    # Edit review text belongs to native replay, not portable observations.
-    entry = {"kind": "tool_result", "tool": name, "arguments": {} if name == PROJECT_EDIT_FUNCTION else arguments}
+    # File-change request text and references belong to native replay, not portable observations.
+    entry = {"kind": "tool_result", "tool": name, "arguments": {} if name in PROJECT_CHANGE_FUNCTIONS else arguments}
     status = tool.get("status")
     if status in {"pending", "superseded"}:
         if (tool.get("started") or tool.get("output") is not None

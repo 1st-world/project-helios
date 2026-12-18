@@ -16,6 +16,13 @@ SERVER_VERSION = "0.1"
 RESULT_CONTRACT_VERSION = "0.1"
 FUNCTION_PREFIX = "helios_project_"
 PROJECT_EDIT_FUNCTION = FUNCTION_PREFIX + "edit_file"
+PROJECT_CREATE_FUNCTION = FUNCTION_PREFIX + "create_file"
+PROJECT_DELETE_FUNCTION = FUNCTION_PREFIX + "delete_file"
+PROJECT_RENAME_FUNCTION = FUNCTION_PREFIX + "rename_file"
+PROJECT_CHANGE_KINDS = {
+    PROJECT_EDIT_FUNCTION: "edit", PROJECT_CREATE_FUNCTION: "create", PROJECT_DELETE_FUNCTION: "delete", PROJECT_RENAME_FUNCTION: "rename",
+}
+PROJECT_CHANGE_FUNCTIONS = tuple(PROJECT_CHANGE_KINDS)
 TOOL_NAMES = ("list_files", "search_filename", "search_text", "read_file")
 TOOL_PROGRESS_UNITS = {"search_filename": "files", "search_text": "bytes", "read_file": "bytes"}
 MAX_TOOL_ARGUMENT_BYTES = 16 * 1024

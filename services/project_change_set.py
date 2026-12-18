@@ -6,6 +6,7 @@ Legacy single-file records are read as one edit without changing their sealed by
 import json
 import re
 import stat
+from codecs import BOM_UTF8
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -16,7 +17,7 @@ from services.project_proposal import (
     MAX_DIFF_BYTES, MAX_DIFF_INPUT_LINES, MAX_DIFF_ROWS, MAX_EDIT_BYTES, MAX_EDITS,
     MAX_PROPOSAL_RECORD_BYTES, PreparedProjectCreate, PreparedProjectDelete, PreparedProjectOperation,
     PreparedProjectProposal, PreparedProjectRename, ProjectEdit, ProjectProposalError, _review_diff,
-    encode_project_edit, prepare_project_create, prepare_project_delete, prepare_project_rename,
+    encode_project_edit, prepare_project_create, prepare_project_delete, prepare_project_rename, project_operation_kind,
     require_change_target, require_unselected_edit_target, verify_project_edit,
 )
 from services.project_target import MAX_TARGET_BYTES, ProjectTargetReader, ProjectTargetRevision, ProjectVacantRevision
@@ -252,6 +253,18 @@ def _deleted_text(operation: PreparedProjectDelete) -> bytes:
             or _review_diff(data, b"") != operation.diff):
         raise ProjectProposalError("proposal_data_unavailable")
     return data
+
+
+def project_review_fields(operation: PreparedProjectOperation) -> dict:
+    """Project one exact review for pending and historical display without disclosing target evidence."""
+    fields = {"path": operation.base.path, **operation.diff}
+    if isinstance(operation, PreparedProjectProposal):
+        return fields
+    fields["operation"] = project_operation_kind(operation)
+    if isinstance(operation, PreparedProjectRename):
+        return {**fields, "destination": operation.destination.path, "byte_count": operation.byte_count}
+    data = operation.content.encode("utf-8") if isinstance(operation, PreparedProjectCreate) else _deleted_text(operation)
+    return {**fields, "byte_count": len(data), "has_bom": data.startswith(BOM_UTF8)}
 
 
 def _operation_cost(operation: PreparedProjectOperation) -> tuple[int, int]:

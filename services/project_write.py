@@ -143,6 +143,8 @@ async def prepare_claimed_project_edit(
         "expected_execution_revision": expected_execution_revision,
     }
     proposal = store.claimed_project_change(**claim)
+    if not isinstance(proposal, PreparedProjectProposal):
+        raise ProjectProposalError("proposal_scope_changed")
     with _checked_workspace_snapshot(lambda: workspace) as snapshot:
         replacement = await run_local(verify_project_edit, snapshot, protected, proposal, selected_files=selected_files)
         if store.claimed_project_change(**claim) != proposal:
@@ -182,10 +184,38 @@ async def publish_claimed_project_edit(
             check_authority()
         attempt, acquired = store.begin_project_write(
             **claim, staged_sha256=edit.proposal.result_sha256, staged_identity=identity, artifact_id=artifact_id,
+            expected_proposal=edit.proposal,
         )
         if not acquired:
             return attempt
         return await _finish_claimed_publication(journal, workspace, protected, writer, resources, attempt)
+
+
+async def publish_approved_project_change(
+    store: WorkRunStore, workspace: WorkspaceService, protected: list[Path],
+    proposal: PreparedProjectCreate | PreparedProjectDelete | PreparedProjectRename, *,
+    run_id: str, conversation_id: str, response_id: str, call_id: str,
+    expected_conversation_version: int, expected_execution_revision: int,
+    selected_files: list[str] | None = None, check_authority: Callable[[], None],
+) -> ProjectWriteAttempt:
+    """Connect an exact additional-operation approval to the durable native publisher."""
+    claim = {"run_id": run_id, "conversation_id": conversation_id, "response_id": response_id, "call_id": call_id,
+             "expected_conversation_version": expected_conversation_version,
+             "expected_execution_revision": expected_execution_revision}
+    journal = store.write_journal
+    if (journal.previous(run_id, conversation_id, response_id, call_id, expected_execution_revision) is None
+            and store.claimed_project_change(**claim) != proposal):
+        raise ProjectProposalError("proposal_revision_changed")
+
+    def reserve(**stage):
+        """Revalidate the exact claimed review inside the journal reservation transaction."""
+        return store.begin_project_write(**claim, expected_proposal=proposal, **stage)
+
+    return await publish_claimed_project_change(
+        journal, workspace, protected, proposal, run_id=run_id, conversation_id=conversation_id,
+        response_id=response_id, call_id=call_id, expected_execution_revision=expected_execution_revision,
+        reserve=reserve, check_authority=check_authority, selected_files=selected_files,
+    )
 
 
 async def publish_claimed_project_create(

@@ -5,8 +5,8 @@ from dataclasses import asdict, dataclass, replace
 
 from models.work_tools import EXPLORE_PROJECT
 from services.project_edit_tool import (
-    EDIT_PROJECT_FILE, EDIT_PROJECT_FILES, PROJECT_EDIT_INSTRUCTIONS, WORKSPACE_EDIT_INSTRUCTIONS,
-    project_edit_functions,
+    EDIT_PROJECT_FILE, EDIT_PROJECT_FILES, PROJECT_EDIT_INSTRUCTIONS, WORKSPACE_CHANGE_INSTRUCTIONS, WORKSPACE_EDIT_INSTRUCTIONS,
+    project_change_functions, project_edit_functions,
 )
 from services.project_exploration import EXPLORATION_INSTRUCTIONS, project_function_tools
 
@@ -80,7 +80,7 @@ _REGISTERED_TOOLS = {
         WORKSPACE_SCOPE: WorkToolBinding(project_edit_functions, PROJECT_EDIT_INSTRUCTIONS),
     }),
     EDIT_PROJECT_FILES: WorkToolSpec(WORKSPACE_SCOPE, {
-        WORKSPACE_SCOPE: WorkToolBinding(lambda: project_edit_functions(workspace_scope=True), WORKSPACE_EDIT_INSTRUCTIONS),
+        WORKSPACE_SCOPE: WorkToolBinding(project_change_functions, WORKSPACE_CHANGE_INSTRUCTIONS),
     }, requires=((EXPLORE_PROJECT, WORKSPACE_SCOPE),)),
 }
 
@@ -138,9 +138,17 @@ def restore_work_tools(snapshot: dict) -> ResolvedWorkTools:
             or not isinstance(recorded, list)):
         raise WorkToolSelectionError("The saved tool selection is unavailable.")
     resolved = resolve_work_tools(tuple(requested))
-    if (resolved.metadata() != saved or not resolved.functions or len(recorded) != len(resolved.functions)
-            or not all(isinstance(previous, dict) and isinstance(previous.get("description"), str)
-                       and {**current, "description": previous["description"]} == previous
-                       for current, previous in zip(resolved.functions, recorded))):
-        raise WorkToolSelectionError("The saved tool contract changed.")
-    return replace(resolved, functions=recorded)
+    candidates = [resolved]
+    if EDIT_PROJECT_FILES in requested:
+        # An earlier scoped run retains its exact edit-only grant, including on Resume and handoff.
+        legacy = WorkToolSpec(WORKSPACE_SCOPE, {
+            WORKSPACE_SCOPE: WorkToolBinding(lambda: project_edit_functions(workspace_scope=True), WORKSPACE_EDIT_INSTRUCTIONS),
+        }, requires=((EXPLORE_PROJECT, WORKSPACE_SCOPE),))
+        candidates.append(resolve_work_tools(tuple(requested), registry={**_REGISTERED_TOOLS, EDIT_PROJECT_FILES: legacy}))
+    for candidate in candidates:
+        if (candidate.metadata() == saved and candidate.functions and len(recorded) == len(candidate.functions)
+                and all(isinstance(previous, dict) and isinstance(previous.get("description"), str)
+                        and {**current, "description": previous["description"]} == previous
+                        for current, previous in zip(candidate.functions, recorded))):
+            return replace(candidate, functions=recorded)
+    raise WorkToolSelectionError("The saved tool contract changed.")

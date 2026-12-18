@@ -51,6 +51,29 @@ class ProjectProposalInput(BaseModel):
     edits: list[ProjectEdit] = Field(min_length=1, max_length=MAX_EDITS, repr=False)
 
 
+class ProjectCreateInput(BaseModel):
+    """Accept the prospective file name and exact new UTF-8 text."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    path: str = Field(min_length=1)
+    content: str = Field(max_length=MAX_EDIT_BYTES, repr=False)
+
+
+class ProjectDeleteInput(BaseModel):
+    """Accept only a previously issued reference to the file proposed for deletion."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    base_ref: str = Field(pattern=r"^[0-9a-f]{64}$", repr=False)
+
+
+class ProjectRenameInput(ProjectDeleteInput):
+    """Bind a previously read original to a prospective vacant destination."""
+
+    destination: str = Field(min_length=1)
+
+
 class ProjectProposalError(ValueError):
     """Reject invalid or unverifiable work using content-free diagnostics."""
 
@@ -99,6 +122,14 @@ class PreparedProjectRename:
 
 
 PreparedProjectOperation = PreparedProjectProposal | PreparedProjectCreate | PreparedProjectDelete | PreparedProjectRename
+
+
+def project_operation_kind(operation: PreparedProjectOperation) -> str:
+    """Identify the operation in transport and historical review contracts."""
+    return {
+        PreparedProjectProposal: "edit", PreparedProjectCreate: "create",
+        PreparedProjectDelete: "delete", PreparedProjectRename: "rename",
+    }[type(operation)]
 
 
 def require_editable_text(path: str, data: bytes) -> None:

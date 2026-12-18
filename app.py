@@ -95,12 +95,14 @@ from services.local_work import check_local_cancelled, run_local
 from services.model_context import reply_input_capacity
 from services.prompt_builder import PromptBuilder
 from services.project_write import (
-    acknowledge_project_write_recovery, cleanup_project_write_artifacts, prepare_project_write_baseline, publish_claimed_project_edit,
+    acknowledge_project_write_recovery, cleanup_project_write_artifacts, prepare_project_write_baseline,
+    publish_approved_project_change, publish_claimed_project_edit,
     recheck_project_write, reconcile_interrupted_project_writes, restore_interrupted_project_write,
     review_project_write_recovery, verify_project_write_baseline,
 )
 from services.project_write_journal import ProjectWriteAttempt
 from services.project_access import ProjectReadError
+from services.project_change_set import ProjectChangeSet, project_review_fields, verify_project_change_set
 from services.project_edit_tool import EDIT_PROJECT_FILES, pinned_edit_target
 from services.project_exploration import (
     RESUMED_INSTRUCTIONS, ExplorationError,
@@ -109,9 +111,9 @@ from services.project_exploration import (
 from services.project_overview import (
     build_project_overview, describe_project_policy, validate_project_policy,
 )
-from services.project_proposal import ProjectProposalError, proposal_freshness, verify_project_edit
+from services.project_proposal import PreparedProjectProposal, ProjectProposalError, proposal_freshness, verify_project_edit
 from services.project_reader import ProjectReadLimits
-from services.project_tools import PROJECT_EDIT_FUNCTION
+from services.project_tools import PROJECT_CHANGE_FUNCTIONS, PROJECT_EDIT_FUNCTION
 from services.profile_service import (
     ProfileNotFoundError, ProfileStorageError,
 )
@@ -1465,7 +1467,7 @@ def saved_work_tools(run: dict) -> ResolvedWorkTools:
         resolved = restore_work_tools(snapshot)
         edit_scope_valid = (
             "proposal_target" not in snapshot if EDIT_PROJECT_FILES in resolved.requested
-            else not any(tool["name"] == PROJECT_EDIT_FUNCTION for tool in resolved.functions)
+            else not any(tool["name"] in PROJECT_CHANGE_FUNCTIONS for tool in resolved.functions)
             or pinned_edit_target(snapshot) is not None
         )
         if edit_scope_valid:
@@ -1780,7 +1782,8 @@ async def continue_work_run(
             if change_approval:
                 # Pre-registry change reviews still carry their exact verified target and approval.
                 legacy = "work_tool_scope" not in run.get("snapshot", {}) and active_tools.uses_workspace
-                eligible = approval_call["name"] == PROJECT_EDIT_FUNCTION and (eligible or legacy)
+                eligible = (approval_call["name"] in PROJECT_CHANGE_FUNCTIONS
+                            and (eligible or (legacy and approval_call["name"] == PROJECT_EDIT_FUNCTION)))
             if not eligible:
                 raise ContextChangedError("The pending action is outside the saved Work tools scope.")
         original_segment = store.current_segment(run_id)
@@ -1813,14 +1816,20 @@ async def continue_work_run(
                 )
                 if approved_change is None:
                     raise ProjectProposalError("approval_conflict")
-                await until_disconnect(
-                    request, run_local, verify_project_edit, copy(workspace), project_protected_paths(), approved_change.proposal,
-                    selected_files=active_saved.get("selected_files", []),
-                )
+                if isinstance(approved_change.proposal, PreparedProjectProposal):
+                    await until_disconnect(
+                        request, run_local, verify_project_edit, copy(workspace), project_protected_paths(), approved_change.proposal,
+                        selected_files=active_saved.get("selected_files", []),
+                    )
+                else:
+                    await until_disconnect(
+                        request, run_local, verify_project_change_set, copy(workspace), project_protected_paths(),
+                        ProjectChangeSet((approved_change.proposal,)), selected_files=active_saved.get("selected_files", []),
+                    )
             except (ProjectProposalError, ProjectReadError) as exc:
                 raise HTTPException(status_code=409, detail={
                     "code": exc.code if isinstance(exc, ProjectProposalError) else "approval_action_changed",
-                    "message": "The approved edit cannot be applied to the saved Workspace input. The decision is still pending.",
+                    "message": "The approved file change cannot be applied to the saved Workspace input. The decision is still pending.",
                 }) from None
         elif approval is not None and approval.decision == "approve":
             try:
@@ -2026,7 +2035,7 @@ async def continue_work_run(
                         authority()
                         current = store.get(run_id, conversation.id)
                         if not owns_claim(current) or current["status"] != "tools":
-                            raise ExplorationError("request_cancelled", "This edit was stopped.", stopped=True)
+                            raise ExplorationError("request_cancelled", "This file change was stopped.", stopped=True)
 
                     protected = project_protected_paths()
                     before = await run_local(
@@ -2042,15 +2051,18 @@ async def continue_work_run(
                     check_write_claim()
                     check_exploration_limits(store, run_id, runtime.call_usage_store, limits)
                     try:
-                        attempt = await publish_claimed_project_edit(
-                            store, workspace, protected, run_id=run_id, conversation_id=conversation.id,
-                            response_id=approval_call["response_id"], call_id=approval_call["call_id"],
-                            expected_conversation_version=payload.expected_conversation_version,
-                            expected_execution_revision=claimed_run["execution_revision"],
-                            selected_files=active_saved.get("selected_files", []), check_authority=check_write_claim,
-                        )
+                        options = {
+                            "run_id": run_id, "conversation_id": conversation.id, "response_id": approval_call["response_id"],
+                            "call_id": approval_call["call_id"], "expected_conversation_version": payload.expected_conversation_version,
+                            "expected_execution_revision": claimed_run["execution_revision"],
+                            "selected_files": active_saved.get("selected_files", []), "check_authority": check_write_claim,
+                        }
+                        if isinstance(approved_change.proposal, PreparedProjectProposal):
+                            attempt = await publish_claimed_project_edit(store, workspace, protected, **options)
+                        else:
+                            attempt = await publish_approved_project_change(store, workspace, protected, approved_change.proposal, **options)
                     except (ProjectProposalError, ProjectReadError) as exc:
-                        raise ExplorationError(exc.code, "The approved edit could not finish. Check the Workspace and work activity.",
+                        raise ExplorationError(exc.code, "The approved file change could not finish. Check the Workspace and work activity.",
                                                stopped=True) from None
                     check_write_claim()
                     failed = attempt.status != "applied"
@@ -2073,7 +2085,7 @@ async def continue_work_run(
                     if evidence_error is not None:
                         raise evidence_error
                     if attempt.status in {"pending", "needs_recovery"}:
-                        raise ExplorationError("project_write_needs_recovery", "The edit needs recovery before work can continue.", stopped=True)
+                        raise ExplorationError("project_write_needs_recovery", "The file change needs recovery before work can continue.", stopped=True)
                 recheck, refresh_live = (work_workspace_checks(store, run_id, workspace, verified=checkpoint)
                                          if saved.get("workspace_authority") is not None else (None, None))
                 explorer = ProjectExplorer(
@@ -2421,7 +2433,7 @@ async def work_change_review(
     approval_revision: Annotated[int, Query(ge=1, lt=2 ** 63)],
     proposal_revision: Annotated[int, Query(ge=1, lt=2 ** 63)],
 ):
-    """Return the exact pending edit diff without exercising file or approval authority."""
+    """Return the exact pending file-change review without exercising approval authority."""
     headers = {"Cache-Control": "no-store"}
     run = require_work_run(conversation_id, run_id, error_headers=headers)
     runtime = current_runtime()
@@ -2454,9 +2466,9 @@ async def work_change_review(
     return JSONResponse({
         "run_id": run_id, "revision": proposal_revision, "approval_revision": approval_revision,
         "approval_expires_at": run["approval_expires_at"], "created_at": review.created_at,
-        "review_sha256": review.identity["sha256"], "path": base.path,
+        "review_sha256": review.identity["sha256"],
         "workspace_name": Path(base.workspace[0]).name or "Workspace", "status": "waiting_approval",
-        **review.proposal.diff,
+        **project_review_fields(review.proposal),
     }, headers=headers)
 
 

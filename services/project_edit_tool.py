@@ -1,4 +1,4 @@
-"""Prepare model-requested edits for review from verified Workspace reads."""
+"""Prepare model-requested Workspace file changes from verified reads and vacant names."""
 
 import json
 import re
@@ -11,12 +11,16 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from services.project_proposal import (
-    PreparedProjectProposal, ProjectProposalError, ProjectProposalInput, prepare_project_proposal,
-    require_editable_text, require_unselected_edit_target,
+    PreparedProjectOperation, PreparedProjectProposal, ProjectCreateInput, ProjectDeleteInput, ProjectRenameInput,
+    ProjectProposalError, ProjectProposalInput, prepare_project_create, prepare_project_delete, prepare_project_proposal,
+    prepare_project_rename, require_editable_text, require_unselected_edit_target,
 )
 from services.project_target import ProjectTargetReader, ProjectTargetRevision
-from services.project_tools import MAX_TOOL_ARGUMENT_BYTES, PROJECT_EDIT_FUNCTION
-from services.project_write_windows import WindowsProjectWrite
+from services.project_tools import (
+    MAX_TOOL_ARGUMENT_BYTES, PROJECT_CHANGE_FUNCTIONS, PROJECT_CREATE_FUNCTION, PROJECT_DELETE_FUNCTION,
+    PROJECT_EDIT_FUNCTION, PROJECT_RENAME_FUNCTION,
+)
+from services.project_write_windows import WindowsProjectRename, WindowsProjectWrite
 from services.workspace_service import WorkspaceService
 
 
@@ -37,6 +41,17 @@ WORKSPACE_EDIT_INSTRUCTIONS = (
     "Use empty `expected` only for an empty file. Approval is required before writing. "
     "Read the file again after a write or stale reference."
 )
+WORKSPACE_CHANGE_INSTRUCTIONS = (
+    "\n\nChange only regular UTF-8 Workspace text files. Read each existing source with `helios_project_read_file` and use its latest `edit_base_ref` as `base_ref`. "
+    "For creation or rename, specify an exact vacant relative path in an existing directory. "
+    "Attachment content, including extracted document text, is reference material. Check `edit_base_error` and explain unsupported changes. "
+    "For edits use ascending original UTF-8 byte offsets and exact unique `expected` text. Keep any `edit_content_start` BOM outside the edit; use empty `expected` only for an empty file. "
+    "Each write requires approval. Read again after a write or stale reference."
+)
+_CHANGE_INPUTS = {
+    PROJECT_EDIT_FUNCTION: ProjectProposalInput, PROJECT_CREATE_FUNCTION: ProjectCreateInput,
+    PROJECT_DELETE_FUNCTION: ProjectDeleteInput, PROJECT_RENAME_FUNCTION: ProjectRenameInput,
+}
 
 
 def project_edit_functions(*, workspace_scope: bool = False) -> list[dict]:
@@ -47,6 +62,19 @@ def project_edit_functions(*, workspace_scope: bool = False) -> list[dict]:
                         if workspace_scope else "Request approval to edit the designated existing UTF-8 file."),
         "parameters": ProjectProposalInput.model_json_schema(), "strict": False,
     }]
+
+
+def project_change_functions() -> list[dict]:
+    """Expose the scoped edit and additional single-file actions through the shared approval loop."""
+    descriptions = {
+        PROJECT_CREATE_FUNCTION: "Request approval to create a UTF-8 file at a vacant Workspace-relative path with exact content, including empty content.",
+        PROJECT_DELETE_FUNCTION: "Request approval to delete an existing UTF-8 file using its verified read reference.",
+        PROJECT_RENAME_FUNCTION: "Request approval to move an existing UTF-8 file using its verified read reference to a vacant Workspace-relative destination.",
+    }
+    return project_edit_functions(workspace_scope=True) + [{
+        "type": "function", "name": name, "description": description,
+        "parameters": _CHANGE_INPUTS[name].model_json_schema(), "strict": False,
+    } for name, description in descriptions.items()]
 
 
 def workspace_edit_granted(snapshot: dict) -> bool:
@@ -65,8 +93,8 @@ def workspace_edit_granted(snapshot: dict) -> bool:
         return False
 
 
-def recorded_workspace_edit_grant(snapshot: dict) -> bool:
-    """Recognize a saved version-1 explicit edit grant without resolving today's tools."""
+def recorded_workspace_edit_grant(snapshot: dict, function_name: str = PROJECT_EDIT_FUNCTION) -> bool:
+    """Recognize a saved scoped change grant and its original function without today's schemas."""
     if not isinstance(snapshot, dict) or "proposal_target" in snapshot:
         return False
     scope = snapshot.get("work_tool_scope")
@@ -80,8 +108,8 @@ def recorded_workspace_edit_grant(snapshot: dict) -> bool:
         return False
     edits = [grant for grant in effective if grant.get("id") == EDIT_PROJECT_FILES]
     reads = [grant for grant in effective if grant.get("id") == "explore_project"]
-    definitions = [tool for tool in tools if isinstance(tool, dict) and tool.get("name") == PROJECT_EDIT_FUNCTION]
-    return (len(edits) == len(reads) == len(definitions) == 1
+    definitions = [tool for tool in tools if isinstance(tool, dict) and tool.get("name") == function_name]
+    return (function_name in PROJECT_CHANGE_FUNCTIONS and len(edits) == len(reads) == len(definitions) == 1
             and edits[0].get("scope") == reads[0].get("scope") == "workspace"
             and isinstance(edits[0].get("required_by"), list)
             and isinstance(reads[0].get("required_by"), list) and EDIT_PROJECT_FILES in reads[0]["required_by"]
@@ -155,22 +183,36 @@ def capture_edit_target(
 
 def parse_model_edit(call: dict) -> ProjectProposalInput:
     """Check the bounded model input before opening the target."""
+    return _parse_model_input(call, ProjectProposalInput)
+
+
+def parse_model_change(call: dict) -> ProjectProposalInput | ProjectCreateInput | ProjectDeleteInput | ProjectRenameInput:
+    """Validate a known file-change function and its exact raw and parsed input."""
+    name = call.get("name")
+    schema = _CHANGE_INPUTS.get(name) if isinstance(name, str) else None
+    if schema is None:
+        raise ProjectProposalError("invalid_arguments")
+    return _parse_model_input(call, schema)
+
+
+def _parse_model_input(call: dict, schema):
+    """Apply the common model argument byte limit and equality check."""
     arguments = call.get("arguments")
     if not isinstance(arguments, str):
         raise ProjectProposalError("invalid_arguments")
     try:
         if len(arguments.encode("utf-8")) > MAX_TOOL_ARGUMENT_BYTES:
             raise ProjectProposalError("mcp_argument_limit")
-        parsed = ProjectProposalInput.model_validate(call.get("parsed_arguments"))
-        if ProjectProposalInput.model_validate_json(arguments) != parsed:
+        parsed = schema.model_validate(call.get("parsed_arguments"))
+        if schema.model_validate_json(arguments) != parsed:
             raise ProjectProposalError("invalid_arguments")
         return parsed
     except (ValidationError, UnicodeError):
         raise ProjectProposalError("invalid_arguments") from None
 
 
-def recorded_edit_base_ref(call: dict) -> str:
-    """Read the original edit reference without applying the current edit input schema."""
+def recorded_change_arguments(call: dict) -> dict:
+    """Read matching raw and parsed historical arguments independently of current schemas."""
     arguments = call.get("arguments")
     if not isinstance(arguments, str):
         raise ProjectProposalError("invalid_arguments")
@@ -180,6 +222,12 @@ def recorded_edit_base_ref(call: dict) -> str:
         raise ProjectProposalError("invalid_arguments") from None
     if not isinstance(parsed, dict) or parsed != call.get("parsed_arguments"):
         raise ProjectProposalError("invalid_arguments")
+    return parsed
+
+
+def recorded_edit_base_ref(call: dict) -> str:
+    """Read the original source reference without applying the current edit input schema."""
+    parsed = recorded_change_arguments(call)
     reference = parsed.get("base_ref")
     if not isinstance(reference, str) or not re.fullmatch(r"[a-f0-9]{64}", reference):
         raise ProjectProposalError("invalid_arguments")
@@ -207,3 +255,42 @@ def prepare_model_edit(
         except OSError:
             raise ProjectProposalError("project_write_target_unavailable") from None
     return proposal
+
+
+def prepare_model_change(
+    workspace: WorkspaceService, path: str, protected: list[Path], selected_files: list[str],
+    requested: ProjectCreateInput | ProjectDeleteInput | ProjectRenameInput, run_id: str, segment_id: str,
+) -> PreparedProjectOperation:
+    """Build an exact additional-operation review and verify native eligibility without effects."""
+    reader = ProjectTargetReader(workspace, path, protected)
+    require_unselected_edit_target(workspace, reader.root / path, selected_files)
+    try:
+        if isinstance(requested, ProjectCreateInput):
+            base = reader.capture_absence()
+            if base.path != requested.path:
+                raise ProjectProposalError("proposal_scope_changed")
+            proposal = prepare_project_create(base, requested.content)
+            with WindowsProjectWrite(reader, base, uuid4().hex) as writer:
+                writer.pin_parent()
+                reader.verify_absence(base)
+            return proposal
+        target = reader.read()
+        if (target.revision.path != path
+                or requested.base_ref != edit_base_reference(run_id, segment_id, target.revision.reference)):
+            raise ProjectProposalError("proposal_base_mismatch")
+        if isinstance(requested, ProjectRenameInput):
+            destination_reader = ProjectTargetReader(workspace, requested.destination, protected)
+            destination = destination_reader.capture_absence()
+            if destination.path != requested.destination:
+                raise ProjectProposalError("proposal_scope_changed")
+            require_unselected_edit_target(workspace, destination_reader.root / destination.path, selected_files)
+            proposal = prepare_project_rename(target, destination)
+            with WindowsProjectRename(reader, target.revision, destination_reader, destination) as writer:
+                writer.prepare()
+            return proposal
+        proposal = prepare_project_delete(target)
+        with WindowsProjectWrite(reader, target.revision, uuid4().hex) as writer:
+            writer.prepare_delete()
+        return proposal
+    except OSError:
+        raise ProjectProposalError("project_write_target_unavailable") from None
