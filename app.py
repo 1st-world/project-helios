@@ -95,7 +95,7 @@ from services.local_work import check_local_cancelled, run_local
 from services.model_context import reply_input_capacity
 from services.prompt_builder import PromptBuilder
 from services.project_write import (
-    acknowledge_project_write_recovery, cleanup_project_write_artifacts, prepare_project_write_baseline,
+    acknowledge_project_write_recovery, cleanup_project_write_artifacts, preflight_project_group, prepare_project_write_baseline,
     publish_approved_project_change, publish_claimed_project_edit,
     recheck_project_write, reconcile_interrupted_project_writes, restore_interrupted_project_write,
     review_project_write_recovery, verify_project_write_baseline,
@@ -1733,7 +1733,8 @@ async def continue_work_run(
     operation = None
     approval = payload if isinstance(payload, WorkRunApprovalRequest) else None
     change_approval = approval is not None and approval.expected_proposal_revision is not None
-    approved_change = None
+    approved_changes = []
+    group_changes = None
     approved_read = None
     try:
         conversation = runtime.conversation_manager.get(payload.conversation_id)
@@ -1810,22 +1811,31 @@ async def continue_work_run(
             try:
                 if not active_saved.get("workspace_authority"):
                     raise ProjectProposalError("approval_context_changed")
-                approved_change = store.pending_project_change_review(
-                    run, approval_revision=approval.expected_approval_revision,
-                    proposal_revision=approval.expected_proposal_revision,
-                )
-                if approved_change is None:
-                    raise ProjectProposalError("approval_conflict")
-                if isinstance(approved_change.proposal, PreparedProjectProposal):
-                    await until_disconnect(
-                        request, run_local, verify_project_edit, copy(workspace), project_protected_paths(), approved_change.proposal,
-                        selected_files=active_saved.get("selected_files", []),
-                    )
+                revisions = {"approval_revision": approval.expected_approval_revision,
+                             "proposal_revision": approval.expected_proposal_revision}
+                group = store.pending_project_group_review(run, **revisions)
+                protected = project_protected_paths()
+                selected_files = active_saved.get("selected_files", [])
+                if group is not None:
+                    if any(call["name"] not in active_names for call in group.calls):
+                        raise ProjectProposalError("approval_context_changed")
+                    group_changes = ProjectChangeSet(tuple(review.proposal for review in group.reviews))
+                    await until_disconnect(request, run_local, preflight_project_group, copy(workspace), protected,
+                                           group_changes, selected_files=selected_files)
+                    approved_changes = list(zip(group.calls, group.reviews))
                 else:
-                    await until_disconnect(
-                        request, run_local, verify_project_change_set, copy(workspace), project_protected_paths(),
-                        ProjectChangeSet((approved_change.proposal,)), selected_files=active_saved.get("selected_files", []),
-                    )
+                    approved_change = store.pending_project_change_review(run, **revisions)
+                    if approved_change is None:
+                        raise ProjectProposalError("approval_conflict")
+                    if isinstance(approved_change.proposal, PreparedProjectProposal):
+                        await until_disconnect(request, run_local, verify_project_edit, copy(workspace), protected,
+                                               approved_change.proposal, selected_files=selected_files)
+                    else:
+                        await until_disconnect(request, run_local, verify_project_change_set, copy(workspace), protected,
+                                               ProjectChangeSet((approved_change.proposal,)), selected_files=selected_files)
+                    approved_changes = [(approval_call, approved_change)]
+                for _, review in approved_changes:
+                    store.write_journal.require_available(review.proposal)
             except (ProjectProposalError, ProjectReadError) as exc:
                 raise HTTPException(status_code=409, detail={
                     "code": exc.code if isinstance(exc, ProjectProposalError) else "approval_action_changed",
@@ -1988,7 +1998,9 @@ async def continue_work_run(
                     check_resume_selection(store.get(run_id, conversation.id))
                 try:
                     if approval is not None:
-                        if approved_read is not None or approved_change is not None:
+                        if group_changes is not None and store.get(run_id, conversation.id) != run:
+                            raise ValueError("The preflighted change group changed before approval.")
+                        if approved_read is not None or approved_changes:
                             try:
                                 check_exploration_limits(store, run_id, runtime.call_usage_store, limits)
                             except ExplorationError as exc:
@@ -2029,7 +2041,7 @@ async def continue_work_run(
                     start['workspace_refreshed'] = True
                 yield f"data: {json.dumps(start)}\n\n"
                 checkpoint = verified_workspace
-                if approved_change is not None:
+                if approved_changes:
                     def check_write_claim() -> None:
                         """Do not cross the write reservation after losing this stream's claim."""
                         authority()
@@ -2038,54 +2050,99 @@ async def continue_work_run(
                             raise ExplorationError("request_cancelled", "This file change was stopped.", stopped=True)
 
                     protected = project_protected_paths()
-                    before = await run_local(
-                        prepare_project_write_baseline, copy(workspace), protected, checkpoint, approved_change.proposal,
-                    )
+                    selected_files = active_saved.get("selected_files", [])
                     check_write_claim()
-                    tool_event = {
-                        "type": "work_progress", "run_id": run_id, "segment_id": claimed_run["execution_segment_id"],
-                        "response_id": approval_call["response_id"], "call_id": approval_call["call_id"],
-                        "name": approval_call["name"],
-                    }
-                    yield f"data: {json.dumps({**tool_event, 'phase': 'tool'})}\n\n"
-                    check_write_claim()
-                    check_exploration_limits(store, run_id, runtime.call_usage_store, limits)
                     try:
-                        options = {
-                            "run_id": run_id, "conversation_id": conversation.id, "response_id": approval_call["response_id"],
-                            "call_id": approval_call["call_id"], "expected_conversation_version": payload.expected_conversation_version,
-                            "expected_execution_revision": claimed_run["execution_revision"],
-                            "selected_files": active_saved.get("selected_files", []), "check_authority": check_write_claim,
-                        }
-                        if isinstance(approved_change.proposal, PreparedProjectProposal):
-                            attempt = await publish_claimed_project_edit(store, workspace, protected, **options)
-                        else:
-                            attempt = await publish_approved_project_change(store, workspace, protected, approved_change.proposal, **options)
+                        if group_changes is not None:
+                            # Recheck the entire reviewed batch before any member can write.
+                            await run_local(preflight_project_group, copy(workspace), protected, group_changes,
+                                            selected_files=selected_files)
+                        check_write_claim()
+                        for _, review in approved_changes:
+                            store.write_journal.require_available(review.proposal)
                     except (ProjectProposalError, ProjectReadError) as exc:
-                        raise ExplorationError(exc.code, "The approved file change could not finish. Check the Workspace and work activity.",
+                        action = "change group" if group_changes is not None else "file change"
+                        raise ExplorationError(exc.code, f"The approved {action} could not start. Check the Workspace and work activity.",
                                                stopped=True) from None
-                    check_write_claim()
-                    failed = attempt.status != "applied"
-                    result = attempt.model_result()
-                    evidence_error = None
-                    if not failed:
+                    for index, (change_call, review) in enumerate(approved_changes):
+                        check_write_claim()
+                        if index and store.pause_requested(run_id):
+                            break
+                        check_exploration_limits(store, run_id, runtime.call_usage_store, limits)
                         try:
-                            checkpoint = await run_local(
-                                verify_project_write_baseline, copy(workspace), protected, before, attempt,
-                                track_overview=active_saved.get("workspace_overview_sha256") is not None,
+                            before = await run_local(
+                                prepare_project_write_baseline, copy(workspace), protected, checkpoint, review.proposal,
                             )
-                        except WorkspaceEvidenceChanged as exc:
-                            evidence_error = exc
-                    check_write_claim()
-                    store.tool_result(
-                        run_id, attempt.response_id, attempt.call_id, json.dumps(result, ensure_ascii=False), failed=failed,
-                        workspace_write=(attempt, checkpoint) if not failed and evidence_error is None else None,
-                    )
-                    yield f"data: {json.dumps({**tool_event, 'phase': 'tool_completed', 'failed': failed, 'edit_review_available': True, 'write_result': attempt.public_result()})}\n\n"
-                    if evidence_error is not None:
-                        raise evidence_error
-                    if attempt.status in {"pending", "needs_recovery"}:
-                        raise ExplorationError("project_write_needs_recovery", "The file change needs recovery before work can continue.", stopped=True)
+                        except WorkspaceEvidenceStale:
+                            if index:
+                                raise WorkspaceEvidenceChanged(
+                                    "Workspace evidence changed after an applied file change. Prepare a new request.",
+                                    issue="workspace_changed_after_write",
+                                ) from None
+                            raise
+                        check_write_claim()
+                        claim = {
+                            "run_id": run_id, "conversation_id": conversation.id, "response_id": change_call["response_id"],
+                            "call_id": change_call["call_id"], "expected_conversation_version": payload.expected_conversation_version,
+                            "expected_execution_revision": claimed_run["execution_revision"],
+                        }
+                        if index:
+                            # Pause may arrive during the preceding result or the local baseline scan.
+                            if store.pause_requested(run_id):
+                                break
+                            check_exploration_limits(store, run_id, runtime.call_usage_store, limits)
+                            try:
+                                store.write_journal.require_available(review.proposal)
+                                if store.claim_project_group_member(**claim) != review.proposal:
+                                    raise ProjectProposalError("proposal_revision_changed")
+                            except ProjectProposalError as exc:
+                                check_write_claim()
+                                if store.pause_requested(run_id):
+                                    break
+                                raise ExplorationError(exc.code, "The next approved change could not start. Check the Workspace and work activity.",
+                                                       stopped=True) from None
+                        tool_event = {
+                            "type": "work_progress", "run_id": run_id, "segment_id": claimed_run["execution_segment_id"],
+                            "response_id": change_call["response_id"], "call_id": change_call["call_id"],
+                            "name": change_call["name"],
+                        }
+                        yield f"data: {json.dumps({**tool_event, 'phase': 'tool'})}\n\n"
+                        check_write_claim()
+                        check_exploration_limits(store, run_id, runtime.call_usage_store, limits)
+                        try:
+                            options = {**claim, "selected_files": selected_files, "check_authority": check_write_claim}
+                            if isinstance(review.proposal, PreparedProjectProposal):
+                                attempt = await publish_claimed_project_edit(store, workspace, protected, **options)
+                            else:
+                                attempt = await publish_approved_project_change(store, workspace, protected, review.proposal, **options)
+                        except (ProjectProposalError, ProjectReadError) as exc:
+                            raise ExplorationError(exc.code, "The approved file change could not finish. Check the Workspace and work activity.",
+                                                   stopped=True) from None
+                        check_write_claim()
+                        failed = attempt.status != "applied"
+                        result = attempt.model_result()
+                        evidence_error = None
+                        if not failed:
+                            try:
+                                checkpoint = await run_local(
+                                    verify_project_write_baseline, copy(workspace), protected, before, attempt,
+                                    track_overview=active_saved.get("workspace_overview_sha256") is not None,
+                                )
+                            except WorkspaceEvidenceChanged as exc:
+                                evidence_error = exc
+                        check_write_claim()
+                        store.tool_result(
+                            run_id, attempt.response_id, attempt.call_id, json.dumps(result, ensure_ascii=False), failed=failed,
+                            workspace_write=(attempt, checkpoint) if not failed and evidence_error is None else None,
+                        )
+                        yield f"data: {json.dumps({**tool_event, 'phase': 'tool_completed', 'failed': failed, 'edit_review_available': True, 'write_result': attempt.public_result()})}\n\n"
+                        if evidence_error is not None:
+                            raise evidence_error
+                        if attempt.status in {"pending", "needs_recovery"}:
+                            raise ExplorationError("project_write_needs_recovery", "The file change needs recovery before work can continue.", stopped=True)
+                        if failed and group_changes is not None:
+                            raise ExplorationError(f"project_write_{attempt.status}", "The change group stopped at an unapplied member. Check the recorded outcomes.",
+                                                   stopped=True)
                 recheck, refresh_live = (work_workspace_checks(store, run_id, workspace, verified=checkpoint)
                                          if saved.get("workspace_authority") is not None else (None, None))
                 explorer = ProjectExplorer(

@@ -18,11 +18,12 @@ from services.context_budget import ContextBudgetExceeded, ContextChangedError
 from services.context_policy import ContextPolicy
 from services.local_work import run_local
 from services.project_access import ProjectAccess, ProjectReadError
+from services.project_change_set import ProjectChangeSet
 from services.project_edit_tool import (
     capture_edit_base, capture_edit_target, parse_model_change, pinned_edit_target, prepare_model_change, prepare_model_edit,
     workspace_edit_granted,
 )
-from services.project_proposal import ProjectCreateInput, ProjectProposalError, ProjectProposalInput
+from services.project_proposal import MAX_EDITS, PreparedProjectOperation, PreparedProjectProposal, ProjectCreateInput, ProjectProposalError, ProjectProposalInput
 from services.project_tools import (
     FUNCTION_PREFIX, PROJECT_CHANGE_FUNCTIONS, RESULT_CONTRACT_VERSION, TOOL_NAMES, TOOL_PROGRESS_UNITS,
     tool_definitions, validate_arguments,
@@ -448,8 +449,8 @@ class ProjectExplorer:
         self._guard()
         return intent
 
-    async def _review_change(self, call: dict) -> None:
-        """Prepare one exact authorized file change and persist its approval boundary."""
+    async def _prepare_change(self, call: dict) -> PreparedProjectOperation:
+        """Resolve one request against its own prior read or vacant path without creating any effects."""
         requested = parse_model_change(call)
         if not self.workspace_edit and not isinstance(requested, ProjectProposalInput):
             raise ProjectProposalError("proposal_scope_changed")
@@ -470,21 +471,51 @@ class ProjectExplorer:
         arguments = (copy(self.workspace), path, self.protected, saved.get("selected_files", []),
                      requested, self.run_id, self.segment_id)
         if isinstance(requested, ProjectProposalInput):
-            proposal = await run_local(prepare_model_edit, *arguments, workspace_scope=self.workspace_edit)
-            request_approval = self.store.request_project_edit_approval
-        else:
-            proposal = await run_local(prepare_model_change, *arguments)
-            request_approval = self.store.request_project_change_approval
+            return await run_local(prepare_model_edit, *arguments, workspace_scope=self.workspace_edit)
+        return await run_local(prepare_model_change, *arguments)
+
+    async def _review_change(self, call: dict) -> str:
+        """Review a maximal consecutive prefix of independently prepared, disjoint changes."""
+        proposal = await self._prepare_change(call)
+        calls, proposals = [call], [proposal]
+        if self.workspace_edit:
+            pending = self.store.pending_tools(self.run_id)
+            if not pending or pending[0] != call:
+                self._guard()
+                raise ProjectProposalError("proposal_scope_changed")
+            for candidate in pending[1:MAX_EDITS]:
+                self._guard()
+                if (candidate["response_id"] != call["response_id"] or candidate["name"] not in self.local_tools
+                        or candidate["name"] not in PROJECT_CHANGE_FUNCTIONS or self.store.pause_requested(self.run_id)):
+                    break
+                self._check_limits()
+                try:
+                    prepared = await self._prepare_change(candidate)
+                    ProjectChangeSet((*proposals, prepared)).encode()
+                except (ProjectReadError, ProjectProposalError):
+                    # Leave dependent, invalid or over-budget requests for their original position in the loop.
+                    break
+                calls.append(candidate)
+                proposals.append(prepared)
+        if await self._pause():
+            return "paused"
         await self._verify_workspace()
+        if await self._pause():
+            return "paused"
         self._check_limits()
         try:
-            request_approval(
-                self.run_id, call["response_id"], call["call_id"], proposal,
-                expected_segment_id=self.segment_id, expected_execution_revision=self.execution_revision,
-            )
+            options = {"expected_segment_id": self.segment_id, "expected_execution_revision": self.execution_revision}
+            if len(calls) > 1:
+                self.store.request_project_group_approval(self.run_id, call["response_id"], tuple(item["call_id"] for item in calls),
+                                                          ProjectChangeSet(tuple(proposals)), **options)
+            else:
+                request_approval = (self.store.request_project_edit_approval if isinstance(proposal, PreparedProjectProposal)
+                                    else self.store.request_project_change_approval)
+                request_approval(self.run_id, call["response_id"], call["call_id"], proposal, **options)
         except ValueError:
             self._guard()
             raise
+        return "approval_required"
 
     async def stream(
         self, profile_id: str | None = None, *, approved_read: tuple[dict, WorkActionIntent] | None = None,
@@ -521,8 +552,7 @@ class ProjectExplorer:
                             result_error = None
                             try:
                                 if call["name"] in PROJECT_CHANGE_FUNCTIONS:
-                                    await self._review_change(call)
-                                    boundary = "approval_required"
+                                    boundary = await self._review_change(call)
                                     break
                                 validate_arguments(name, arguments)
                                 self.access.normalize(arguments.get("path", "."))

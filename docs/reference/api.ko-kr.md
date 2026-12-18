@@ -304,19 +304,19 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 `helios_project_edit_file`은 발급된 참조를 `base_ref`로 받고 교체할 내용을 순서대로 받습니다. 범위 기반 권한은 같은 실행과 구간에서 앞서 완료한 읽기 기록으로 대상을 확인합니다. 쓰기가 확인되면 해당 파일의 기존 편집 참조를 폐기합니다. 다른 파일의 유효한 참조는 유지하며 수정한 파일은 다시 확인한 읽기로 새로운 편집 기준을 만들 수 있습니다. 편집 기준이 없거나 일치하지 않거나 폐기 또는 변경되었으면 도구 결과에 `proposal_base_mismatch`를 기록하고 다음 모델 호출 전에 Workspace 근거 정책을 적용합니다. 지원하지 않는 쓰기 경로나 메타데이터도 승인 요청 전에 도구 오류로 반환합니다.
 
-확장된 범위 기반 권한에는 `helios_project_create_file`(`path`, `content`), `helios_project_delete_file`(`base_ref`), `helios_project_rename_file`(`base_ref`, `destination`)이 포함됩니다. 생성 및 이름 변경에는 기존 디렉터리 내에 비어 있는 정확한 Workspace 상대 경로가 필요합니다. 생성은 빈 내용을 포함한 정확한 UTF-8 텍스트를 받습니다. 삭제와 이름 변경에는 앞서 검증한 읽기가 필요합니다. 연결된 모델 작업 흐름은 현재 개별 승인을 요청합니다.
+확장된 범위 기반 권한에는 `helios_project_create_file`(`path`, `content`), `helios_project_delete_file`(`base_ref`), `helios_project_rename_file`(`base_ref`, `destination`)이 포함됩니다. 생성 및 이름 변경에는 기존 디렉터리 내에 비어 있는 정확한 Workspace 상대 경로가 필요합니다. 생성은 빈 내용을 포함한 정확한 UTF-8 텍스트를 받습니다. 삭제와 이름 변경에는 앞서 검증한 읽기가 필요합니다. 범위 기반 모델 작업 흐름에서는 한 응답의 연속된 독립 변경이 하나의 승인을 공유할 수 있습니다. 검증된 묶음에 포함되지 않은 호출은 원래 순서대로 처리합니다.
 
 파일 변경이 승인을 기다리면 대화와 작업 이력 API가 반환하는 현재 `approval_run`에 `pending_change_review`가 포함됩니다. 페이지로 나뉜 작업 이력의 해당 항목과 활동 조회의 `run` 객체에도 같은 정보가 포함됩니다. 이 필드는 `approval_revision`, `proposal_revision`, `approval_expires_at`을 담습니다. 편집 메타데이터에는 원래 호출 인자가 포함되지 않습니다. `GET /api/conversations/{conversation_id}/work-runs/{run_id}/change-review`는 두 리비전을 쿼리 매개변수로 받아 정확한 대기 호출, 저장된 검토 자료의 체크섬, 원래 메시지와 Workspace 바인딩을 확인합니다.
 
 응답에는 `run_id`, 변경안 `revision`, `approval_revision`, `approval_expires_at`, `created_at`, `review_sha256`, `path`, `workspace_name`, `status: "waiting_approval"`, 줄 수와 저장된 변경안과 같은 형식의 `hunks`가 포함됩니다. 생성, 삭제, 이름 변경에는 `operation`과 `byte_count`도 포함됩니다. 생성 및 삭제에는 `has_bom`이, 이름 변경에는 `destination`과 빈 diff가 포함됩니다. 일반 편집 검토는 기존 응답 필드를 유지합니다. HTTP `200`, `404`, `409` 응답에는 `Cache-Control: no-store` 헤더가 붙습니다. 승인 결정과 현재 파일 검증은 쓰기 흐름에서 처리합니다.
 
-내부에서 저장한 변경 묶음의 `pending_change_review`는 `member_count`를 추가로 반환합니다. 검토 응답에는 같은 공통 식별 정보, 승인 정보와 Workspace 필드에 더해 순서대로 정렬된 `operations` 배열을 포함합니다. 각 동작은 경로, 명시적 `operation`(`edit`, `create`, `delete`, `rename`), 줄 수, `hunks`와 동작별 필드를 담습니다. 묶음의 검토 자료는 반환된 `revision`과 `review_sha256`을 공유합니다. 묶음 미리 보기는 백엔드 검증에 사용할 수 있으며, 모델의 요청과 승인 경로의 묶음 실행은 후속 단계에서 연결합니다.
+변경 묶음의 `pending_change_review`는 `member_count`를 추가로 반환합니다. 검토 응답에는 같은 공통 식별 정보, 승인 정보와 Workspace 필드에 더해 순서대로 정렬된 `operations` 배열을 포함합니다. 각 동작은 경로, 명시적 `operation`(`edit`, `create`, `delete`, `rename`), 줄 수, `hunks`와 동작별 필드를 담습니다. 묶음의 검토 자료는 반환된 `revision`과 `review_sha256`을 공유합니다.
 
 소유 대화에서 실행을 찾을 수 없거나 대기 중인 파일 변경이 없으면 HTTP `404`를 반환합니다. HTTP `409`는 오래된 리비전(`approval_conflict`), 바뀐 대화나 Workspace 바인딩(`approval_context_changed`), 호출 또는 검토 자료의 불일치(`approval_action_changed`), 검토 자료 누락 또는 손상(`proposal_revision_changed`, `proposal_data_unavailable`)을 나타냅니다.
 
-대기 중인 개별 파일 변경을 결정하려면 [승인 요청](#읽기-승인) 필드와 `expected_proposal_revision`을 `POST /api/work-runs/{run_id}/approval`에 보냅니다. 오래되었거나 이미 처리된 결정은 `approval_conflict`를 반환합니다. 승인하면 쓰기 전에 정확한 기준 리비전과 검토 자료를 확인합니다. 입력으로 직접 선택한 Workspace 파일은 같은 실행의 변경 대상이 될 수 없습니다(`project_write_selected_input`). 이름 변경에서는 원본과 새 경로 모두 이 규칙을 따릅니다. 거절하면 쓰기를 시작하지 않고 그 응답에서 거절되거나 건너뛴 호출을 기록합니다.
+대기 중인 개별 파일 변경 또는 변경 묶음을 결정하려면 [승인 요청](#읽기-승인) 필드와 `expected_proposal_revision`을 `POST /api/work-runs/{run_id}/approval`에 보냅니다. 오래되었거나 이미 처리된 결정은 `approval_conflict`를 반환합니다. 승인하면 쓰기 전에 정확한 기준 리비전과 검토 자료를 확인합니다. 입력으로 직접 선택한 Workspace 파일은 같은 실행의 변경 대상이 될 수 없습니다(`project_write_selected_input`). 이름 변경에서는 원본과 새 경로 모두 이 규칙을 따릅니다. 사전 검사에 실패하면 HTTP `409`를 반환하고 승인 대기 상태를 유지합니다. 승인한 대상의 처리 중인 예약(`project_write_target_busy`) 또는 미확정 복구로 인한 쓰기 제한(`project_write_recovery_required`)도 이에 해당합니다. 스트림은 첫 배치 전에 저널 예약 및 묶음을 다시 검사합니다. 거절하면 검토한 동작마다 거절 결과를 기록하고 같은 응답의 이후 미검토 호출을 건너뜁니다.
 
-쓰기 결과를 기록하면 승인 후 스트림은 `phase: "tool_completed"`와 `write_result`를 담은 `work_progress`를 보냅니다. 파일 변경 결과를 확인하면 같은 실행 구간에서 작업을 이어갈 수 있습니다. 복구가 필요하거나 동시 변경으로 검증할 수 없으면 다음 Provider 호출 전에 스트림을 중단합니다. 쓰기 결과는 [활동 조회 API](#저장된-활동과-근거)에 남습니다.
+개별 동작의 쓰기 결과를 기록하면 승인 후 스트림은 `phase: "tool_completed"`와 `write_result`를 담은 `work_progress`를 보냅니다. 파일 변경 결과를 확인하면 같은 실행 구간에서 작업을 이어갈 수 있습니다. 묶음 내 동작을 적용할 수 없거나 복구가 필요하거나 동시 변경으로 검증할 수 없으면 후속 동작과 다음 Provider 호출 전에 스트림을 중단합니다. 앞서 검증된 쓰기 결과는 [활동 조회 API](#저장된-활동과-근거)에 남습니다. 묶음 동작 사이에 일시 중지하면 남은 묶음 승인을 폐기하며 재개한 모델은 기록된 결과로 남은 작업을 다시 판단할 수 있습니다.
 
 쓰기 후 근거 충돌이 발생하면 SSE 오류와 저장된 `run.failure`에 `evidence_issue: "workspace_changed_after_write"`가 포함됩니다. 재개 또는 재개 컨텍스트 추정을 준비하다 같은 충돌을 발견하면 HTTP `409`에 해당 필드를 포함하고 일시 중지 상태를 유지합니다. 활동 조회 API는 실제 함수 이름으로 해당 단계를 식별합니다.
 

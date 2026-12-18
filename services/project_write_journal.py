@@ -469,6 +469,28 @@ class ProjectWriteJournal:
             raise ProjectProposalError("project_write_journal_unavailable")
         return attempt
 
+    def require_available(self, proposal: PreparedProjectProposal | PreparedProjectCreate | PreparedProjectDelete | PreparedProjectRename) -> tuple[str, str | None]:
+        """Check both entry keys for unresolved reservations without acquiring a new write claim."""
+        try:
+            target = _target_key(proposal.base)
+            destination_key = _validate_rename_scope(proposal.base, proposal.destination) if isinstance(proposal, PreparedProjectRename) else None
+        except ProjectProposalError:
+            raise
+        except ValueError:
+            raise ProjectProposalError("project_write_journal_unavailable") from None
+        # A mismatched row still reserves both entries named in its evidence.
+        keys = (target, destination_key)
+        blocking = self.connection.execute(
+            f"SELECT status FROM work_project_writes WHERE {_UNRESOLVED} AND ("
+            f"target_key IN (?,?) OR {_EVIDENCE_TARGET_KEY} IN (?,?) OR "
+            f"destination_key IN (?,?) OR {_EVIDENCE_DESTINATION_KEY} IN (?,?)) "
+            "ORDER BY status='pending' DESC LIMIT 1", keys * 4,
+        ).fetchone()
+        if blocking:
+            code = "project_write_target_busy" if blocking[0] == "pending" else "project_write_recovery_required"
+            raise ProjectProposalError(code)
+        return keys
+
     def record(
         self, run: dict, response_id: str, call_id: str, proposal: PreparedProjectProposal | PreparedProjectCreate | PreparedProjectDelete | PreparedProjectRename, *,
         review: dict, staged_sha256: str | None, staged_identity: tuple | None, artifact_id: str | None = None,
@@ -501,24 +523,7 @@ class ProjectWriteJournal:
         elif (security_sha256 is not None or not _same_mode_and_attributes(staged_identity, base)
               or (artifact_id is not None and not _valid_parked_evidence(artifact_id, base, staged_identity))):
             raise ProjectProposalError("project_write_stage_changed")
-        try:
-            target = _target_key(base)
-            destination_key = _validate_rename_scope(base, proposal.destination) if renaming else None
-        except ProjectProposalError:
-            raise
-        except ValueError:
-            raise ProjectProposalError("project_write_journal_unavailable") from None
-        # A mismatched row still reserves both entries named in its evidence.
-        keys = (target, destination_key)
-        blocking = self.connection.execute(
-            f"SELECT status FROM work_project_writes WHERE {_UNRESOLVED} AND ("
-            f"target_key IN (?,?) OR {_EVIDENCE_TARGET_KEY} IN (?,?) OR "
-            f"destination_key IN (?,?) OR {_EVIDENCE_DESTINATION_KEY} IN (?,?)) "
-            "ORDER BY status='pending' DESC LIMIT 1", keys * 4,
-        ).fetchone()
-        if blocking:
-            code = "project_write_target_busy" if blocking[0] == "pending" else "project_write_recovery_required"
-            raise ProjectProposalError(code)
+        target, destination_key = self.require_available(proposal)
         binding = {
             "id": str(uuid4()),
             "conversation_id": run["conversation_id"],

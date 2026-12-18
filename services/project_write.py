@@ -18,6 +18,7 @@ from services.context_budget import ContextChangedError
 from services.local_work import run_local
 from services.project_access import ProjectReadError
 from services.project_change_set import ProjectChangeSet, verify_project_change_set
+from services.project_edit_tool import require_native_change_eligible
 from services.project_overview import build_project_overview
 from services.project_proposal import PreparedProjectCreate, PreparedProjectDelete, PreparedProjectOperation, PreparedProjectProposal, PreparedProjectRename, ProjectProposalError, verify_project_edit
 from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision
@@ -30,6 +31,15 @@ from services.workspace_service import WorkspaceService
 
 
 logger = logging.getLogger(__name__)
+
+
+def preflight_project_group(workspace: WorkspaceService, protected: list[Path], changes: ProjectChangeSet, *,
+                            selected_files: list[str] | None = None) -> None:
+    """Validate every approved entry and native writer before a group may dispatch its first member."""
+    verify_project_change_set(workspace, protected, changes, selected_files=selected_files)
+    for proposal in changes.operations:
+        reader = ProjectTargetReader(workspace, proposal.base.path, protected)
+        require_native_change_eligible(reader, proposal)
 
 
 def prepare_project_write_baseline(

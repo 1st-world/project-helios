@@ -11,7 +11,8 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from services.project_proposal import (
-    PreparedProjectOperation, PreparedProjectProposal, ProjectCreateInput, ProjectDeleteInput, ProjectRenameInput,
+    PreparedProjectCreate, PreparedProjectDelete, PreparedProjectOperation, PreparedProjectProposal, PreparedProjectRename,
+    ProjectCreateInput, ProjectDeleteInput, ProjectRenameInput,
     ProjectProposalError, ProjectProposalInput, prepare_project_create, prepare_project_delete, prepare_project_proposal,
     prepare_project_rename, require_editable_text, require_unselected_edit_target,
 )
@@ -234,6 +235,28 @@ def recorded_edit_base_ref(call: dict) -> str:
     return reference
 
 
+def require_native_change_eligible(reader: ProjectTargetReader, proposal: PreparedProjectOperation) -> None:
+    """Check writer support and metadata using only verified handles, without staging or publication."""
+    try:
+        if isinstance(proposal, PreparedProjectRename):
+            destination = ProjectTargetReader(reader.workspace, proposal.destination.path, reader.protected)
+            with WindowsProjectRename(reader, proposal.base, destination, proposal.destination) as writer:
+                writer.prepare()
+            return
+        with WindowsProjectWrite(reader, proposal.base, uuid4().hex) as writer:
+            if isinstance(proposal, PreparedProjectCreate):
+                writer.pin_parent()
+                reader.verify_absence(proposal.base)
+            elif isinstance(proposal, PreparedProjectProposal):
+                writer.open_edit_target()
+            elif isinstance(proposal, PreparedProjectDelete):
+                writer.prepare_delete()
+            else:
+                raise ProjectProposalError("proposal_scope_changed")
+    except OSError:
+        raise ProjectProposalError("project_write_target_unavailable") from None
+
+
 def prepare_model_edit(
     workspace: WorkspaceService, path: str, protected: list[Path], selected_files: list[str],
     requested: ProjectProposalInput, run_id: str, segment_id: str, *, workspace_scope: bool = False,
@@ -249,11 +272,7 @@ def prepare_model_edit(
     require_unselected_edit_target(workspace, reader.root / path, selected_files)
     proposal = prepare_project_proposal(target, requested.model_copy(update={"base_ref": target.revision.reference}))
     if workspace_scope:
-        try:
-            with WindowsProjectWrite(reader, target.revision, uuid4().hex) as writer:
-                writer.open_edit_target()
-        except OSError:
-            raise ProjectProposalError("project_write_target_unavailable") from None
+        require_native_change_eligible(reader, proposal)
     return proposal
 
 
@@ -270,9 +289,7 @@ def prepare_model_change(
             if base.path != requested.path:
                 raise ProjectProposalError("proposal_scope_changed")
             proposal = prepare_project_create(base, requested.content)
-            with WindowsProjectWrite(reader, base, uuid4().hex) as writer:
-                writer.pin_parent()
-                reader.verify_absence(base)
+            require_native_change_eligible(reader, proposal)
             return proposal
         target = reader.read()
         if (target.revision.path != path
@@ -285,12 +302,9 @@ def prepare_model_change(
                 raise ProjectProposalError("proposal_scope_changed")
             require_unselected_edit_target(workspace, destination_reader.root / destination.path, selected_files)
             proposal = prepare_project_rename(target, destination)
-            with WindowsProjectRename(reader, target.revision, destination_reader, destination) as writer:
-                writer.prepare()
-            return proposal
-        proposal = prepare_project_delete(target)
-        with WindowsProjectWrite(reader, target.revision, uuid4().hex) as writer:
-            writer.prepare_delete()
+        else:
+            proposal = prepare_project_delete(target)
+        require_native_change_eligible(reader, proposal)
         return proposal
     except OSError:
         raise ProjectProposalError("project_write_target_unavailable") from None
