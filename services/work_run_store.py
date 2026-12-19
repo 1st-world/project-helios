@@ -45,8 +45,8 @@ from services.work_handoff import (
 from services.work_resume import WorkspaceCheckpoint
 from services.work_resume_evidence import observation_depends_on_write, workspace_write_boundaries
 
-WORK_RUN_SCHEMA_VERSION = "0.9"
-OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8"}
+WORK_RUN_SCHEMA_VERSION = "0.10"
+OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9"}
 ACTIVE_STATES = {"preparing", "model", "tools", "ready"}
 TERMINAL_STATES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
 DORMANT_DEADLINES = {"paused": "pause_expires_at", "waiting_approval": "approval_expires_at"}
@@ -184,10 +184,10 @@ class WorkRunStore:
                 if (row[0] != "0.1"
                         and "work_execution_segments" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if (row[0] in {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8", WORK_RUN_SCHEMA_VERSION}
+                if (row[0] in {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", WORK_RUN_SCHEMA_VERSION}
                         and "work_segment_contexts" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if row[0] in {"0.5", "0.6", "0.7", "0.8", WORK_RUN_SCHEMA_VERSION} and JOURNAL_TABLE not in existing:
+                if row[0] in {"0.5", "0.6", "0.7", "0.8", "0.9", WORK_RUN_SCHEMA_VERSION} and JOURNAL_TABLE not in existing:
                     raise ValueError("Unsupported work run schema.")
             self.connection.executescript(
                 "BEGIN IMMEDIATE;"
@@ -240,6 +240,8 @@ class WorkRunStore:
                     ProjectWriteJournal.migrate_retained_deletion_cleanup(self.connection)
                 if schema_version == "0.8":
                     ProjectWriteJournal.add_rename_destination_column(self.connection)
+                if schema_version in {"0.5", "0.6", "0.7", "0.8", "0.9"}:
+                    ProjectWriteJournal.migrate_undo_links(self.connection)
                 self.connection.execute(f"SELECT {JOURNAL_COLUMNS} FROM {JOURNAL_TABLE} LIMIT 0")
                 ProjectWriteJournal.ensure_indexes(self.connection)
                 self.connection.execute(
@@ -2097,7 +2099,7 @@ class WorkRunStore:
             f"AND COALESCE(json_extract(t.data, '$.name'), '') NOT IN ({', '.join('?' for _ in PROJECT_CHANGE_FUNCTIONS)}) "
             f"AND (json_extract(t.data, '$.name') IN ({', '.join('?' for _ in reads)}) OR NOT EXISTS ("
             "SELECT 1 FROM work_project_writes w WHERE w.run_id=t.run_id AND w.segment_id=t.segment_id "
-            "AND w.response_id=t.response_id AND w.call_id=t.call_id)) "
+            "AND w.response_id=t.response_id AND w.call_id=t.call_id AND w.undo_of IS NULL)) "
             "AND COALESCE(CASE WHEN json_valid(json_extract(t.data, '$.output')) "
             "THEN json_extract(json_extract(t.data, '$.output'), '$.error.code') END, '') NOT IN (?, ?, ?) "
             "ORDER BY t.rowid LIMIT ?",

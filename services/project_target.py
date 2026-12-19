@@ -125,6 +125,15 @@ class ProjectVacantRevision:
         ), ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def same_persistent_project_entry(
+    current: ProjectTargetRevision | ProjectVacantRevision, recorded: ProjectTargetRevision | ProjectVacantRevision,
+) -> bool:
+    """Match the exact entry, root identity and policy across Workspace sessions."""
+    return (current.path == recorded.path and current.workspace[0] == recorded.workspace[0]
+            and current.workspace[3:] == recorded.workspace[3:] and current.parents == recorded.parents
+            and current.policy == recorded.policy)
+
+
 @dataclass(frozen=True)
 class ProjectTargetSnapshot:
     """Keep verified UTF-8 bytes and encoding details for local proposal work."""

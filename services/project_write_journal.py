@@ -18,7 +18,9 @@ from services.json_storage import decode_storage_json
 from services.project_access import PROJECT_WRITE_ARTIFACT_ID, ProjectReadError
 from services.project_change_set import read_project_target_revision, read_project_vacant_revision
 from services.project_proposal import PreparedProjectCreate, PreparedProjectDelete, PreparedProjectProposal, PreparedProjectRename, ProjectProposalError, require_change_target
-from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision, ProjectVacantRevision
+from services.project_target import (
+    ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision, ProjectVacantRevision, same_persistent_project_entry,
+)
 from services.project_tools import RESULT_CONTRACT_VERSION
 from services.project_write_windows import ProjectWriteMetadataUnverified, SUPPORTED_FILE_ATTRIBUTES, WindowsProjectRename, WindowsProjectWrite
 from services.workspace_service import WorkspaceService
@@ -28,6 +30,7 @@ JOURNAL_TABLE = "work_project_writes"
 _UNRESOLVED = "(status='pending' OR (status='needs_recovery' AND acknowledged_at IS NULL))"
 _EVIDENCE_TARGET_KEY = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.target_key') END"
 _EVIDENCE_DESTINATION_KEY = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.destination_key') END"
+_EVIDENCE_UNDO_SOURCE = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.undo_of') END"
 _ACKNOWLEDGED_TARGET_COLUMN = (
     "acknowledged_target_ref TEXT CHECK("
     "(acknowledged_at IS NULL AND acknowledged_target_ref IS NULL) OR "
@@ -47,7 +50,7 @@ _CLEANUP_COLUMN = (
     f"(discard_requested_at IS NOT NULL AND {_RETAINED_DELETION} AND ({_DELETION_EVIDENCE})))"
 )
 _DESTINATION_COLUMN = "destination_key TEXT CHECK(destination_key IS NULL OR (length(destination_key)>0 AND destination_key!=target_key))"
-JOURNAL_SCHEMA = (
+_JOURNAL_SCHEMA_PREFIX = (
     "CREATE TABLE IF NOT EXISTS work_project_writes ("
     "id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, run_id TEXT NOT NULL, segment_id TEXT NOT NULL, "
     "response_id TEXT NOT NULL, call_id TEXT NOT NULL, execution_revision INTEGER NOT NULL, "
@@ -55,8 +58,9 @@ JOURNAL_SCHEMA = (
     "('pending', 'applied', 'unchanged', 'conflicted', 'needs_recovery')), "
     "created_at TEXT NOT NULL, checked_at TEXT, reason TEXT, evidence TEXT NOT NULL, evidence_sha256 TEXT NOT NULL, "
     f"acknowledged_at TEXT, {_ACKNOWLEDGED_TARGET_COLUMN}, {_DISCARD_COLUMN}, {_CLEANUP_COLUMN}, {_DESTINATION_COLUMN}, "
-    "UNIQUE(run_id, response_id, call_id, execution_revision));"
 )
+PRE_UNDO_JOURNAL_SCHEMA = _JOURNAL_SCHEMA_PREFIX + "UNIQUE(run_id, response_id, call_id, execution_revision));"
+JOURNAL_SCHEMA = _JOURNAL_SCHEMA_PREFIX + "undo_of TEXT CHECK(undo_of IS NULL OR (length(undo_of)>0 AND undo_of!=id)));"
 _BINDING_FIELDS = ("id", "conversation_id", "run_id", "segment_id", "response_id", "call_id",
                    "execution_revision", "target_key")
 _BINDING_SIZE = len(_BINDING_FIELDS)
@@ -66,7 +70,8 @@ _ACKNOWLEDGED_COLUMNS = f"{_STATE_COLUMNS}, acknowledged_at, acknowledged_target
 PRE_CLEANUP_JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, evidence, evidence_sha256"
 PRE_DISCARD_JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, evidence, evidence_sha256"
 PRE_RENAME_JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, discard_requested_at, evidence, evidence_sha256"
-JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, discard_requested_at, destination_key, evidence, evidence_sha256"
+PRE_UNDO_JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, discard_requested_at, destination_key, evidence, evidence_sha256"
+JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, discard_requested_at, destination_key, undo_of, evidence, evidence_sha256"
 WriteOutcome = Literal["applied", "unchanged", "conflicted", "needs_recovery"]
 _WRITE_OUTCOMES = get_args(WriteOutcome)
 _LEGACY_EVIDENCE_FIELDS = {
@@ -78,13 +83,15 @@ _PARKED_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {"artifact_id"}
 _CREATE_EVIDENCE_FIELDS = _PARKED_EVIDENCE_FIELDS | {"kind", "security_sha256"}
 _DELETE_EVIDENCE_FIELDS = _CREATE_EVIDENCE_FIELDS - {"result_sha256", "replacement_identity"}
 _RENAME_EVIDENCE_FIELDS = (_DELETE_EVIDENCE_FIELDS - {"artifact_id"}) | {"destination", "destination_key"}
+_INVERSE_KINDS = {"edit": "edit", "create": "delete", "delete": "restore", "rename": "rename"}
+_BLOCKING_INVERSE = "status IN ('pending', 'applied', 'needs_recovery')"
 _RECOVERY_SCOPE_CONFLICTS = {"workspace_changed", "path_changed", "access_changed"}
 _PUBLIC_WRITE_REASONS = _RECOVERY_SCOPE_CONFLICTS | {
     "workspace_unavailable", "write_interrupted", "target_unverified", "target_differs", "base_verified",
     "original_parked", "parked_original_unverified", "publication_target_occupied", "replacement_verified",
     "replacement_identity_unverified", ProjectWriteMetadataUnverified.code,
     "vacancy_verified", "creation_stage_unverified", "deletion_verified", "original_metadata_unverified",
-    "rename_verified", "rename_original_unverified", "rename_source_occupied",
+    "rename_verified", "rename_original_unverified", "rename_source_occupied", "restoration_verified",
 }
 
 
@@ -225,8 +232,9 @@ class ProjectWriteAttempt:
     replacement_identity: tuple | None = field(repr=False)
     artifact_id: str | None = field(default=None, repr=False)
     security_sha256: str | None = field(default=None, repr=False)
-    kind: Literal["edit", "create", "delete", "rename"] = "edit"
+    kind: Literal["edit", "create", "delete", "rename", "restore"] = "edit"
     destination: ProjectVacantRevision | None = field(default=None, repr=False)
+    undo_of: str | None = field(default=None, repr=False)
 
     @property
     def affected_paths(self) -> tuple[str, ...]:
@@ -245,10 +253,13 @@ class ProjectWriteAttempt:
             "recovery_required": self.status == "needs_recovery" and self.acknowledged_at is None,
             **({"operation": self.kind} if self.kind != "edit" else {}),
             **({"destination": self.destination.path} if self.destination is not None else {}),
+            **({"undo_of": self.undo_of, "operation": self.kind} if self.undo_of is not None else {}),
         }
 
     def model_result(self) -> dict:
         """Report the file effect and its historical coverage without sending review or journal evidence."""
+        if self.undo_of is not None:
+            raise ProjectProposalError("project_undo_unavailable")
         result = {"contract_version": RESULT_CONTRACT_VERSION, "status": self.status, "path": self.base.path}
         if self.kind != "edit":
             result["operation"] = self.kind
@@ -280,14 +291,22 @@ class ProjectWriteAttempt:
         """Reconstruct one durable attempt or fail closed on damaged evidence."""
         try:
             binding = dict(zip(_BINDING_FIELDS, row[:_BINDING_SIZE], strict=True))
-            status, created, checked, reason, acknowledged, acknowledged_ref, cleaned, discard, destination_key, raw, checksum = row[_BINDING_SIZE:]
+            status, created, checked, reason, acknowledged, acknowledged_ref, cleaned, discard, destination_key, undo_of, raw, checksum = row[_BINDING_SIZE:]
             evidence = _decode_evidence(raw, checksum)
             revision = binding["execution_revision"]
             kind = evidence.get("kind", "edit")
             fields = set(evidence)
+            if undo_of is not None:
+                if (not isinstance(undo_of, str) or not undo_of or "\0" in undo_of or undo_of == binding["id"]
+                        or evidence["undo_of"] != undo_of):
+                    raise ValueError
+                fields.remove("undo_of")
+            elif "undo_of" in fields or kind == "restore":
+                raise ValueError
+            edit_fields = (_PARKED_EVIDENCE_FIELDS | {"security_sha256"},) if undo_of is not None else (_EVIDENCE_FIELDS, _PARKED_EVIDENCE_FIELDS)
             retained_deletion = kind == "delete" and (status == "applied" or (status == "needs_recovery" and acknowledged is not None))
-            if (not ((kind == "edit" and fields in (_EVIDENCE_FIELDS, _PARKED_EVIDENCE_FIELDS))
-                     or (kind == "create" and fields == _CREATE_EVIDENCE_FIELDS)
+            if (not ((kind == "edit" and fields in edit_fields)
+                     or (kind in {"create", "restore"} and fields == _CREATE_EVIDENCE_FIELDS)
                      or (kind == "delete" and fields == _DELETE_EVIDENCE_FIELDS)
                      or (kind == "rename" and fields == _RENAME_EVIDENCE_FIELDS))
                     or any(type(evidence[key]) is not type(value) or evidence[key] != value
@@ -301,15 +320,15 @@ class ProjectWriteAttempt:
                                                 or not reason.strip()))
                     or (acknowledged is None and acknowledged_ref is not None)
                     or (acknowledged is not None and (status != "needs_recovery" or not _timestamp(acknowledged)
-                                                    or not _digest(acknowledged_ref) or kind == "rename"))
+                                                    or not _digest(acknowledged_ref) or kind in {"rename", "restore"}))
                     or (kind != "rename" and destination_key is not None)
                     or (discard is not None and (not retained_deletion or not _timestamp(discard)))
-                    or (cleaned is not None and ("artifact_id" not in evidence or not _timestamp(cleaned)
+                    or (cleaned is not None and (kind == "restore" or "artifact_id" not in evidence or not _timestamp(cleaned)
                         or (retained_deletion and discard is None)
                         or (not retained_deletion and status not in {"applied", "unchanged"})))):
                 raise ValueError
-            base = (read_project_vacant_revision(evidence["base"]) if kind == "create"
-                    else read_project_target_revision(evidence["base"], current=kind in {"delete", "rename"}))
+            base = (read_project_vacant_revision(evidence["base"]) if kind in {"create", "restore"}
+                    else read_project_target_revision(evidence["base"], current=kind in {"delete", "rename"} or undo_of is not None))
             if _target_key(base) != binding["target_key"]:
                 raise ValueError
             if (not _digest(evidence["review_sha256"]) or not all(type(evidence[key]) is int and evidence[key] > 0
@@ -334,17 +353,71 @@ class ProjectWriteAttempt:
                 identity = tuple(evidence["replacement_identity"])
                 if not _valid_replacement_identity(identity, base):
                     raise ValueError
-            if kind == "create":
+            if kind in {"create", "restore"}:
                 require_change_target(base.path, b"")
                 if not _valid_native_artifact_evidence(evidence["artifact_id"], identity, evidence["security_sha256"]):
                     raise ValueError
             elif kind == "edit" and (not _same_mode_and_attributes(identity, base) or base.content_sha256 == result
-                  or ("artifact_id" in evidence and not _valid_parked_evidence(evidence["artifact_id"], base, identity))):
+                  or ("artifact_id" in evidence and not _valid_parked_evidence(evidence["artifact_id"], base, identity))
+                  or (undo_of is not None and not _valid_native_artifact_evidence(evidence["artifact_id"], identity, evidence["security_sha256"]))):
                 raise ValueError
-            return cls(*row[:-2], evidence["approval_revision"], evidence["review_revision"], evidence["review_sha256"],
-                       base, result, identity, evidence.get("artifact_id"), evidence.get("security_sha256"), kind, destination)
+            if kind == "edit" and undo_of is not None:
+                require_change_target(base.path, b"")
+            return cls(*row[:-3], evidence["approval_revision"], evidence["review_revision"], evidence["review_sha256"],
+                       base, result, identity, evidence.get("artifact_id"), evidence.get("security_sha256"), kind, destination, undo_of)
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError, OverflowError):
             raise ProjectProposalError("project_write_journal_unavailable") from None
+
+
+def require_undo_source_eligibility(attempt: ProjectWriteAttempt) -> None:
+    """Require a settled model write with intact custody where an inverse needs it."""
+    if attempt.undo_of is None:
+        if attempt.kind == "delete":
+            if (_retained_deletion(attempt) and attempt.artifact_id is not None
+                    and attempt.discard_requested_at is None and attempt.artifacts_cleaned_at is None):
+                return
+        elif (attempt.status == "applied" and attempt.kind in {"edit", "create", "rename"}
+              and (attempt.artifact_id is None or attempt.artifacts_cleaned_at is not None)):
+            return
+    raise ProjectProposalError("project_undo_unavailable")
+
+
+def _retained_deletion(attempt: ProjectWriteAttempt) -> bool:
+    """Recognize both confirmed deletions and conflicts whose restriction was released."""
+    return attempt.kind == "delete" and (attempt.status == "applied" or
+            (attempt.status == "needs_recovery" and attempt.acknowledged_at is not None))
+
+
+def _validate_undo_pair(source: ProjectWriteAttempt, inverse: ProjectWriteAttempt) -> None:
+    """Verify a sealed inverse against its original immutable receipt, including both rename entries."""
+    if (source.undo_of is not None or inverse.undo_of != source.id
+            or not (source.status == "applied" or _retained_deletion(source))
+            or inverse.kind != _INVERSE_KINDS.get(source.kind)
+            or (inverse.artifact_id is not None and inverse.artifact_id == source.artifact_id and inverse.kind != "restore")
+            or (inverse.conversation_id, inverse.run_id, inverse.segment_id, inverse.response_id,
+                inverse.call_id, inverse.execution_revision, inverse.approval_revision, inverse.review_revision)
+            != (source.conversation_id, source.run_id, source.segment_id, source.response_id,
+                source.call_id, source.execution_revision, source.approval_revision, source.review_revision)):
+        raise ProjectProposalError("project_write_journal_unavailable")
+    if source.kind == "rename":
+        valid = (same_persistent_project_entry(inverse.base, source.destination)
+                 and same_persistent_project_entry(inverse.destination, source.base)
+                 and inverse.base.file_identity == source.base.file_identity
+                 and inverse.base.content_sha256 == source.base.content_sha256
+                 and inverse.security_sha256 == source.security_sha256)
+    elif source.kind == "delete":
+        valid = (same_persistent_project_entry(inverse.base, source.base)
+                 and inverse.replacement_identity == source.base.file_identity
+                 and inverse.result_sha256 == source.base.content_sha256
+                 and inverse.artifact_id == source.artifact_id and inverse.security_sha256 == source.security_sha256)
+    else:
+        valid = (same_persistent_project_entry(inverse.base, source.base)
+                 and inverse.base.content_sha256 == source.result_sha256
+                 and source.matches_replacement_identity(inverse.base.file_identity)
+                 and (inverse.result_sha256 == source.base.content_sha256 if source.kind == "edit"
+                      else inverse.security_sha256 == source.security_sha256))
+    if not valid:
+        raise ProjectProposalError("project_write_journal_unavailable")
 
 
 class ProjectWriteJournal:
@@ -378,7 +451,7 @@ class ProjectWriteJournal:
                 target = _target_key(read_project_target_revision(evidence["base"]))
                 binding["target_key"] = target
                 upgraded = _encode_evidence({**evidence, **binding})
-                ProjectWriteAttempt.from_row((*binding.values(), *row[_BINDING_SIZE:-2], None, None, *upgraded))
+                ProjectWriteAttempt.from_row((*binding.values(), *row[_BINDING_SIZE:-2], None, None, None, *upgraded))
                 raw, checksum = upgraded
             except (ValueError, TypeError, RecursionError):
                 # Preserve damaged evidence and fall back to the old reservation if needed.
@@ -404,7 +477,7 @@ class ProjectWriteJournal:
     def migrate_retained_deletion_cleanup(connection: sqlite3.Connection) -> None:
         """Extend cleanup to acknowledged deletion originals, preserving every sealed receipt."""
         connection.execute("ALTER TABLE work_project_writes RENAME TO work_project_writes_before_discard")
-        connection.execute(JOURNAL_SCHEMA)
+        connection.execute(PRE_UNDO_JOURNAL_SCHEMA)
         connection.execute(
             f"INSERT INTO work_project_writes ({PRE_DISCARD_JOURNAL_COLUMNS}) "
             f"SELECT {PRE_DISCARD_JOURNAL_COLUMNS} FROM work_project_writes_before_discard ORDER BY rowid",
@@ -417,8 +490,32 @@ class ProjectWriteJournal:
         connection.execute(f"ALTER TABLE work_project_writes ADD COLUMN {_DESTINATION_COLUMN}")
 
     @staticmethod
+    def migrate_undo_links(connection: sqlite3.Connection) -> None:
+        """Preserve original receipts while separating local inverses from model dispatch uniqueness."""
+        connection.execute("ALTER TABLE work_project_writes RENAME TO work_project_writes_before_undo")
+        connection.execute(JOURNAL_SCHEMA)
+        connection.execute(
+            f"INSERT INTO work_project_writes ({PRE_UNDO_JOURNAL_COLUMNS}) "
+            f"SELECT {PRE_UNDO_JOURNAL_COLUMNS} FROM work_project_writes_before_undo ORDER BY rowid",
+        )
+        connection.execute("DROP TABLE work_project_writes_before_undo")
+
+    @staticmethod
     def ensure_indexes(connection: sqlite3.Connection) -> None:
         """Protect new claims and retain any number of legacy recovery records per target."""
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS work_project_writes_model_dispatch "
+            "ON work_project_writes(run_id, response_id, call_id, execution_revision) WHERE undo_of IS NULL",
+        )
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS work_project_writes_blocking_undo "
+            f"ON work_project_writes(undo_of) WHERE undo_of IS NOT NULL AND {_BLOCKING_INVERSE}",
+        )
+        connection.execute("CREATE INDEX IF NOT EXISTS work_project_writes_undo_source ON work_project_writes(undo_of)")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS work_project_writes_evidence_undo_source "
+            f"ON work_project_writes(({_EVIDENCE_UNDO_SOURCE}))",
+        )
         connection.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS work_project_writes_pending_target "
             "ON work_project_writes(target_key) WHERE status='pending'",
@@ -446,6 +543,13 @@ class ProjectWriteJournal:
 
     def get(self, attempt_id: str) -> ProjectWriteAttempt:
         """Read a private attempt independently of the lifetime of its run."""
+        attempt = self._read_record(attempt_id)
+        if attempt.undo_of is not None:
+            _validate_undo_pair(self._read_record(attempt.undo_of), attempt)
+        return attempt
+
+    def _read_record(self, attempt_id: str) -> ProjectWriteAttempt:
+        """Decode the row without following any inverse link."""
         row = self.connection.execute(
             f"SELECT {JOURNAL_COLUMNS} FROM work_project_writes WHERE id=?", (attempt_id,),
         ).fetchone()
@@ -459,7 +563,7 @@ class ProjectWriteJournal:
         """Find the existing attempt for this exact dispatch, including resolved ones."""
         row = self.connection.execute(
             f"SELECT {JOURNAL_COLUMNS} FROM work_project_writes WHERE run_id=? "
-            "AND response_id=? AND call_id=? AND execution_revision=?",
+            "AND response_id=? AND call_id=? AND execution_revision=? AND undo_of IS NULL",
             (run_id, response_id, call_id, execution_revision),
         ).fetchone()
         if row is None:
@@ -468,6 +572,71 @@ class ProjectWriteJournal:
         if attempt.conversation_id != conversation_id:
             raise ProjectProposalError("project_write_journal_unavailable")
         return attempt
+
+    def _undo_blocks_source(self, source_id: str) -> bool:
+        """Keep a source unavailable during an unresolved inverse or after it was applied."""
+        return self.connection.execute(
+            f"SELECT 1 FROM work_project_writes WHERE (undo_of=? OR {_EVIDENCE_UNDO_SOURCE}=?) "
+            f"AND {_BLOCKING_INVERSE} LIMIT 1", (source_id, source_id),
+        ).fetchone() is not None
+
+    def require_undo_source(self, source: ProjectWriteAttempt) -> None:
+        """Require an unchanged source receipt which is not already being reversed."""
+        require_undo_source_eligibility(source)
+        if self.get(source.id) != source or self.has_live_run(source) or self._undo_blocks_source(source.id):
+            raise ProjectProposalError("project_undo_unavailable")
+
+    def reserve_undo(
+        self, source: ProjectWriteAttempt, *, base: ProjectTargetRevision | ProjectVacantRevision,
+        review_sha256: str, security_sha256: str, artifact_id: str | None = None,
+        result_sha256: str | None = None, replacement_identity: tuple | None = None,
+        destination: ProjectVacantRevision | None = None,
+    ) -> ProjectWriteAttempt:
+        """Reserve an explicitly reviewed inverse independently of the original model dispatch."""
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self.require_undo_source(source)
+            kind = _INVERSE_KINDS[source.kind]
+            if (not isinstance(base, (ProjectTargetRevision, ProjectVacantRevision))
+                    or (kind == "restore") != isinstance(base, ProjectVacantRevision)
+                    or (kind == "rename") != isinstance(destination, ProjectVacantRevision)
+                    or (kind != "rename" and destination is not None)):
+                raise ProjectProposalError("proposal_scope_changed")
+            target, destination_key = self.require_entries_available(base, destination)
+            binding = {key: getattr(source, key) for key in _BINDING_FIELDS}
+            binding.update(id=str(uuid4()), target_key=target)
+            evidence = {
+                "base": asdict(base),
+                "approval_revision": source.approval_revision, "review_revision": source.review_revision,
+                "review_sha256": review_sha256, "security_sha256": security_sha256,
+                **({"kind": kind} if kind != "edit" else {}),
+                **({"artifact_id": artifact_id} if artifact_id is not None else {}),
+                **({"result_sha256": result_sha256, "replacement_identity": replacement_identity}
+                   if kind in {"edit", "restore"} else {}),
+                **({"destination": asdict(destination), "destination_key": destination_key}
+                   if destination is not None else {}),
+            }
+            if kind in {"delete", "rename"} and (result_sha256 is not None or replacement_identity is not None):
+                raise ProjectProposalError("project_write_stage_changed")
+            return self._insert_attempt(binding, evidence, destination_key=destination_key, undo_of=source.id)
+
+    def _insert_attempt(
+        self, binding: dict, evidence: dict, *, destination_key: str | None, undo_of: str | None = None,
+    ) -> ProjectWriteAttempt:
+        """Seal and validate the pending receipt within the caller's reservation transaction."""
+        raw, checksum = _encode_evidence({
+            **binding, **({"undo_of": undo_of} if undo_of is not None else {}), **evidence,
+        })
+        self.connection.execute(
+            "INSERT INTO work_project_writes "
+            "(id, conversation_id, run_id, segment_id, response_id, call_id, execution_revision, target_key, "
+            "destination_key, undo_of, status, created_at, evidence, evidence_sha256) "
+            "VALUES (:id, :conversation_id, :run_id, :segment_id, :response_id, :call_id, :execution_revision, "
+            ":target_key, :destination_key, :undo_of, 'pending', :created_at, :evidence, :checksum)",
+            {**binding, "destination_key": destination_key, "undo_of": undo_of,
+             "created_at": _utc(), "evidence": raw, "checksum": checksum},
+        )
+        return self.get(binding["id"])
 
     def require_available(self, proposal: PreparedProjectProposal | PreparedProjectCreate | PreparedProjectDelete | PreparedProjectRename) -> tuple[str, str | None]:
         """Check both entry keys for unresolved reservations without acquiring a new write claim."""
@@ -543,8 +712,7 @@ class ProjectWriteJournal:
             "execution_revision": run["execution_revision"],
             "target_key": target,
         }
-        evidence, checksum = _encode_evidence({
-            **binding,
+        evidence = {
             "base": asdict(base),
             **({"result_sha256": staged_sha256, "replacement_identity": staged_identity} if not (deleting or renaming) else {}),
             "approval_revision": run["approval_revision"],
@@ -555,16 +723,8 @@ class ProjectWriteJournal:
             **({"kind": "delete", "security_sha256": security_sha256} if deleting else {}),
             **({"kind": "rename", "security_sha256": security_sha256, "destination_key": destination_key,
                 "destination": asdict(proposal.destination)} if renaming else {}),
-        })
-        self.connection.execute(
-            "INSERT INTO work_project_writes "
-            "(id, conversation_id, run_id, segment_id, response_id, call_id, execution_revision, "
-            "target_key, destination_key, status, created_at, evidence, evidence_sha256) "
-            "VALUES (:id, :conversation_id, :run_id, :segment_id, :response_id, :call_id, :execution_revision, "
-            ":target_key, :destination_key, 'pending', :created_at, :evidence, :checksum)",
-            {**binding, "destination_key": destination_key, "created_at": _utc(), "evidence": evidence, "checksum": checksum},
-        )
-        return self.get(binding["id"])
+        }
+        return self._insert_attempt(binding, evidence, destination_key=destination_key)
 
     def unfinished(self) -> list[str]:
         """List recoverable attempts whose run can no longer be publishing a file."""
@@ -581,6 +741,7 @@ class ProjectWriteJournal:
         rows = self.connection.execute(
             "SELECT id, run_id FROM work_project_writes WHERE artifacts_cleaned_at IS NULL AND CASE WHEN json_valid(evidence) "
             "THEN json_type(evidence, '$.artifact_id') IS NOT NULL "
+            "AND COALESCE(json_extract(evidence, '$.kind'), '') != 'restore' "
             "AND (status='unchanged' OR (status='applied' AND COALESCE(json_extract(evidence, '$.kind'), '') != 'delete') "
             f"OR (discard_requested_at IS NOT NULL AND {_RETAINED_DELETION} AND ({_DELETION_EVIDENCE}))) "
             "ELSE 0 END ORDER BY rowid",
@@ -593,6 +754,7 @@ class ProjectWriteJournal:
             self.connection.execute("BEGIN IMMEDIATE")
             current = self.get(attempt.id)
             if (current != attempt or current.kind != "delete" or self.has_live_run(current)
+                    or self._undo_blocks_source(current.id)
                     or not (current.status == "applied" or
                             (current.status == "needs_recovery" and current.acknowledged_at is not None))):
                 raise ProjectProposalError("project_write_recovery_changed")
@@ -608,7 +770,8 @@ class ProjectWriteJournal:
             current = self.get(attempt.id)
             eligible = (current.status == "unchanged" or (current.kind != "delete" and current.status == "applied")
                         or (current.kind == "delete" and current.discard_requested_at is not None))
-            if current == attempt and eligible and current.artifact_id is not None and current.artifacts_cleaned_at is None:
+            if (current == attempt and eligible and current.kind != "restore"
+                    and current.artifact_id is not None and current.artifacts_cleaned_at is None):
                 self.connection.execute(
                     "UPDATE work_project_writes SET artifacts_cleaned_at=? WHERE id=?", (_utc(), current.id),
                 )
@@ -621,7 +784,10 @@ class ProjectWriteJournal:
         rows = self.connection.execute(
             f"SELECT {JOURNAL_COLUMNS} FROM work_project_writes "
             f"WHERE {owner_column}=? AND (status IN ('applied', 'unchanged') OR "
-            f"(status='needs_recovery' AND acknowledged_at IS NOT NULL AND artifacts_cleaned_at IS NOT NULL AND ({_DELETION_EVIDENCE})))",
+            f"(status='needs_recovery' AND acknowledged_at IS NOT NULL AND artifacts_cleaned_at IS NOT NULL AND ({_DELETION_EVIDENCE}))) "
+            "AND undo_of IS NULL AND NOT EXISTS(SELECT 1 FROM work_project_writes AS child "
+            "WHERE child.undo_of=work_project_writes.id OR (CASE WHEN json_valid(child.evidence) "
+            "THEN json_extract(child.evidence, '$.undo_of') END)=work_project_writes.id)",
             (owner_id,),
         ).fetchall()
         for row in rows:
@@ -658,7 +824,7 @@ class ProjectWriteJournal:
         self, attempt: ProjectWriteAttempt, target: ProjectTargetRevision,
     ) -> None:
         """Require the exact directory entry and the current recoverable attempt without reading the file."""
-        if attempt.kind == "rename":
+        if attempt.kind in {"rename", "restore"}:
             raise ProjectProposalError("project_write_recovery_required")
         try:
             same_entry = (_target_key(target) == attempt.target_key
@@ -715,6 +881,9 @@ def inspect_project_write(
         if attempt.kind == "create":
             with WindowsProjectWrite(reader, base, attempt.artifact_id) as writer:
                 return writer.inspect_creation(attempt)
+        if attempt.kind == "restore":
+            with WindowsProjectWrite(reader, base, attempt.artifact_id) as writer:
+                return writer.inspect_restoration(attempt)
         if attempt.kind == "delete":
             with WindowsProjectWrite(reader, base, attempt.artifact_id) as writer:
                 return writer.inspect_deletion(attempt)

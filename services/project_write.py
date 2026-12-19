@@ -344,7 +344,7 @@ async def cleanup_project_write_artifacts(
     protected: list[Path], *, discard_retained: bool = False,
 ) -> ProjectWriteAttempt:
     """Finish idempotent artifact cleanup while preserving a settled result on every failure."""
-    if attempt.artifact_id is None or attempt.artifacts_cleaned_at:
+    if attempt.kind == "restore" or attempt.artifact_id is None or attempt.artifacts_cleaned_at:
         return attempt
     if discard_retained:
         attempt = journal.request_retained_discard(attempt)

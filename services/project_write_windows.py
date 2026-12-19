@@ -595,6 +595,11 @@ class WindowsProjectWrite:
         if attempt.kind == "delete":
             self._publish_delete(attempt)
             return
+        if (attempt.kind != "edit" or attempt.base != self.base
+                or attempt.artifact_id != self.artifact_id or attempt.status != "pending"):
+            raise ProjectProposalError("project_write_stage_changed")
+        if attempt.security_sha256 is not None and sha256(self.original_security).hexdigest() != attempt.security_sha256:
+            raise ProjectProposalError("project_write_metadata_unsupported")
         self.check_scope()
         _verify_open_file(self.original, self.target, self.base.file_identity, self.base.content_sha256)
         _verify_open_file(self.stage, self.stage_path, attempt.replacement_identity, attempt.result_sha256)
@@ -705,6 +710,48 @@ class WindowsProjectWrite:
             return "needs_recovery", ProjectWriteMetadataUnverified.code
         return "applied", "replacement_verified"
 
+    def inspect_restoration(self, attempt) -> tuple[str, str]:
+        """Classify a retained original's custody before or after an inverse move."""
+        self.pin_parent()
+        try:
+            original = self.files.enter_context(self.api.file(self.parent, self.parked.name))
+        except FileNotFoundError:
+            parked = False
+        except (OSError, ProjectReadError):
+            return "needs_recovery", "parked_original_unverified"
+        else:
+            parked = True
+            try:
+                self._verify_creation_file(original, self.parked, attempt)
+            except ProjectProposalError:
+                return "needs_recovery", "original_metadata_unverified"
+            except (OSError, ProjectReadError):
+                return "needs_recovery", "parked_original_unverified"
+        try:
+            occupied = self.target.lstat()
+        except FileNotFoundError:
+            self._verify_vacant_target()
+            return ("unchanged", "vacancy_verified") if parked else ("needs_recovery", "parked_original_unverified")
+        same_identity = (occupied.st_dev, occupied.st_ino) == attempt.replacement_identity[:2]
+        if parked:
+            self.check_scope()
+            # A distinct occupant cannot represent a move of the verified single-link original.
+            return ("needs_recovery", "parked_original_unverified") if same_identity else ("unchanged", "publication_target_occupied")
+        if not same_identity:
+            self.check_scope()
+            return "needs_recovery", "parked_original_unverified"
+        try:
+            restored = self.files.enter_context(self.api.file(self.parent, self.target.name))
+            self._verify_creation_file(restored, self.target, attempt)
+        except ProjectProposalError:
+            return "needs_recovery", "original_metadata_unverified"
+        except (OSError, ProjectReadError):
+            return "needs_recovery", "replacement_identity_unverified"
+        self.check_scope()
+        if not self._absent(self.parked):
+            return "needs_recovery", "parked_original_unverified"
+        return "applied", "restoration_verified"
+
     def verify_deleted_original(self, attempt) -> bool:
         """Verify a retained deletion original or confirm its name is absent."""
         try:
@@ -756,7 +803,9 @@ class WindowsProjectWrite:
             _verify_open_file(original, self.parked, self.base.file_identity, self.base.content_sha256)
             self.api.require_plain_data(original)
             self.api.require_plain_data(destination)
-            if self.api.security(destination) != self.api.security(original):
+            original_security = self.api.security(original)
+            if (self.api.security(destination) != original_security
+                    or (attempt.security_sha256 is not None and sha256(original_security).hexdigest() != attempt.security_sha256)):
                 raise ProjectWriteMetadataUnverified()
             self.check_scope()
 
@@ -814,13 +863,19 @@ class WindowsProjectWrite:
             return self.clean_creation_stage(attempt)
         if attempt.kind == "delete":
             return attempt.status == "unchanged" and self._absent(self.parked)
-        self._clean_file(self.stage_path, attempt.replacement_identity, attempt.result_sha256)
+        if attempt.kind != "edit":
+            return False
+        self._clean_file(self.stage_path, attempt.replacement_identity, attempt.result_sha256,
+                         security_sha256=attempt.security_sha256)
         if attempt.status == "applied" and not self._absent(self.parked):
             with self.api.file(self.parent, self.target.name) as destination:
                 self._verify_placed(attempt, destination)
                 self.api.require_plain_data(destination)
+                security = self.api.security(destination)
+                if attempt.security_sha256 is not None and sha256(security).hexdigest() != attempt.security_sha256:
+                    raise ProjectProposalError("project_write_metadata_unsupported")
                 self._clean_file(self.parked, self.base.file_identity, self.base.content_sha256,
-                                 security=self.api.security(destination))
+                                 security=security)
         self.check_scope()
         return self._absent(self.stage_path) and self._absent(self.parked)
 
@@ -864,7 +919,7 @@ class WindowsProjectWrite:
             return True
         return False
 
-    def _clean_file(self, path, identity, digest, *, security=None):
+    def _clean_file(self, path, identity, digest, *, security=None, security_sha256=None):
         """Verify a private file by handle and leave a replaced entry untouched."""
         try:
             file = self.api.file(self.parent, path.name)
@@ -873,7 +928,10 @@ class WindowsProjectWrite:
         with file:
             _verify_open_file(file, path, identity, digest)
             self.api.require_plain_data(file)
-            if security is not None and self.api.security(file) != security:
-                raise ProjectProposalError("project_write_metadata_unsupported")
+            if security is not None or security_sha256 is not None:
+                actual = self.api.security(file)
+                if ((security is not None and actual != security)
+                        or (security_sha256 is not None and sha256(actual).hexdigest() != security_sha256)):
+                    raise ProjectProposalError("project_write_metadata_unsupported")
             self.check_scope()
             self.api.remove(file)

@@ -18,9 +18,10 @@ from services.project_proposal import (
 )
 from services.project_target import (
     MAX_TARGET_BYTES, ProjectTargetReader, ProjectTargetRevision, ProjectTargetSnapshot, ProjectVacantRevision,
+    same_persistent_project_entry,
 )
 from services.project_write import _checked_workspace_snapshot
-from services.project_write_journal import ProjectWriteAttempt, ProjectWriteJournal
+from services.project_write_journal import ProjectWriteAttempt, ProjectWriteJournal, require_undo_source_eligibility
 from services.project_write_windows import WindowsProjectRename, WindowsProjectWrite
 from services.workspace_service import WorkspaceService
 
@@ -68,27 +69,11 @@ class ProjectUndoReview:
                 "restores_retained_original": self.source.kind == "delete"}
 
 
-def _require_undo_source(attempt: ProjectWriteAttempt) -> None:
-    """Accept applied writes and explicitly acknowledged deletions with intact original custody."""
-    if attempt.kind == "delete":
-        eligible = (attempt.status == "applied" or
-                    (attempt.status == "needs_recovery" and attempt.acknowledged_at is not None))
-        if (eligible and attempt.artifact_id is not None and attempt.discard_requested_at is None
-                and attempt.artifacts_cleaned_at is None):
-            return
-    elif (attempt.status == "applied" and attempt.kind in {"edit", "create", "rename"}
-          and (attempt.artifact_id is None or attempt.artifacts_cleaned_at is not None)):
-        return
-    raise ProjectProposalError("project_undo_unavailable")
-
-
 def _require_same_entry(
     current: ProjectTargetRevision | ProjectVacantRevision, recorded: ProjectTargetRevision | ProjectVacantRevision,
 ) -> None:
     """Match persisted evidence while allowing a newly started Workspace session."""
-    if (current.path != recorded.path or current.workspace[0] != recorded.workspace[0]
-            or current.workspace[3:] != recorded.workspace[3:] or current.parents != recorded.parents
-            or current.policy != recorded.policy):
+    if not same_persistent_project_entry(current, recorded):
         raise ProjectProposalError("project_undo_target_changed")
 
 
@@ -161,7 +146,7 @@ def prepare_project_undo(
     attempt: ProjectWriteAttempt, workspace: WorkspaceService, protected: list[Path], *, edit_review: dict | None = None,
 ) -> ProjectUndoReview:
     """Inspect the exact current entries and construct a review without staging or moving files."""
-    _require_undo_source(attempt)
+    require_undo_source_eligibility(attempt)
     if not attempt.base.matches_saved_scope(workspace.root, workspace.read_options):
         raise ProjectProposalError("project_undo_target_changed")
     try:
@@ -208,14 +193,11 @@ async def review_project_undo(
     protected: list[Path], *, edit_review: dict | None = None,
 ) -> ProjectUndoReview:
     """Check that the source and target reservations still permit the prepared read-only review."""
-    if journal.get(attempt.id) != attempt or journal.has_live_run(attempt):
-        raise ProjectProposalError("project_undo_unavailable")
-    _require_undo_source(attempt)
+    journal.require_undo_source(attempt)
     journal.require_entries_available(attempt.base, attempt.destination)
     with _checked_workspace_snapshot(workspace_for) as workspace:
         result = await run_local(prepare_project_undo, attempt, workspace, protected, edit_review=edit_review)
-        if journal.get(attempt.id) != attempt or journal.has_live_run(attempt):
-            raise ProjectProposalError("project_undo_unavailable")
+        journal.require_undo_source(attempt)
         change = result.change
         journal.require_entries_available(change.base, change.destination if isinstance(change, PreparedProjectRename) else None)
     return result
