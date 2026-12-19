@@ -6,7 +6,8 @@ The journal retains verification evidence and digests without storing source or 
 import json
 import sqlite3
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -256,6 +257,12 @@ class ProjectWriteAttempt:
             **({"undo_of": self.undo_of, "operation": self.kind} if self.undo_of is not None else {}),
         }
 
+    def public_undo_result(self) -> dict:
+        """Expose the linked local outcome and its stable recovery and review identifiers."""
+        if self.undo_of is None:
+            raise ProjectProposalError("project_undo_unavailable")
+        return {"id": self.id, "revision": self.review_sha256, **self.public_result()}
+
     def model_result(self) -> dict:
         """Report the file effect and its historical coverage without sending review or journal evidence."""
         if self.undo_of is not None:
@@ -427,6 +434,7 @@ class ProjectWriteJournal:
         """Share the run store transaction for approval and write reservation."""
         self.connection = connection
         self._may_publish = may_publish
+        self._active_undos: set[str] = set()
 
     @staticmethod
     def migrate_legacy_rows(connection: sqlite3.Connection) -> None:
@@ -580,6 +588,23 @@ class ProjectWriteJournal:
             f"AND {_BLOCKING_INVERSE} LIMIT 1", (source_id, source_id),
         ).fetchone() is not None
 
+    def find_undo(
+        self, source_id: str, *, revision: str | None = None, attempt_id: str | None = None,
+    ) -> ProjectWriteAttempt | None:
+        """Find the latest linked inverse or the receipt for an exact review or attempt."""
+        rows = self.connection.execute(
+            f"SELECT id FROM work_project_writes WHERE (undo_of=? OR {_EVIDENCE_UNDO_SOURCE}=?) "
+            "AND (? IS NULL OR id=?) ORDER BY rowid DESC",
+            (source_id, source_id, attempt_id, attempt_id),
+        )
+        for (identity,) in rows:
+            inverse = self.get(identity)
+            if inverse.undo_of != source_id:
+                raise ProjectProposalError("project_write_journal_unavailable")
+            if revision is None or inverse.review_sha256 == revision:
+                return inverse
+        return None
+
     def require_undo_source(self, source: ProjectWriteAttempt) -> None:
         """Require an unchanged source receipt which is not already being reversed."""
         require_undo_source_eligibility(source)
@@ -590,12 +615,16 @@ class ProjectWriteJournal:
         self, source: ProjectWriteAttempt, *, base: ProjectTargetRevision | ProjectVacantRevision,
         review_sha256: str, security_sha256: str, artifact_id: str | None = None,
         result_sha256: str | None = None, replacement_identity: tuple | None = None,
-        destination: ProjectVacantRevision | None = None,
+        destination: ProjectVacantRevision | None = None, previous_undo_id: str | None = None,
     ) -> ProjectWriteAttempt:
         """Reserve an explicitly reviewed inverse independently of the original model dispatch."""
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             self.require_undo_source(source)
+            previous = self.find_undo(source.id)
+            if ((previous.id if previous is not None else None) != previous_undo_id
+                    or self.find_undo(source.id, revision=review_sha256) is not None):
+                raise ProjectProposalError("project_undo_review_changed")
             kind = _INVERSE_KINDS[source.kind]
             if (not isinstance(base, (ProjectTargetRevision, ProjectVacantRevision))
                     or (kind == "restore") != isinstance(base, ProjectVacantRevision)
@@ -619,6 +648,18 @@ class ProjectWriteJournal:
             if kind in {"delete", "rename"} and (result_sha256 is not None or replacement_identity is not None):
                 raise ProjectProposalError("project_write_stage_changed")
             return self._insert_attempt(binding, evidence, destination_key=destination_key, undo_of=source.id)
+
+    @contextmanager
+    def publishing_undo(self, attempt: ProjectWriteAttempt) -> Iterator[None]:
+        """Protect a reserved local inverse from recovery while its publisher owns the handles."""
+        if (attempt.undo_of is None or attempt.status != "pending"
+                or attempt.id in self._active_undos or self.get(attempt.id) != attempt):
+            raise ProjectProposalError("project_undo_unavailable")
+        self._active_undos.add(attempt.id)
+        try:
+            yield
+        finally:
+            self._active_undos.discard(attempt.id)
 
     def _insert_attempt(
         self, binding: dict, evidence: dict, *, destination_key: str | None, undo_of: str | None = None,
@@ -730,11 +771,11 @@ class ProjectWriteJournal:
         """List recoverable attempts whose run can no longer be publishing a file."""
         return [identity for identity, run_id in self.connection.execute(
             f"SELECT id, run_id FROM work_project_writes WHERE {_UNRESOLVED} ORDER BY rowid",
-        ) if not self._may_publish(run_id)]
+        ) if identity not in self._active_undos and not self._may_publish(run_id)]
 
     def has_live_run(self, attempt: ProjectWriteAttempt) -> bool:
-        """Check whether the run may still be publishing this attempt."""
-        return self._may_publish(attempt.run_id)
+        """Check whether its model run or local inverse publisher still owns the attempt."""
+        return attempt.id in self._active_undos or self._may_publish(attempt.run_id)
 
     def awaiting_artifact_cleanup(self) -> list[str]:
         """Find settled attempts still responsible for one or both private artifact names."""
@@ -746,7 +787,7 @@ class ProjectWriteJournal:
             f"OR (discard_requested_at IS NOT NULL AND {_RETAINED_DELETION} AND ({_DELETION_EVIDENCE}))) "
             "ELSE 0 END ORDER BY rowid",
         )
-        return [identity for identity, run_id in rows if not self._may_publish(run_id)]
+        return [identity for identity, run_id in rows if identity not in self._active_undos and not self._may_publish(run_id)]
 
     def request_retained_discard(self, attempt: ProjectWriteAttempt) -> ProjectWriteAttempt:
         """Persist explicit discard before deleting any verified retained original."""
@@ -921,6 +962,14 @@ def _inspect_parked_write(
             raise
         return "needs_recovery", "parked_original_unverified"
     if target_absent:
+        if parked and attempt.security_sha256 is not None:
+            try:
+                with WindowsProjectWrite(reader, base, artifact_id) as writer:
+                    writer.open_parked(security_sha256=attempt.security_sha256)
+            except (OSError, ProjectReadError, ProjectProposalError) as exc:
+                if isinstance(exc, ProjectTargetConflict) and exc.reason in _RECOVERY_SCOPE_CONFLICTS:
+                    raise
+                return "needs_recovery", "original_metadata_unverified"
         return "needs_recovery", "original_parked" if parked else "target_unverified"
     current = reader.read().revision
     if current.path != base.path or current.parents != base.parents:
@@ -929,6 +978,17 @@ def _inspect_parked_write(
         return "needs_recovery", "access_changed"
     if not parked:
         if (current.file_identity, current.content_sha256) == (base.file_identity, base.content_sha256):
+            if attempt.security_sha256 is not None:
+                try:
+                    with WindowsProjectWrite(reader, base, artifact_id) as writer:
+                        writer.open_edit_target()
+                        if sha256(writer.original_security).hexdigest() != attempt.security_sha256:
+                            return "needs_recovery", "original_metadata_unverified"
+                        writer.check_scope()
+                except (OSError, ProjectReadError, ProjectProposalError) as exc:
+                    if isinstance(exc, ProjectTargetConflict) and exc.reason in _RECOVERY_SCOPE_CONFLICTS:
+                        raise
+                    return "needs_recovery", "original_metadata_unverified"
             return "unchanged", "base_verified"
         return "needs_recovery", "parked_original_unverified"
     staged = attempt.replacement_identity

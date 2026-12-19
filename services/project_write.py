@@ -322,7 +322,9 @@ async def _finish_claimed_publication(
             except _WorkspaceBindingConflict as exc:
                 outcome, reason = "needs_recovery", exc.recovery_reason
         else:
-            outcome, reason = "applied", {"delete": "deletion_verified", "rename": "rename_verified"}.get(attempt.kind, "replacement_verified")
+            outcome, reason = "applied", {
+                "delete": "deletion_verified", "rename": "rename_verified", "restore": "restoration_verified",
+            }.get(attempt.kind, "replacement_verified")
         settled = journal.settle(attempt, outcome, reason)
         resources.close()
         return await cleanup_project_write_artifacts(journal, settled, lambda: workspace, protected)
@@ -386,7 +388,8 @@ class ProjectWriteRecoveryReview:
     def public_result(self) -> dict:
         """Expose actions and the review revision without revealing private file identities."""
         return {
-            "result": self.attempt.public_result(), "actions": list(self.actions), "revision": self.revision,
+            "result": self.attempt.public_undo_result() if self.attempt.undo_of is not None else self.attempt.public_result(),
+            "actions": list(self.actions), "revision": self.revision,
             "current_file_bytes": self.target_bytes, "observed_reason": self.observed_reason,
         }
 
@@ -474,6 +477,8 @@ async def restore_interrupted_project_write(
                 writer = resources.enter_context(_write_from_evidence(snapshot, attempt, protected))
                 if attempt.kind == "delete":
                     original = await run_local(writer.open_deleted_original, attempt)
+                elif attempt.security_sha256 is not None:
+                    original = await run_local(writer.open_parked, security_sha256=attempt.security_sha256)
                 else:
                     original = await run_local(writer.open_parked)
                 await anyio.lowlevel.checkpoint()
@@ -482,6 +487,8 @@ async def restore_interrupted_project_write(
             with anyio.CancelScope(shield=True):
                 if attempt.kind == "delete":
                     await run_local(writer.restore_deleted_original, attempt, original)
+                elif attempt.security_sha256 is not None:
+                    await run_local(writer.restore, original, security_sha256=attempt.security_sha256)
                 else:
                     await run_local(writer.restore, original)
     except (OSError, ProjectReadError, ProjectWriteMetadataUnverified):

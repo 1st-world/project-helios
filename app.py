@@ -101,7 +101,7 @@ from services.project_write import (
     review_project_write_recovery, verify_project_write_baseline,
 )
 from services.project_write_journal import ProjectWriteAttempt
-from services.project_undo import review_project_undo
+from services.project_undo import publish_project_undo, review_project_undo
 from services.project_access import ProjectReadError
 from services.project_change_set import ProjectChangeSet, project_review_fields, verify_project_change_set
 from services.project_edit_tool import EDIT_PROJECT_FILES, pinned_edit_target
@@ -762,6 +762,14 @@ class ProjectWriteRecoveryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["recheck", "restore", "acknowledge"]
+    expected_revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class ProjectWriteUndoRequest(BaseModel):
+    """Approve the exact displayed inverse review."""
+
+    model_config = ConfigDict(extra="forbid")
+
     expected_revision: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
@@ -2350,10 +2358,14 @@ async def work_evidence(
 
 def require_project_write_attempt(
     conversation_id: str, run_id: str, segment_id: str, response_id: str, call_id: str, headers: dict[str, str],
+    *, undo_id: str | None = None,
 ) -> ProjectWriteAttempt:
     """Require the saved conversation and exact approved change that owns the attempt."""
     run = require_work_run(conversation_id, run_id, error_headers=headers)
-    attempt = current_runtime().work_run_store.write_attempt(run, segment_id, response_id, call_id)
+    store = current_runtime().work_run_store
+    attempt = store.write_attempt(run, segment_id, response_id, call_id)
+    if attempt is not None and undo_id is not None:
+        attempt = store.write_journal.find_undo(attempt.id, attempt_id=undo_id)
     if attempt is None:
         raise HTTPException(status_code=404, detail="Workspace write attempt not found.", headers=headers)
     return attempt
@@ -2364,6 +2376,15 @@ def project_write_workspace(conversation_id: str) -> WorkspaceService | None:
     runtime = current_runtime()
     conversation = runtime.conversation_manager.get(conversation_id)
     return runtime.conversation_workspaces.for_conversation(conversation) if conversation is not None else None
+
+
+def project_undo_edit_review(attempt: ProjectWriteAttempt) -> dict | None:
+    """Resolve the sealed edit review for the original model write, when required."""
+    if attempt.kind != "edit":
+        return None
+    return current_runtime().work_run_store.evidence(
+        attempt.run_id, attempt.response_id, attempt.call_id, segment_id=attempt.segment_id,
+    ).get("edit_review")
 
 
 @router.get("/api/conversations/{conversation_id}/work-runs/{run_id}/write-undo")
@@ -2377,18 +2398,14 @@ async def get_write_undo(
     store = current_runtime().work_run_store
     try:
         attempt = require_project_write_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers)
-        edit_review = None
-        if attempt.kind == "edit":
-            edit_review = store.evidence(run_id, response_id, call_id, segment_id=segment_id).get("edit_review")
+        edit_review = project_undo_edit_review(attempt)
         review = await until_disconnect(
             request, review_project_undo, store.write_journal, attempt,
             lambda: project_write_workspace(conversation_id), project_protected_paths(), edit_review=edit_review,
         )
         if require_project_write_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers) != attempt:
             raise ProjectProposalError("project_undo_unavailable")
-        if attempt.kind == "edit" and store.evidence(
-            run_id, response_id, call_id, segment_id=segment_id,
-        ).get("edit_review") != edit_review:
+        if project_undo_edit_review(attempt) != edit_review:
             raise ProjectProposalError("project_undo_review_unavailable")
     except WorkContextUnavailableError:
         raise HTTPException(status_code=409, headers=headers, detail={
@@ -2398,7 +2415,110 @@ async def get_write_undo(
         raise HTTPException(status_code=409, headers=headers, detail={
             "code": exc.code, "message": "The Workspace change could not be reviewed for undo.",
         }) from None
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, headers=headers, detail={
+            "code": "project_write_journal_unavailable", "message": "The undo review could not be verified. Try again.",
+        }) from None
+    except HTTPException as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=headers) from None
     return JSONResponse(review.public_result(), headers=headers)
+
+
+@router.post("/api/conversations/{conversation_id}/work-runs/{run_id}/write-undo")
+async def decide_write_undo(
+    conversation_id: str, run_id: str, payload: ProjectWriteUndoRequest, request: Request,
+    segment_id: Annotated[str, Query(min_length=1)], response_id: Annotated[str, Query(min_length=1)],
+    call_id: Annotated[str, Query(min_length=1)],
+):
+    """Execute a fresh user-approved inverse once and return its durable local receipt."""
+    headers = {"Cache-Control": "no-store"}
+    runtime = current_runtime()
+    journal = runtime.work_run_store.write_journal
+
+    async def apply() -> ProjectWriteAttempt:
+        """Serialize recovery and inverse decisions while retaining conversation ownership."""
+        async with runtime.project_write_recovery_lock:
+            source = require_project_write_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers)
+            previous = journal.find_undo(source.id, revision=payload.expected_revision)
+            if previous is not None:
+                return previous
+            require_idle_conversation(conversation_id)
+            require_resolved_work_wait(conversation_id)
+            workspace = project_write_workspace(conversation_id)
+            if workspace is None or workspace.root is None:
+                raise ProjectProposalError("project_undo_target_changed")
+            require_workspace_idle(workspace)
+            operation = runtime.context_recovery.begin(conversation_id)
+            try:
+                operation.release_workspace = claim_workspace(workspace)
+                protected = project_protected_paths()
+                binding = runtime.conversation_workspaces.binding(workspace)
+                edit_review = project_undo_edit_review(source)
+
+                def check_authority() -> None:
+                    """Recheck the exact owner, Workspace and historical review immediately before reservation."""
+                    current = project_write_workspace(conversation_id)
+                    if (operation.closed or current is None
+                            or runtime.conversation_workspaces.binding(current) != binding):
+                        raise ProjectProposalError("project_undo_target_changed")
+                    if require_project_write_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers) != source:
+                        raise ProjectProposalError("project_undo_unavailable")
+                    if project_undo_edit_review(source) != edit_review:
+                        raise ProjectProposalError("project_undo_review_unavailable")
+
+                review = await review_project_undo(
+                    journal, source, lambda: project_write_workspace(conversation_id), protected, edit_review=edit_review,
+                )
+                if review.revision != payload.expected_revision:
+                    raise ProjectProposalError("project_undo_review_changed")
+                check_authority()
+                return await publish_project_undo(journal, review, workspace, protected, check_authority=check_authority)
+            finally:
+                operation.close()
+
+    try:
+        result = await until_disconnect(request, apply)
+    except WorkContextUnavailableError:
+        raise HTTPException(status_code=409, headers=headers, detail={
+            "code": "project_undo_review_unavailable", "message": "The saved edit review could not be verified.",
+        }) from None
+    except (ProjectProposalError, ProjectReadError, RecoveryError) as exc:
+        raise HTTPException(status_code=409, headers=headers, detail={
+            "code": exc.code, "message": "The Workspace change could not be undone. Reload the saved review or result.",
+        }) from None
+    except sqlite3.Error:
+        logger.warning("Could not confirm a Workspace undo outcome.")
+        raise HTTPException(status_code=503, headers=headers, detail={
+            "code": "project_write_journal_unavailable", "message": "The undo outcome could not be confirmed. Check the saved result.",
+        }) from None
+    except HTTPException as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=headers) from None
+    return JSONResponse({"result": result.public_undo_result()}, headers=headers)
+
+
+@router.get("/api/conversations/{conversation_id}/work-runs/{run_id}/write-undo/result")
+async def get_write_undo_result(
+    conversation_id: str, run_id: str,
+    segment_id: Annotated[str, Query(min_length=1)], response_id: Annotated[str, Query(min_length=1)],
+    call_id: Annotated[str, Query(min_length=1)],
+    revision: Annotated[str | None, Query(pattern=r"^[a-f0-9]{64}$")] = None,
+):
+    """Retrieve the latest linked result or the receipt for a specific approved review."""
+    headers = {"Cache-Control": "no-store"}
+    try:
+        source = require_project_write_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers)
+        result = current_runtime().work_run_store.write_journal.find_undo(source.id, revision=revision)
+    except ProjectProposalError as exc:
+        raise HTTPException(status_code=409, headers=headers, detail={
+            "code": exc.code, "message": "The saved undo result could not be verified.",
+        }) from None
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, headers=headers, detail={
+            "code": "project_write_journal_unavailable", "message": "The saved undo result could not be loaded. Try again.",
+        }) from None
+    if result is None:
+        raise HTTPException(status_code=404, headers=headers, detail="Workspace undo result not found.")
+    return JSONResponse({"result": result.public_undo_result()}, headers=headers)
 
 
 @router.get("/api/conversations/{conversation_id}/work-runs/{run_id}/write-recovery")
@@ -2406,21 +2526,28 @@ async def get_write_recovery(
     conversation_id: str, run_id: str, request: Request,
     segment_id: Annotated[str, Query(min_length=1)], response_id: Annotated[str, Query(min_length=1)],
     call_id: Annotated[str, Query(min_length=1)],
+    undo_id: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
 ):
     """Review the current recovery choices without recording a decision."""
     headers = {"Cache-Control": "no-store"}
     try:
-        attempt = require_project_write_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers)
+        attempt = require_project_write_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers, undo_id=undo_id)
         review = await until_disconnect(
             request, review_project_write_recovery, current_runtime().work_run_store.write_journal,
             attempt, lambda: project_write_workspace(conversation_id), project_protected_paths(),
         )
-        if require_project_write_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers) != attempt:
+        if require_project_write_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers, undo_id=undo_id) != attempt:
             raise ProjectProposalError("project_write_recovery_changed")
     except (ProjectProposalError, ProjectReadError) as exc:
         raise HTTPException(status_code=409, detail={
             "code": exc.code, "message": "The Workspace write could not be reviewed. Reload its saved result.",
         }, headers=headers) from None
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, headers=headers, detail={
+            "code": "project_write_journal_unavailable", "message": "The recovery review could not be verified. Try again.",
+        }) from None
+    except HTTPException as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=headers) from None
     return JSONResponse(review.public_result(), headers=headers)
 
 
@@ -2429,6 +2556,7 @@ async def decide_write_recovery(
     conversation_id: str, run_id: str, payload: ProjectWriteRecoveryRequest,
     segment_id: Annotated[str, Query(min_length=1)], response_id: Annotated[str, Query(min_length=1)],
     call_id: Annotated[str, Query(min_length=1)],
+    undo_id: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
 ):
     """Revalidate the reviewed state before acting on a saved Workspace write."""
     headers = {"Cache-Control": "no-store"}
@@ -2441,7 +2569,7 @@ async def decide_write_recovery(
 
     try:
         async with runtime.project_write_recovery_lock:
-            attempt = require_project_write_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers)
+            attempt = require_project_write_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers, undo_id=undo_id)
             workspace = workspace_for()
             if workspace is not None:
                 require_workspace_idle(workspace)
@@ -2468,9 +2596,14 @@ async def decide_write_recovery(
         raise HTTPException(status_code=409, detail={
             "code": exc.code, "message": "The recovery action could not be completed. Reload the review before trying again.",
         }, headers=headers) from None
+    except sqlite3.Error:
+        logger.warning("Could not confirm a Workspace write recovery outcome.")
+        raise HTTPException(status_code=503, headers=headers, detail={
+            "code": "project_write_journal_unavailable", "message": "The recovery outcome could not be confirmed. Reload the review to check the saved result.",
+        }) from None
     except HTTPException as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=headers) from None
-    return JSONResponse({"result": result.public_result()}, headers=headers)
+    return JSONResponse({"result": result.public_undo_result() if result.undo_of is not None else result.public_result()}, headers=headers)
 
 
 @router.get("/api/conversations/{conversation_id}/work-runs/{run_id}/proposal")

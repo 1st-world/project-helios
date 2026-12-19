@@ -278,6 +278,8 @@ SSE의 `start`와 `done`은 `run_id`, `work_progress`는 단계와 도구 호출
 
 활동 페이지에서 승인한 파일 변경에 대응하는 쓰기 저널이 있으면 `steps[].write_result`를 반환합니다. 결과에는 `status`(`pending`, `applied`, `unchanged`, `conflicted`, `needs_recovery`), Workspace 상대 경로 `path`, `approval_revision`, `proposal_revision`, `checked_at`, 확인 가능한 사유 코드 `reason`과 `recovery_required`가 포함됩니다. 결과를 기록하기 전에는 `checked_at`이 `null`입니다. 쓰기 결과는 실행 전체의 상태와 별도로 Stop 이후에도 남으며 이후 복구 검사 결과를 반영합니다. 저장된 결과를 확인할 수 없으면 `write_result`에 `status: "unavailable"`만 포함합니다. 활동 응답에는 `Cache-Control: no-store`를 적용합니다.
 
+연결된 로컬 되돌리기가 있는 파일 변경은 [Workspace 되돌리기](#workspace-되돌리기)의 결과 형식으로 최신 `undo_result`도 반환합니다. 기존 `write_result`는 원래 모델이 요청한 쓰기 결과를 나타냅니다.
+
 생성, 삭제, 이름 변경 결과에는 `operation`(`create`, `delete`, `rename`)이 추가되며 이름 변경에는 `destination`도 포함됩니다.
 
 검토 자료를 보존한 파일 변경 단계는 `edit_review_available: true`를 반환합니다. 해당 단계의 근거 조회 응답은 저장된 경로, 시각, 결정, 리비전, 줄 수와 diff를 담은 `edit_review`를 포함합니다. 추가 동작에는 [승인 대기 중인 검토](#승인-대기-중인-파일-변경-검토)와 같은 동작별 필드를 포함합니다. 검토 자료는 결정한 정확한 호출에 연결되며 현재 파일이나 등록된 도구 정의가 바뀌어도 조회할 수 있습니다. 범위 기반 권한의 과거 검토는 저장된 권한, 원래 요청과 체크섬을 기록한 검토 자료를 검증합니다. 실행을 이어갈 때는 실행 가능한 도구 계약도 검증합니다. 근거 조회 응답에는 `Cache-Control: no-store`를 적용합니다.
@@ -324,15 +326,21 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 쓰기 복구는 쓰기가 중단됐거나 적용 결과를 확인할 수 없는 시도를 처리합니다. 기록된 결과를 다시 확인하거나, 교체가 중단될 때 보관한 원본을 복원하거나, 현재 파일을 검증한 뒤 이후 쓰기에 대한 제한을 해제할 수 있습니다.
 
-`GET /api/conversations/{conversation_id}/work-runs/{run_id}/write-recovery`는 저장된 쓰기 시도 한 건을 검토합니다. 두 메서드 모두 `segment_id`, `response_id`, `call_id`를 쿼리 매개변수로 받습니다. 응답에는 기록된 `result`, 가능한 `actions`, 불투명한 검토 리비전 `revision`과 `null`일 수 있는 두 필드가 포함됩니다. `current_file_bytes`는 현재 파일을 확인해 쓰기 제한을 해제할 수 있을 때 제공됩니다. `observed_reason`은 보관 원본의 미리 보기 검사 사유를 담습니다. 미리 보기는 파일과 시도의 상태를 유지합니다. 쓰기가 진행 중이거나 시도가 종결되었으면 선택할 수 있는 동작이 없습니다.
+`GET /api/conversations/{conversation_id}/work-runs/{run_id}/write-recovery`는 저장된 쓰기 시도 한 건을 검토합니다. 두 메서드 모두 `segment_id`, `response_id`, `call_id`를 쿼리 매개변수로 받습니다. 선택 매개변수 `undo_id`를 지정하면 해당 쓰기와 연결된 정확한 로컬 되돌리기를 대상으로 합니다. 응답에는 기록된 `result`, 가능한 `actions`, 불투명한 검토 리비전 `revision`과 `null`일 수 있는 두 필드가 포함됩니다. `current_file_bytes`는 현재 파일을 확인해 쓰기 제한을 해제할 수 있을 때 제공됩니다. `observed_reason`은 보관 원본의 미리 보기 검사 사유를 담습니다. 미리 보기는 파일과 시도의 상태를 유지합니다. 쓰기가 진행 중이거나 시도가 종결되었으면 선택할 수 있는 동작이 없습니다.
 
-같은 경로의 `POST`는 `action`과 `expected_revision`을 받습니다. `recheck`는 상태를 다시 검사해 판정을 기록합니다. `restore`는 보관한 원본을 검증하고 대상 이름이 비어 있을 때 복원합니다. `acknowledge`는 비공개 복구 파일이 없는 시도에서 검토 당시와 같은 파일인지 확인한 뒤 쓰기 제한을 해제합니다. 응답은 갱신된 `result`를 반환합니다. 대화에 해당하는 시도가 없으면 HTTP `404`, 검토 내용이 바뀌었거나 해당 동작을 할 수 없으면 HTTP `409`를 반환합니다. 두 메서드는 성공 응답과 해당 오류 응답에 `Cache-Control: no-store`를 적용합니다.
+같은 경로의 `POST`는 `action`과 `expected_revision`을 받습니다. `recheck`는 상태를 다시 검사해 판정을 기록합니다. `restore`는 보관한 원본을 검증하고 대상 이름이 비어 있을 때 복원합니다. `acknowledge`는 비공개 복구 파일이 없는 시도에서 검토 당시와 같은 파일인지 확인한 뒤 쓰기 제한을 해제합니다. 응답은 갱신된 `result`를 반환합니다. 대화에 해당하는 시도가 없으면 HTTP `404`, 검토 내용이 바뀌었거나 해당 동작을 할 수 없으면 HTTP `409`를 반환합니다. 저널 오류로 검토 자료를 불러오거나 복구 결과를 확인할 수 없으면 `project_write_journal_unavailable` 코드와 HTTP `503`을 반환합니다. 결정을 다시 시도하기 전에 복구 검토를 새로 불러와 저장된 상태를 확인합니다. 두 메서드는 성공 응답과 해당 오류 응답에 `Cache-Control: no-store`를 적용합니다.
 
-### Workspace 되돌리기 검토
+### Workspace 되돌리기
 
 `GET /api/conversations/{conversation_id}/work-runs/{run_id}/write-undo`는 저장된 쓰기 시도를 되돌리기 위한 읽기 전용 검토 자료를 준비합니다. 원래의 `segment_id`, `response_id`, `call_id`를 받습니다. 응답에는 불투명한 `revision`, 원래 쓰기 결과인 `source`, 되돌리기의 `operation`, `path`, `hunks`, `added_lines`, `removed_lines`가 포함됩니다. 이름 변경 검토에는 `destination`과 `byte_count`, 생성과 삭제 검토에는 `byte_count`와 `has_bom`도 포함됩니다. `restores_retained_original`이 참이면 생성 미리 보기는 삭제 시 보관한 정확한 원본과 메타데이터의 복원을 의미합니다.
 
-검토하려면 현재 파일과 경로, 요건을 충족하는 종결된 원래 쓰기 시도를 검증할 수 있어야 하고, 영향받는 경로에 미확정 쓰기 예약이 없어야 합니다. 원래 쓰기에 대해 이미 적용했거나 결과가 미확정인 되돌리기가 있어도 검토할 수 없습니다. 편집에는 원래 봉인한 diff가 필요합니다. 삭제 원본은 폐기 요청이 기록되지 않은 상태여야 합니다. 대화에 해당하는 시도가 없으면 HTTP `404`, 과거 근거를 확인할 수 없거나 파일이 바뀌는 등 검토에 충돌이 있으면 HTTP `409`를 반환합니다. 성공 응답과 해당 오류 응답에는 `Cache-Control: no-store`를 적용합니다. 이 경로는 로컬 검증만 수행합니다. 추후 실행 계약에는 별도의 명시적 승인과 쓰기 예약이 필요합니다.
+검토하려면 현재 파일과 경로, 요건을 충족하는 종결된 원래 쓰기 시도를 검증할 수 있어야 하고, 영향받는 경로에 미확정 쓰기 예약이 없어야 합니다. 원래 쓰기에 대해 이미 적용했거나 결과가 미확정인 되돌리기가 있어도 검토할 수 없습니다. 편집에는 원래 봉인한 diff가 필요합니다. 삭제 원본은 폐기 요청이 기록되지 않은 상태여야 합니다.
+
+같은 경로의 `POST`에 `expected_revision`을 전달해 표시된 되돌리기를 명시적으로 승인합니다. 대화에 진행 중인 요청, 일시 중지된 실행이나 미결정 승인이 없어야 하며, 서버는 정확한 검토 근거를 재확인하고 별도의 로컬 쓰기를 예약한 뒤 적용합니다. 이미 예약한 검토 리비전을 다시 제출하면 기록된 결과를 반환합니다. 미적용으로 확정된 뒤에는 검토 대상의 내용이 같아도 새 검토에 새로운 리비전을 부여합니다.
+
+`GET /api/conversations/{conversation_id}/work-runs/{run_id}/write-undo/result`는 최신 연결 `result`를 반환하며, 선택 매개변수 `revision`으로 특정 결과를 조회할 수 있습니다. 두 결과 반환 경로는 원래 단계의 식별 매개변수를 받습니다. 결과에는 일반 쓰기 결과, 로컬 시도의 `id`, 원래 쓰기 ID인 `undo_of`, 승인한 검토 `revision`이 포함됩니다. `operation`은 `edit`, `delete`, `rename`, `restore` 중 하나이며 `restore`는 보관 원본 자체의 이동을 의미합니다. [쓰기 복구 API](#workspace-쓰기-복구)에 로컬 `id`를 `undo_id`로 전달해 복구할 수 있습니다.
+
+대화에 해당하는 시도나 결과가 없으면 HTTP `404`, 과거 근거를 확인할 수 없거나 검토가 바뀌었거나 요청이 진행 중인 경우에는 HTTP `409`를 반환합니다. 저널 처리 결과를 확인할 수 없으면 `project_write_journal_unavailable` 코드와 HTTP `503`을 반환합니다. 연결이 끊기면 예약 전에는 결정을 취소하며, 예약 뒤에는 로컬 작업을 마무리해 결과를 조회할 수 있도록 합니다. 되돌리기 경로의 성공 응답과 해당 오류 응답에는 `Cache-Control: no-store`를 적용합니다. 되돌리기는 Provider를 호출하지 않습니다.
 
 ## 저장소 유지 보수 및 진단 API
 

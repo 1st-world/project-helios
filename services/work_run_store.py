@@ -2955,6 +2955,7 @@ class WorkRunStore:
         steps = []
         for kind, call_id, status, response_id, segment_id in rows[:limit]:
             name, available, edit_review, approval_outcome, write_result, group = None, False, False, None, None, None
+            undo_result = None
             if kind == "tool":
                 name, available, edit_review, code, approval, group_approval, started = self.connection.execute(
                     "SELECT json_extract(data, '$.name'), "
@@ -2989,6 +2990,14 @@ class WorkRunStore:
                         write_result = attempt.public_result() if attempt is not None else None
                     except ProjectProposalError:
                         write_result = {"status": "unavailable"}
+                    else:
+                        if attempt is not None:
+                            try:
+                                inverse = self.write_journal.find_undo(attempt.id)
+                                if inverse is not None:
+                                    undo_result = inverse.public_undo_result()
+                            except ProjectProposalError:
+                                undo_result = {"status": "unavailable"}
             steps.append({
                 "kind": kind, "call_id": call_id, "status": status,
                 "response_id": response_id, "segment_id": segment_id,
@@ -2997,6 +3006,7 @@ class WorkRunStore:
                 **({"edit_review_available": True} if name in PROJECT_CHANGE_FUNCTIONS and edit_review else {}),
                 **({"approval_outcome": approval_outcome} if approval_outcome else {}),
                 **({"write_result": write_result} if write_result is not None else {}),
+                **({"undo_result": undo_result} if undo_result is not None else {}),
                 **({"approval_group": group} if group is not None else {}),
             })
             if kind == "model":

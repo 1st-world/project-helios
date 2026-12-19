@@ -16,7 +16,10 @@ from services.project_access import (
     ProjectReadError, final_handle_path, is_link, signature,
 )
 from services.project_proposal import MAX_EDIT_BYTES, ProjectProposalError, require_change_target
-from services.project_target import MAX_TARGET_BYTES, ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision, ProjectVacantRevision, file_identity
+from services.project_target import (
+    MAX_TARGET_BYTES, ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision, ProjectVacantRevision,
+    file_identity, same_persistent_project_entry,
+)
 
 
 _READ = 0x80000000
@@ -494,6 +497,8 @@ class WindowsProjectWrite:
         self.reader = reader
         self.base = base
         self.artifact_id = artifact_id
+        self.restoration_base: ProjectVacantRevision | None = None
+        self.restoration_source_id: str | None = None
         self.files = ExitStack()
         self.target = reader.root / base.path
         self.stage_path = self.target.with_name(f"{PROJECT_WRITE_ARTIFACT_PREFIX}{artifact_id}.stage")
@@ -575,6 +580,17 @@ class WindowsProjectWrite:
         self.open_edit_target()
         return sha256(self.original_security).hexdigest()
 
+    def prepare_restoration(self, source, vacant: ProjectVacantRevision) -> str:
+        """Hold the retained deletion original and verify its current vacant destination."""
+        if (source.kind != "delete" or source.base != self.base or source.artifact_id != self.artifact_id
+                or not same_persistent_project_entry(vacant, self.base)):
+            raise ProjectProposalError("project_undo_target_changed")
+        self.original = self.open_deleted_original(source)
+        self.reader.verify_absence(vacant)
+        self.restoration_base = vacant
+        self.restoration_source_id = source.id
+        return source.security_sha256
+
     def _verify_deletion_file(self, file, path, attempt):
         """Verify the exact original's identity, contents, and security at either owned name."""
         _verify_open_file(file, path, self.base.file_identity, self.base.content_sha256)
@@ -595,6 +611,9 @@ class WindowsProjectWrite:
         if attempt.kind == "delete":
             self._publish_delete(attempt)
             return
+        if attempt.kind == "restore":
+            self._publish_restoration(attempt)
+            return
         if (attempt.kind != "edit" or attempt.base != self.base
                 or attempt.artifact_id != self.artifact_id or attempt.status != "pending"):
             raise ProjectProposalError("project_write_stage_changed")
@@ -612,7 +631,10 @@ class WindowsProjectWrite:
             _verify_open_file(self.original, self.parked, self.base.file_identity, self.base.content_sha256)
             self.api.rename(self.stage, self.target.name)
         except (OSError, ProjectReadError):
-            self.restore(self.original)
+            if attempt.security_sha256 is not None:
+                self.restore(self.original, security_sha256=attempt.security_sha256)
+            else:
+                self.restore(self.original)
             raise
         self.check_scope()
         self._verify_placed(attempt, self.stage)
@@ -660,6 +682,21 @@ class WindowsProjectWrite:
         except ProjectProposalError:
             raise ProjectWriteMetadataUnverified("original_metadata_unverified") from None
         self._verify_vacant_target()
+
+    def _publish_restoration(self, attempt):
+        """Move the reserved retained original into its verified name without replacement."""
+        if (attempt.base != self.restoration_base or attempt.artifact_id != self.artifact_id
+                or attempt.status != "pending" or attempt.undo_of is None
+                or attempt.undo_of != self.restoration_source_id):
+            raise ProjectProposalError("project_write_stage_changed")
+        self._verify_creation_file(self.original, self.parked, attempt)
+        self.reader.verify_absence(attempt.base)
+        self.restore(self.original)
+        try:
+            self._verify_creation_file(self.original, self.target, attempt)
+            self.check_scope()
+        except ProjectProposalError:
+            raise ProjectWriteMetadataUnverified("original_metadata_unverified") from None
 
     def _verify_vacant_target(self):
         """Check that the approved name is absent under the same parent and policy."""
@@ -815,26 +852,36 @@ class WindowsProjectWrite:
         if not attempt.matches_replacement_identity(current):
             raise ProjectTargetConflict("file_changed")
 
-    def restore(self, original):
+    def restore(self, original, *, security_sha256=None):
         """Restore a verified parked original only if the kernel finds the original name vacant."""
         if not isinstance(self.base, ProjectTargetRevision):
             raise ProjectProposalError("project_write_recovery_changed")
         self.check_scope()
         _verify_open_file(original, self.parked, self.base.file_identity, self.base.content_sha256)
+        if security_sha256 is not None and self._plain_security_digest(original) != security_sha256:
+            raise ProjectProposalError("project_write_metadata_unsupported")
         self.api.rename(original, self.target.name)
         expected = self.base.file_identity
         restored = _verify_open_file(original, self.target, None, self.base.content_sha256)
         if restored[:2] == expected[:2] and restored[3:] == expected[3:] and restored[2] != expected[2]:
             self.api.set_creation_time(original, expected[2])
         _verify_open_file(original, self.target, expected, self.base.content_sha256)
+        if security_sha256 is not None:
+            try:
+                if self._plain_security_digest(original) != security_sha256:
+                    raise ProjectProposalError("project_write_metadata_unsupported")
+            except ProjectProposalError:
+                raise ProjectWriteMetadataUnverified("original_metadata_unverified") from None
 
-    def open_parked(self):
+    def open_parked(self, *, security_sha256=None):
         """Hold and verify the journal's original before committing a restore decision."""
         if not isinstance(self.base, ProjectTargetRevision):
             raise ProjectProposalError("project_write_recovery_changed")
         self.pin_parent()
         original = self.files.enter_context(self.api.file(self.parent, self.parked.name, restore_times=True))
         _verify_open_file(original, self.parked, self.base.file_identity, self.base.content_sha256)
+        if security_sha256 is not None and self._plain_security_digest(original) != security_sha256:
+            raise ProjectProposalError("project_write_metadata_unsupported")
         return original
 
     def open_deleted_original(self, attempt):
