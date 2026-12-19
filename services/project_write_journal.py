@@ -471,9 +471,18 @@ class ProjectWriteJournal:
 
     def require_available(self, proposal: PreparedProjectProposal | PreparedProjectCreate | PreparedProjectDelete | PreparedProjectRename) -> tuple[str, str | None]:
         """Check both entry keys for unresolved reservations without acquiring a new write claim."""
+        destination = proposal.destination if isinstance(proposal, PreparedProjectRename) else None
+        return self.require_entries_available(proposal.base, destination)
+
+    def require_entries_available(
+        self, base: ProjectTargetRevision | ProjectVacantRevision, destination: ProjectVacantRevision | None = None,
+    ) -> tuple[str, str | None]:
+        """Check the same target reservations for model changes and locally reviewed inverse operations."""
         try:
-            target = _target_key(proposal.base)
-            destination_key = _validate_rename_scope(proposal.base, proposal.destination) if isinstance(proposal, PreparedProjectRename) else None
+            if destination is not None and not isinstance(base, ProjectTargetRevision):
+                raise ProjectProposalError("proposal_scope_changed")
+            target = _target_key(base)
+            destination_key = _validate_rename_scope(base, destination) if destination is not None else None
         except ProjectProposalError:
             raise
         except ValueError:

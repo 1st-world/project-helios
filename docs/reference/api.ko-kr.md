@@ -328,6 +328,12 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 같은 경로의 `POST`는 `action`과 `expected_revision`을 받습니다. `recheck`는 상태를 다시 검사해 판정을 기록합니다. `restore`는 보관한 원본을 검증하고 대상 이름이 비어 있을 때 복원합니다. `acknowledge`는 비공개 복구 파일이 없는 시도에서 검토 당시와 같은 파일인지 확인한 뒤 쓰기 제한을 해제합니다. 응답은 갱신된 `result`를 반환합니다. 대화에 해당하는 시도가 없으면 HTTP `404`, 검토 내용이 바뀌었거나 해당 동작을 할 수 없으면 HTTP `409`를 반환합니다. 두 메서드는 성공 응답과 해당 오류 응답에 `Cache-Control: no-store`를 적용합니다.
 
+### Workspace 되돌리기 검토
+
+`GET /api/conversations/{conversation_id}/work-runs/{run_id}/write-undo`는 저장된 쓰기 시도를 되돌리기 위한 읽기 전용 검토 자료를 준비합니다. 원래의 `segment_id`, `response_id`, `call_id`를 받습니다. 응답에는 불투명한 `revision`, 원래 쓰기 결과인 `source`, 되돌리기의 `operation`, `path`, `hunks`, `added_lines`, `removed_lines`가 포함됩니다. 이름 변경 검토에는 `destination`과 `byte_count`, 생성과 삭제 검토에는 `byte_count`와 `has_bom`도 포함됩니다. `restores_retained_original`이 참이면 생성 미리 보기는 삭제 시 보관한 정확한 원본과 메타데이터의 복원을 의미합니다.
+
+검토하려면 현재 파일과 경로, 요건을 충족하는 종결된 원래 쓰기 시도를 검증할 수 있어야 하고, 영향받는 경로에 미확정 쓰기 예약이 없어야 합니다. 편집에는 원래 봉인한 diff도 필요합니다. 삭제 원본은 폐기 요청이 기록되지 않은 상태여야 합니다. 대화에 해당하는 시도가 없으면 HTTP `404`, 과거 근거를 확인할 수 없거나 파일이 바뀌는 등 검토에 충돌이 있으면 HTTP `409`를 반환합니다. 성공 응답과 해당 오류 응답에는 `Cache-Control: no-store`를 적용합니다. 이 경로는 로컬 검증만 수행합니다. 추후 실행 계약에는 별도의 명시적 승인과 쓰기 예약이 필요합니다.
+
 ## 저장소 유지 보수 및 진단 API
 
 아래 엔드포인트에는 별도 명시가 없는 한 다음 공통 접근 제한과 삭제 규칙을 적용합니다.

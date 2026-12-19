@@ -328,6 +328,12 @@ Write recovery resolves an interrupted or unverified write attempt. It can verif
 
 `POST` to the same route with `action` and `expected_revision`. `recheck` inspects and records the outcome. `restore` requires a verified parked original and a vacant destination. `acknowledge` releases the restriction for an eligible attempt without private artifacts after verifying the same reviewed file. The response returns the updated `result`. A missing owned attempt returns HTTP `404`. A changed review or unavailable action returns HTTP `409`. Both methods use `Cache-Control: no-store` for successful responses and these conflicts.
 
+### Workspace undo review
+
+`GET /api/conversations/{conversation_id}/work-runs/{run_id}/write-undo` prepares a read-only inverse review for a saved write. It requires the original `segment_id`, `response_id`, and `call_id`. The response includes an opaque `revision`, the original `source` outcome, and the inverse `operation`, `path`, `hunks`, `added_lines`, and `removed_lines`. Rename reviews include `destination` and `byte_count`. Creation and deletion reviews include `byte_count` and `has_bom`. When `restores_retained_original` is true, the creation preview represents the exact retained deletion original and its metadata.
+
+The review requires verified current entries, an eligible settled source, and no unresolved write reservation on either affected name. Edit reviews also require the original sealed diff. A retained deletion must have no recorded discard request. A missing owned attempt returns HTTP `404`. Unavailable historical evidence, changed files, or other review conflicts return HTTP `409`. Successful reviews and these errors use `Cache-Control: no-store`. This route performs local verification only. A subsequent execution contract will require a separate explicit approval and write reservation.
+
 ## Storage maintenance and diagnostics API
 
 Access rules and shared removal behavior apply across these routes unless noted otherwise:
