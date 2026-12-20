@@ -32,6 +32,7 @@ _UNRESOLVED = "(status='pending' OR (status='needs_recovery' AND acknowledged_at
 _EVIDENCE_TARGET_KEY = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.target_key') END"
 _EVIDENCE_DESTINATION_KEY = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.destination_key') END"
 _EVIDENCE_UNDO_SOURCE = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.undo_of') END"
+_EVIDENCE_WORKSPACE_ROOT = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.base.workspace[0]') END"
 _ACKNOWLEDGED_TARGET_COLUMN = (
     "acknowledged_target_ref TEXT CHECK("
     "(acknowledged_at IS NULL AND acknowledged_target_ref IS NULL) OR "
@@ -525,6 +526,11 @@ class ProjectWriteJournal:
             f"ON work_project_writes(({_EVIDENCE_UNDO_SOURCE}))",
         )
         connection.execute(
+            "CREATE INDEX IF NOT EXISTS work_project_writes_retained_root "
+            f"ON work_project_writes(({_EVIDENCE_WORKSPACE_ROOT})) WHERE artifacts_cleaned_at IS NULL "
+            f"AND {_RETAINED_DELETION} AND ({_DELETION_EVIDENCE})",
+        )
+        connection.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS work_project_writes_pending_target "
             "ON work_project_writes(target_key) WHERE status='pending'",
         )
@@ -789,15 +795,47 @@ class ProjectWriteJournal:
         )
         return [identity for identity, run_id in rows if identity not in self._active_undos and not self._may_publish(run_id)]
 
+    def retained_deletion_ids(self, root: str, *, offset: int, limit: int) -> tuple[list[str], int | None]:
+        """Page candidate deletion receipts for a selected root without interpreting their evidence."""
+        rows = self.connection.execute(
+            f"SELECT id FROM work_project_writes WHERE artifacts_cleaned_at IS NULL AND {_RETAINED_DELETION} "
+            f"AND ({_DELETION_EVIDENCE}) AND {_EVIDENCE_WORKSPACE_ROOT}=? ORDER BY rowid DESC LIMIT ? OFFSET ?",
+            (root, limit + 1, offset),
+        ).fetchall()
+        return [identity for (identity,) in rows[:limit]], offset + limit if len(rows) > limit else None
+
+    def retained_deletion(self, attempt_id: str, root: str) -> ProjectWriteAttempt | None:
+        """Resolve an exact retained-delete receipt only within the selected root's recorded spelling."""
+        row = self.connection.execute(
+            f"SELECT id FROM work_project_writes WHERE id=? AND {_RETAINED_DELETION} "
+            f"AND ({_DELETION_EVIDENCE}) AND {_EVIDENCE_WORKSPACE_ROOT}=?",
+            (attempt_id, root),
+        ).fetchone()
+        return self.get(row[0]) if row is not None else None
+
+    def retained_original_state(self, attempt: ProjectWriteAttempt) -> str:
+        """Classify durable custody and block discard while an inverse might own the original."""
+        if (self.get(attempt.id) != attempt or not _retained_deletion(attempt)
+                or attempt.artifact_id is None):
+            raise ProjectProposalError("project_write_recovery_changed")
+        if attempt.artifacts_cleaned_at is not None:
+            return "discarded"
+        inverse = self.find_undo(attempt.id)
+        if inverse is not None and inverse.status == "applied":
+            return "restored"
+        if self.has_live_run(attempt) or (inverse is not None and self.has_live_run(inverse)):
+            return "busy"
+        if self._undo_blocks_source(attempt.id):
+            return "recovery_required"
+        return "discard_pending" if attempt.discard_requested_at is not None else "retained"
+
     def request_retained_discard(self, attempt: ProjectWriteAttempt) -> ProjectWriteAttempt:
         """Persist explicit discard before deleting any verified retained original."""
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             current = self.get(attempt.id)
-            if (current != attempt or current.kind != "delete" or self.has_live_run(current)
-                    or self._undo_blocks_source(current.id)
-                    or not (current.status == "applied" or
-                            (current.status == "needs_recovery" and current.acknowledged_at is not None))):
+            if (current != attempt
+                    or self.retained_original_state(current) not in {"retained", "discard_pending", "discarded"}):
                 raise ProjectProposalError("project_write_recovery_changed")
             if current.discard_requested_at is None:
                 self.connection.execute("UPDATE work_project_writes SET discard_requested_at=? WHERE id=?", (_utc(), current.id))

@@ -342,6 +342,22 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 대화에 해당하는 시도나 결과가 없으면 HTTP `404`, 과거 근거를 확인할 수 없거나 검토가 바뀌었거나 요청이 진행 중인 경우에는 HTTP `409`를 반환합니다. 저널 처리 결과를 확인할 수 없으면 `project_write_journal_unavailable` 코드와 HTTP `503`을 반환합니다. 연결이 끊기면 예약 전에는 결정을 취소하며, 예약 뒤에는 로컬 작업을 마무리해 결과를 조회할 수 있도록 합니다. 되돌리기 경로의 성공 응답과 해당 오류 응답에는 `Cache-Control: no-store`를 적용합니다. 되돌리기는 Provider를 호출하지 않습니다.
 
+### Workspace 보관 원본
+
+이 경로들은 `workspace_session_id`와 `workspace_revision`, 선택 매개변수 `conversation_id`로 명시적으로 선택한 Workspace를 확인합니다. 선택된 실제 루트에서 삭제 원본을 조회하며, 원래 대화나 실행이 삭제된 경우도 포함합니다. 저장한 루트의 절대 경로 철자와 식별 정보가 현재 선택과 일치해야 합니다.
+
+| 메서드 및 경로 | 용도 |
+| --- | --- |
+| `GET /api/workspace/retained-originals` | 선택한 Workspace의 보관 원본을 페이지별로 조회. |
+| `GET /api/workspace/retained-originals/{attempt_id}` | 정확한 원본과 가능한 동작을 검토. |
+| `POST /api/workspace/retained-originals/{attempt_id}` | `action: "discard"`와 표시된 `expected_revision`을 제출. |
+
+목록은 페이지의 `items`, `next_offset`, `unverifiable_records`를 반환합니다. `offset`(기본값 `0`)과 `limit`(기본값 `20`, 최댓값 `50`)을 받습니다. 후보 기록을 기준으로 페이지를 나누므로 복원 또는 폐기가 끝난 원본이나 현재 권한에 속하지 않는 항목을 제외하면 반환한 항목 수가 더 적을 수 있습니다. 손상된 기록은 경로를 노출하지 않고 개수를 집계합니다.
+
+각 검토에는 쓰기 기록의 `id`, 상대 경로 `path`, `state`, 검증된 논리적 크기 `size_bytes`(또는 `null`), `reason`, 가능한 `actions`, 불투명한 `revision`이 포함됩니다. 쓰기 및 폐기 상태의 시각, 원래 `write_status`와 되돌리기로 삭제된 파일의 `undo_of`도 제공합니다. `owner`는 저장된 대화와 실행이 모두 남아 있을 때 해당 식별 정보를 제공하며 없으면 `null`입니다. 검증된 원본은 `retained`, 명시적 폐기를 요청한 뒤에는 `discard_pending` 상태가 됩니다. `busy`, `recovery_required`, `unavailable`이면 동작이 제한됩니다. `restored` 또는 `discarded`로 확정된 원본은 정확한 ID로 조회할 수 있으며 보관 목록에서는 제외됩니다.
+
+폐기할 때 검토 근거를 다시 확인하고 원본을 제거하기 전에 명시적 요청을 기록합니다. 성공 응답은 갱신된 검토를 반환합니다. 정리 도중 중단되면 대기 중인 요청을 검토해 재시도할 수 있으며 검증한 원본이 이미 제거된 경우도 포함합니다. 현재 대상 파일을 보존합니다. 원본이 없거나 해당 Workspace에 속하지 않으면 HTTP `404`, 권한이 변경됐거나 해당 동작을 할 수 없으면 HTTP `409`, 저널 오류가 발생하면 `project_write_journal_unavailable` 코드와 HTTP `503`을 반환합니다. 성공 응답과 해당 오류 응답에는 `Cache-Control: no-store`를 적용합니다.
+
 ## 저장소 유지 보수 및 진단 API
 
 아래 엔드포인트에는 별도 명시가 없는 한 다음 공통 접근 제한과 삭제 규칙을 적용합니다.

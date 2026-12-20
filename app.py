@@ -6,8 +6,8 @@ import json
 import logging
 import mimetypes
 import sqlite3
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, contextmanager
 from copy import copy, deepcopy
 from dataclasses import asdict, replace
 from datetime import date
@@ -102,6 +102,9 @@ from services.project_write import (
 )
 from services.project_write_journal import ProjectWriteAttempt
 from services.project_undo import publish_project_undo, review_project_undo
+from services.project_retention import (
+    RetainedOriginalReview, discard_retained_original, list_retained_originals, review_retained_original,
+)
 from services.project_access import ProjectReadError
 from services.project_change_set import ProjectChangeSet, project_review_fields, verify_project_change_set
 from services.project_edit_tool import EDIT_PROJECT_FILES, pinned_edit_target
@@ -770,6 +773,15 @@ class ProjectWriteUndoRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    expected_revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class RetainedOriginalDecisionRequest(BaseModel):
+    """Approve an explicit action against a reviewed retained original."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["discard"]
     expected_revision: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
@@ -3040,6 +3052,132 @@ def chat_uses_workspace(payload: ChatRequest, tools: ResolvedWorkTools) -> bool:
         or payload.attachment_files or payload.workspace_structure is not None
         or any(source.source == "workspace" for source in payload.attachment_sources or [])
     )
+
+
+def retained_original_workspace(
+    conversation_id: str | None, workspace_session_id: str, workspace_revision: int,
+) -> WorkspaceService:
+    """Resolve only the explicitly selected current Workspace for retention management."""
+    workspace = resolve_workspace(conversation_id, workspace_session_id)
+    require_workspace_revision(workspace_revision, workspace_session_id, workspace)
+    require_selected_workspace(workspace)
+    return workspace
+
+
+def retained_original_payload(review: RetainedOriginalReview) -> dict:
+    """Include a navigable source owner only while its saved conversation and run exist."""
+    runtime = current_runtime()
+    source = review.attempt
+    owner = None
+    if runtime.conversation_manager.get(source.conversation_id) is not None:
+        try:
+            runtime.work_run_store.get(source.run_id, source.conversation_id)
+        except WorkContextUnavailableError:
+            pass
+        else:
+            owner = {"conversation_id": source.conversation_id, "run_id": source.run_id}
+    return {**review.public_result(), "owner": owner}
+
+
+@contextmanager
+def retained_original_errors() -> Iterator[dict[str, str]]:
+    """Use the same non-cacheable retention error contract for all review and decision paths."""
+    headers = {"Cache-Control": "no-store"}
+    try:
+        yield headers
+    except (ProjectProposalError, ProjectReadError, RecoveryError) as exc:
+        raise HTTPException(status_code=409, headers=headers, detail={
+            "code": exc.code, "message": "The retained original could not be reviewed or changed. Reload the review.",
+        }) from None
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, headers=headers, detail={
+            "code": "project_write_journal_unavailable", "message": "The retained original state could not be confirmed. Reload the review.",
+        }) from None
+    except HTTPException as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=headers) from None
+
+
+@router.get("/api/workspace/retained-originals")
+async def get_retained_originals(
+    request: Request, workspace_session_id: Annotated[str, Query(min_length=1)],
+    workspace_revision: Annotated[int, Query(ge=0)], conversation_id: str | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=50)] = 20,
+):
+    """List verified retained originals for the selected Workspace, including orphaned receipts."""
+    journal = current_runtime().work_run_store.write_journal
+
+    def workspace_for() -> WorkspaceService:
+        """Revalidate the caller's selected Workspace on every authority check."""
+        return retained_original_workspace(conversation_id, workspace_session_id, workspace_revision)
+
+    with retained_original_errors() as headers:
+        reviews, next_offset, unverifiable = await until_disconnect(
+            request, list_retained_originals, journal, workspace_for, project_protected_paths(),
+            offset=offset, limit=limit,
+        )
+        return JSONResponse({
+            "items": [retained_original_payload(review) for review in reviews],
+            "next_offset": next_offset, "unverifiable_records": unverifiable,
+        }, headers=headers)
+
+
+@router.get("/api/workspace/retained-originals/{attempt_id}")
+async def get_retained_original(
+    attempt_id: str, request: Request, workspace_session_id: Annotated[str, Query(min_length=1)],
+    workspace_revision: Annotated[int, Query(ge=0)], conversation_id: str | None = None,
+):
+    """Review an exact retained original without granting access from its historical owner."""
+    journal = current_runtime().work_run_store.write_journal
+
+    def workspace_for() -> WorkspaceService:
+        """Resolve the explicitly authorized current Workspace."""
+        return retained_original_workspace(conversation_id, workspace_session_id, workspace_revision)
+
+    with retained_original_errors() as headers:
+        review = await until_disconnect(
+            request, review_retained_original, journal, attempt_id, workspace_for, project_protected_paths(),
+        )
+        if review is None:
+            raise HTTPException(status_code=404, detail="Retained original not found.")
+        return JSONResponse(retained_original_payload(review), headers=headers)
+
+
+@router.post("/api/workspace/retained-originals/{attempt_id}")
+async def decide_retained_original(
+    attempt_id: str, payload: RetainedOriginalDecisionRequest, request: Request,
+    workspace_session_id: Annotated[str, Query(min_length=1)], workspace_revision: Annotated[int, Query(ge=0)],
+    conversation_id: str | None = None,
+):
+    """Discard the exact reviewed original using the selected Workspace and durable cleanup request."""
+    runtime = current_runtime()
+    journal = runtime.work_run_store.write_journal
+
+    def workspace_for() -> WorkspaceService:
+        """Resolve the same live Workspace, including a browser draft without a conversation."""
+        return retained_original_workspace(conversation_id, workspace_session_id, workspace_revision)
+
+    async def apply() -> RetainedOriginalReview | None:
+        """Serialize discard with inverse publication and recovery while holding local authority."""
+        async with runtime.project_write_recovery_lock:
+            workspace = workspace_for()
+            require_workspace_idle(workspace)
+            owner = runtime.conversation_workspaces.owner(workspace)
+            with ExitStack() as leases:
+                if owner is None:
+                    leases.callback(claim_workspace(workspace))
+                else:
+                    operation = runtime.context_recovery.begin(owner)
+                    leases.callback(operation.close)
+                    operation.release_workspace = claim_workspace(workspace)
+                return await discard_retained_original(
+                    journal, attempt_id, payload.expected_revision, workspace_for, project_protected_paths(),
+                )
+
+    with retained_original_errors() as headers:
+        review = await until_disconnect(request, apply)
+        if review is None:
+            raise HTTPException(status_code=404, detail="Retained original not found.")
+        return JSONResponse(retained_original_payload(review), headers=headers)
 
 
 @router.get("/api/workspace")

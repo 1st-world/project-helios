@@ -789,15 +789,19 @@ class WindowsProjectWrite:
             return "needs_recovery", "parked_original_unverified"
         return "applied", "restoration_verified"
 
-    def verify_deleted_original(self, attempt) -> bool:
-        """Verify a retained deletion original or confirm its name is absent."""
+    def retained_original_size(self, attempt) -> int | None:
+        """Measure the verified retained original under the already pinned parent."""
         try:
             file = self.api.file(self.parent, self.parked.name)
         except FileNotFoundError:
-            return False
+            return None
         with file:
             self._verify_deletion_file(file, self.parked, attempt)
-        return True
+            return os.fstat(file.fileno()).st_size
+
+    def verify_deleted_original(self, attempt) -> bool:
+        """Verify a retained deletion original or confirm its name is absent."""
+        return self.retained_original_size(attempt) is not None
 
     def inspect_deletion(self, attempt) -> tuple[str, str]:
         """Reconcile the original's custody and the approved name without writing either."""

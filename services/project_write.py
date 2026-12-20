@@ -353,8 +353,6 @@ async def cleanup_project_write_artifacts(
     discard = attempt.kind == "delete" and attempt.discard_requested_at is not None
     if not discard and not (attempt.status == "unchanged" or (attempt.status == "applied" and attempt.kind != "delete")):
         return attempt
-    if discard and journal.has_live_run(attempt):
-        return attempt
 
     def clean(snapshot: WorkspaceService) -> bool:
         """Remove exact artifacts using handles with the current Workspace authority."""
@@ -365,6 +363,8 @@ async def cleanup_project_write_artifacts(
         current = journal.get(attempt.id)
         if current != attempt:
             return current
+        if discard and journal.retained_original_state(attempt) != "discard_pending":
+            return attempt
         with _checked_workspace_snapshot(workspace_for) as snapshot:
             removed = await run_local(clean, snapshot)
         if removed:
