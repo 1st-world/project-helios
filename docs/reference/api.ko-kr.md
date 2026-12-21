@@ -284,7 +284,7 @@ SSE의 `start`와 `done`은 `run_id`, `work_progress`는 단계와 도구 호출
 
 검토 자료를 보존한 파일 변경 단계는 `edit_review_available: true`를 반환합니다. 해당 단계의 근거 조회 응답은 저장된 경로, 시각, 결정, 리비전, 줄 수와 diff를 담은 `edit_review`를 포함합니다. 추가 동작에는 [승인 대기 중인 검토](#승인-대기-중인-파일-변경-검토)와 같은 동작별 필드를 포함합니다. 검토 자료는 결정한 정확한 호출에 연결되며 현재 파일이나 등록된 도구 정의가 바뀌어도 조회할 수 있습니다. 범위 기반 권한의 과거 검토는 저장된 권한, 원래 요청과 체크섬을 기록한 검토 자료를 검증합니다. 실행을 이어갈 때는 실행 가능한 도구 계약도 검증합니다. 근거 조회 응답에는 `Cache-Control: no-store`를 적용합니다.
 
-내부에서 준비한 변경 묶음은 개별 활동 단계와 저장된 `edit_review`에 `approval_group`을 제공합니다. 이 객체는 `approval_revision`, 1부터 시작하는 `member_index`, `member_count`, `decision`(`approve`, `deny`, 미결정 시 `null`)을 포함합니다. 결정 없이 종료되어도 `decision`은 `null`입니다. 활동 조회는 해당 동작에 실행권이 부여되었는지 나타내는 `started`도 포함합니다. 실제 쓰기 결과는 확인할 수 있는 경우 별도의 `write_result`에 기록합니다. 각 동작은 고유한 `call_id`를 유지하며 하나의 변경안 리비전과 검토 체크섬을 공유합니다. 변경 묶음을 일부 적용한 뒤 일시 중지하면 같은 응답의 남은 호출은 도구 오류 및 활동 결과에 `skipped_after_group_pause`를 기록합니다.
+내부에서 준비한 변경 묶음은 개별 활동 단계와 저장된 `edit_review`에 `approval_group`을 제공합니다. 이 객체는 `approval_revision`, 1부터 시작하는 `member_index`, `member_count`, `decision`(`approve`, `deny`, `reassess`, 미결정 시 `null`)을 포함합니다. 결정 없이 종료되어도 `decision`은 `null`입니다. 활동 조회는 해당 동작에 실행권이 부여되었는지 나타내는 `started`도 포함합니다. 실제 쓰기 결과는 확인할 수 있는 경우 별도의 `write_result`에 기록합니다. 각 동작은 고유한 `call_id`를 유지하며 하나의 변경안 리비전과 검토 체크섬을 공유합니다. 변경 묶음을 일부 적용한 뒤 일시 중지하면 같은 응답의 남은 호출은 도구 오류 및 활동 결과에 `skipped_after_group_pause`를 기록합니다.
 
 ### Explore project 도구
 
@@ -317,6 +317,10 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 소유 대화에서 실행을 찾을 수 없거나 대기 중인 파일 변경이 없으면 HTTP `404`를 반환합니다. HTTP `409`는 오래된 리비전(`approval_conflict`), 바뀐 대화나 Workspace 바인딩(`approval_context_changed`), 호출 또는 검토 자료의 불일치(`approval_action_changed`), 검토 자료 누락 또는 손상(`proposal_revision_changed`, `proposal_data_unavailable`)을 나타냅니다.
 
 대기 중인 개별 파일 변경 또는 변경 묶음을 결정하려면 [승인 요청](#읽기-승인) 필드와 `expected_proposal_revision`을 `POST /api/work-runs/{run_id}/approval`에 보냅니다. 오래되었거나 이미 처리된 결정은 `approval_conflict`를 반환합니다. 승인하면 쓰기 전에 정확한 기준 리비전과 검토 자료를 확인합니다. 입력으로 직접 선택한 Workspace 파일은 같은 실행의 변경 대상이 될 수 없습니다(`project_write_selected_input`). 이름 변경에서는 원본과 새 경로 모두 이 규칙을 따릅니다. 사전 검사에 실패하면 HTTP `409`를 반환하고 승인 대기 상태를 유지합니다. 승인한 대상의 처리 중인 예약(`project_write_target_busy`) 또는 미확정 복구로 인한 쓰기 제한(`project_write_recovery_required`)도 이에 해당합니다. 스트림은 첫 배치 전에 저널 예약 및 묶음을 다시 검사합니다. 거절하면 검토한 동작마다 거절 결과를 기록하고 같은 응답의 이후 미검토 호출을 건너뜁니다.
+
+첫 쓰기 시도 전에는 같은 리비전 쌍과 `decision: "reassess"`로 범위 기반 변경안을 다시 검토하도록 요청할 수 있습니다. 읽기 승인에는 사용할 수 없습니다. 저장된 Workspace 목록 지문과 차이가 없으면 HTTP `409`(`approval_not_stale`), 갱신한 입력이 한도를 넘으면 HTTP `413`(`resume_refresh_input_blocked`)을 반환합니다. 사전 검사 실패 시 검토는 대기 상태로 남습니다.
+
+요청을 수락하면 `start` 이벤트에 `workspace_refreshed: true`를 포함합니다. 기존 변경안과 같은 응답의 남은 호출은 실행하지 않고 `superseded`로 기록합니다. 재검토는 추가 Provider 호출과 비용을 발생시킬 수 있습니다. 새 변경안은 별도로 승인해야 합니다.
 
 개별 동작의 쓰기 결과를 기록하면 승인 후 스트림은 `phase: "tool_completed"`와 `write_result`를 담은 `work_progress`를 보냅니다. 파일 변경 결과를 확인하면 같은 실행 구간에서 작업을 이어갈 수 있습니다. 묶음 내 동작을 적용할 수 없거나 복구가 필요하거나 동시 변경으로 검증할 수 없으면 후속 동작과 다음 Provider 호출 전에 스트림을 중단합니다. 앞서 검증된 쓰기 결과는 [활동 조회 API](#저장된-활동과-근거)에 남습니다. 묶음 동작 사이에 일시 중지하면 남은 묶음 승인을 폐기하며 재개한 모델은 기록된 결과로 남은 작업을 다시 판단할 수 있습니다.
 

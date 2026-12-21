@@ -116,7 +116,10 @@ from services.project_exploration import (
 from services.project_overview import (
     build_project_overview, describe_project_policy, validate_project_policy,
 )
-from services.project_proposal import PreparedProjectProposal, ProjectProposalError, project_operation_kind, proposal_freshness, verify_project_edit
+from services.project_proposal import (
+    PreparedProjectProposal, PreparedProjectRename, ProjectProposalError,
+    project_operation_kind, proposal_freshness, verify_project_edit,
+)
 from services.project_reader import ProjectReadLimits
 from services.project_tools import PROJECT_CHANGE_FUNCTIONS, PROJECT_EDIT_FUNCTION
 from services.profile_service import (
@@ -756,8 +759,15 @@ class WorkRunApprovalRequest(WorkRunControlRequest):
     expected_conversation_version: int = Field(ge=0, strict=True)
     expected_approval_revision: int = Field(gt=0, strict=True)
     expected_proposal_revision: int | None = Field(default=None, gt=0, lt=2 ** 63, strict=True)
-    decision: Literal["approve", "deny"]
+    decision: Literal["approve", "deny", "reassess"]
     report_input_context: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def require_change_for_reassessment(self):
+        """Keep reassessment separate from read approval and denial."""
+        if self.decision == "reassess" and self.expected_proposal_revision is None:
+            raise ValueError("Reassessment requires the pending change review revision.")
+        return self
 
 
 class ProjectWriteRecoveryRequest(BaseModel):
@@ -1555,12 +1565,9 @@ def require_resume_authority(run: dict, conversation, workspace, saved: dict | N
     return saved
 
 
-def require_resume_local_inputs(
-    workspace: WorkspaceService, saved: dict, observations: list[dict], *, allow_refresh: bool = False,
-) -> WorkspaceCheckpoint | WorkspaceRefresh:
-    """Verify input originals and prepare a refresh only before a continuation is claimed."""
+def require_fixed_workspace_inputs(workspace: WorkspaceService, saved: dict, protected: list[Path]) -> None:
+    """Verify fixed selections and uploaded originals independently of refreshable observations."""
     runtime = current_runtime()
-    protected = project_protected_paths()
     try:
         selected = selected_files_fingerprint(
             workspace, saved.get("selected_files", []),
@@ -1576,6 +1583,14 @@ def require_resume_local_inputs(
         source["attachment_id"] for source in saved.get("attachment_sources", [])
         if source.get("source") == "upload"
     ])
+
+
+def require_resume_local_inputs(
+    workspace: WorkspaceService, saved: dict, observations: list[dict], *, allow_refresh: bool = False,
+) -> WorkspaceCheckpoint | WorkspaceRefresh:
+    """Verify input originals and prepare a refresh only before a continuation is claimed."""
+    protected = project_protected_paths()
+    require_fixed_workspace_inputs(workspace, saved, protected)
     try:
         return require_workspace_evidence(workspace, protected, saved, observations)
     except WorkspaceEvidenceStale:
@@ -1587,6 +1602,23 @@ def require_resume_local_inputs(
         if not allow_refresh:
             raise
     return prepare_workspace_refresh(workspace, protected, saved, observations)
+
+
+def prepare_review_reassessment(
+    workspace: WorkspaceService, saved: dict, observations: list[dict], *, strict_reads: bool,
+) -> WorkspaceRefresh:
+    """Rebuild a changed Workspace input without carrying read approvals across segments."""
+    protected = project_protected_paths()
+    require_fixed_workspace_inputs(workspace, saved, protected)
+    if not saved.get("workspace_authority") or not saved.get("workspace_fingerprint"):
+        raise ContextChangedError("The saved Workspace cannot be reassessed.")
+    # Even replaying old scopes would disclose new file contents under the previous read approval.
+    refresh = prepare_workspace_refresh(workspace, protected, saved, [] if strict_reads else observations)
+    if refresh.checkpoint.matches_manifest(saved["workspace_fingerprint"]):
+        raise HTTPException(status_code=409, detail={
+            "code": "approval_not_stale", "message": "No Workspace change was detected. The review is still pending.",
+        })
+    return refresh
 
 
 def resume_observations(store: WorkRunStore, run_id: str, saved: dict) -> list[dict]:
@@ -1761,6 +1793,7 @@ async def continue_work_run(
     operation = None
     approval = payload if isinstance(payload, WorkRunApprovalRequest) else None
     change_approval = approval is not None and approval.expected_proposal_revision is not None
+    reassess = approval is not None and approval.decision == "reassess"
     approved_changes = []
     group_changes = None
     approved_read = None
@@ -1828,10 +1861,32 @@ async def continue_work_run(
         operation.release_attachments = runtime.attachment_store.claim(upload_ids)
 
         observations = resume_observations(store, run_id, active_saved)
-        preparation = await until_disconnect(
-            request, run_local, require_resume_local_inputs, workspace, active_saved, observations,
-            allow_refresh=not (strict_reads or change_approval),
-        )
+        if reassess:
+            if active_saved.get("workspace_write_boundaries"):
+                raise WorkspaceEvidenceChanged(
+                    "Workspace evidence changed after an applied file change. Prepare a new request.",
+                    issue="workspace_changed_after_write",
+                )
+            try:
+                superseded = store.reassessment_reviews(run)
+            except ProjectProposalError as exc:
+                raise HTTPException(status_code=409, detail={
+                    "code": exc.code, "message": "This review cannot be reassessed. Reload the run.",
+                }) from None
+            preparation = await until_disconnect(
+                request, run_local, prepare_review_reassessment, workspace, active_saved, observations,
+                strict_reads=strict_reads,
+            )
+            # Identify abandoned operations without replaying their bodies, edits, or stale references.
+            preparation = replace(preparation, superseded_changes=tuple({
+                "operation": project_operation_kind(item.proposal), "path": item.proposal.base.path,
+                **({"destination": item.proposal.destination.path} if isinstance(item.proposal, PreparedProjectRename) else {}),
+            } for item in superseded.reviews))
+        else:
+            preparation = await until_disconnect(
+                request, run_local, require_resume_local_inputs, workspace, active_saved, observations,
+                allow_refresh=not (strict_reads or change_approval),
+            )
         refresh = preparation if isinstance(preparation, WorkspaceRefresh) else None
         verified_workspace = refresh.checkpoint if refresh else preparation
         require_resume_authority(run, conversation, workspace, saved)
@@ -1928,7 +1983,11 @@ async def continue_work_run(
         if switching or refresh:
             try:
                 check_exploration_limits(store, run_id, runtime.call_usage_store, limits)
-                material, handoff_inputs, refresh_context = portable_resume_inputs(store, run, active_saved, refresh)
+                if reassess:
+                    material = store.workspace_base_context(run_id, active_saved.get("workspace_refresh_position", 0))
+                    handoff_inputs, refresh_context = refreshed_workspace_inputs(material, active_saved, refresh)
+                else:
+                    material, handoff_inputs, refresh_context = portable_resume_inputs(store, run, active_saved, refresh)
             except (WorkContextUnavailableError, ExplorationError) as exc:
                 raise HTTPException(status_code=409, detail={
                     "code": getattr(exc, "code", "resume_evidence_changed" if refresh else "handoff_input_unavailable"),
@@ -1949,7 +2008,8 @@ async def continue_work_run(
             if assessment["blocked"]:
                 raise HTTPException(status_code=413, detail={
                     "code": "resume_refresh_input_blocked" if refresh else "handoff_input_blocked",
-                    "message": "The continuation exceeds the selected model's input budget. The paused work is retained.",
+                    "message": ("The reassessment exceeds the model's input budget. The review is still pending."
+                                if reassess else "The continuation exceeds the selected model's input budget. The paused work is retained."),
                     "assessment": assessment,
                 })
         request_ai = runtime.ai_service.with_output_limit(policy.max_output_tokens).with_profile(profile)
@@ -2025,7 +2085,10 @@ async def continue_work_run(
                 if approval is None:
                     check_resume_selection(store.get(run_id, conversation.id))
                 try:
-                    if approval is not None:
+                    if reassess:
+                        check_exploration_limits(store, run_id, runtime.call_usage_store, limits)
+                        claimed_run = store.claim_review_reassessment(run, resume_context=active_saved)
+                    elif approval is not None:
                         if group_changes is not None and store.get(run_id, conversation.id) != run:
                             raise ValueError("The preflighted change group changed before approval.")
                         if approved_read is not None or approved_changes:

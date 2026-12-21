@@ -364,11 +364,14 @@ class WorkRunStore:
 
     def current_segment(self, run_id: str) -> dict:
         """Read the claimed model policy without expanding its private prepared input."""
-        run = self.get(run_id)
+        return self._read_current_segment(self.get(run_id))
+
+    def _read_current_segment(self, run: dict) -> dict:
+        """Read a validated run's segment without triggering lazy expiry inside a transaction."""
         segment_id = self._segment_id(run)
         raw = self.connection.execute(
             "SELECT data FROM work_execution_segments WHERE run_id=? AND id=?",
-            (run_id, segment_id),
+            (run["id"], segment_id),
         ).fetchone()[0]
         return json.loads(raw)
 
@@ -1145,41 +1148,53 @@ class WorkRunStore:
                         (run_id, expected_segment, retire_pending),
                     ).fetchone()):
                 raise WorkContextUnavailableError("The active Workspace boundary changed before refresh.")
-            source = self.current_segment(run_id)
-            segment_id = str(uuid4())
-            position = self.connection.execute(
-                "SELECT COALESCE(MAX(position), -1)+1 FROM work_execution_segments WHERE run_id=?", (run_id,),
-            ).fetchone()[0]
-            now = _now()
-            segment = {
-                "id": segment_id, "position": position, "kind": "refresh", "version": 1,
-                "state": "committed", "started_at": now, "committed_at": now,
-                "source_segment_id": expected_segment, "automatic": True,
-                **{key: source[key] for key in ("profile", "context_policy", "memory_policy")},
-            }
-            refreshed = {**run, "status": "preparing", "execution_segment_id": segment_id,
-                         "execution_revision": expected_revision + 1}
-            changed = self.connection.execute(
-                "UPDATE work_runs SET status='preparing', data=? WHERE id=? AND status=? "
-                "AND json_extract(data, '$.execution_segment_id')=? "
-                "AND json_extract(data, '$.execution_revision')=?",
-                (_json(refreshed), run_id, run["status"], expected_segment, expected_revision),
-            ).rowcount
-            if not changed:
-                raise WorkContextUnavailableError("The active Workspace boundary was already changed.")
-            if retire_pending:
-                self.connection.execute(
-                    "UPDATE tool_steps SET status='superseded' WHERE run_id=? AND segment_id=? AND status='pending'",
-                    (run_id, expected_segment),
-                )
+            return self._commit_refresh(run, resume_context, retire_pending=retire_pending)
+
+    def _commit_refresh(self, run: dict, resume_context: dict, *, retire_pending: bool) -> dict:
+        """Replace a validated active or waiting segment inside its claim transaction."""
+        run_id = run["id"]
+        expected_segment = self._segment_id(run)
+        expected_revision = run["execution_revision"]
+        automatic = run["status"] != "waiting_approval"
+        source = self._read_current_segment(run)
+        segment_id = str(uuid4())
+        position = self.connection.execute(
+            "SELECT COALESCE(MAX(position), -1)+1 FROM work_execution_segments WHERE run_id=?", (run_id,),
+        ).fetchone()[0]
+        now = _now()
+        segment = {
+            "id": segment_id, "position": position, "kind": "refresh", "version": 1,
+            "state": "committed", "started_at": now, "committed_at": now,
+            "source_segment_id": expected_segment, "automatic": automatic,
+            **{key: source[key] for key in ("profile", "context_policy", "memory_policy")},
+        }
+        refreshed = {**run, "status": "preparing", "execution_segment_id": segment_id,
+                     "execution_revision": expected_revision + 1}
+        if not automatic:
+            refreshed.pop("pending_approval")
+            refreshed.pop("approval_expires_at")
+            refreshed.update(active_started_at=now, work_control_id=str(uuid4()))
+        changed = self.connection.execute(
+            "UPDATE work_runs SET status='preparing', data=? WHERE id=? AND status=? "
+            "AND json_extract(data, '$.execution_segment_id')=? "
+            "AND json_extract(data, '$.execution_revision')=?",
+            (_json(refreshed), run_id, run["status"], expected_segment, expected_revision),
+        ).rowcount
+        if not changed:
+            raise WorkContextUnavailableError("The active Workspace boundary was already changed.")
+        if retire_pending:
             self.connection.execute(
-                "INSERT INTO work_execution_segments VALUES (?, ?, ?, ?)",
-                (run_id, segment_id, position, _json(segment)),
+                "UPDATE tool_steps SET status='superseded' WHERE run_id=? AND segment_id=? AND status='pending'",
+                (run_id, expected_segment),
             )
-            self.connection.execute(
-                "INSERT INTO work_segment_contexts VALUES (?, ?, ?)",
-                (run_id, segment_id, _json({**resume_context, "workspace_refresh_position": position})),
-            )
+        self.connection.execute(
+            "INSERT INTO work_execution_segments VALUES (?, ?, ?, ?)",
+            (run_id, segment_id, position, _json(segment)),
+        )
+        self.connection.execute(
+            "INSERT INTO work_segment_contexts VALUES (?, ?, ?)",
+            (run_id, segment_id, _json({**resume_context, "workspace_refresh_position": position})),
+        )
         return refreshed
 
     def _restore_handoff(self, run: dict, *, reason: str, status: str) -> bool:
@@ -1378,6 +1393,59 @@ class WorkRunStore:
         self._notify_pause_changed()
         return self.get(run_id)
 
+    def _verified_change_reviews(self, run: dict, call: dict, group_calls: tuple[dict, ...]) -> ProjectGroupReview:
+        """Bind one or more pending calls to their exact reviewed operations."""
+        approval = run["pending_approval"]
+        review = approval["change_review"]
+        if group_calls:
+            group = self._project_group_review(run, review["revision"], group_calls)
+            if not self._pending_group_matches(run["id"], approval, group):
+                raise ProjectProposalError("proposal_revision_changed")
+            return group
+        candidate = self._project_action_review(run, review["revision"], call=call)
+        if candidate.identity != review or candidate.intent.fingerprint(call) != approval["fingerprint"]:
+            raise ProjectProposalError("proposal_revision_changed")
+        return ProjectGroupReview((call,), (candidate,))
+
+    def reassessment_reviews(self, run: dict) -> ProjectGroupReview:
+        """Require an intact, unstarted review before the run's first write attempt."""
+        approval = run.get("pending_approval")
+        if (not self.approval_matches(run) or "change_review" not in approval or run.get("pending_handoff")
+                or not workspace_edit_granted(run["snapshot"])
+                or self.connection.execute("SELECT 1 FROM work_project_writes WHERE run_id=? LIMIT 1", (run["id"],)).fetchone()
+                or self.connection.execute(
+                    "SELECT 1 FROM tool_steps WHERE run_id=? AND status='in_progress' LIMIT 1", (run["id"],),
+                ).fetchone()):
+            raise ProjectProposalError("approval_context_changed")
+        batch = self._pending_tools_for_run(run)
+        if (not batch or batch[0]["call_id"] != approval["call_id"]
+                or any(call["response_id"] != approval["response_id"] or call.get("started") for call in batch)):
+            raise ProjectProposalError("approval_action_changed")
+        calls = self._pending_group_calls(run, batch) if "members" in approval else ()
+        group = self._verified_change_reviews(run, batch[0], calls)
+        for review in group.reviews:
+            self.write_journal.require_available(review.proposal)
+        return group
+
+    def claim_review_reassessment(self, expected_run: dict, *, resume_context: dict) -> dict:
+        """Retire the reviewed batch and start a fresh segment without authorizing a write."""
+        run_id = expected_run["id"]
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            run, _ = self._read_run(run_id, expected_run["conversation_id"])
+            if run != expected_run or self._dormant_expired(run, datetime.now(timezone.utc)):
+                raise ValueError("The pending review changed or expired.")
+            group = self.reassessment_reviews(run)
+            approval = run["pending_approval"]
+            recorded = {**approval, "decision": "reassess", "decided_at": _now()}
+            for call, review, member in zip(group.calls, group.reviews, approval.get("members", [{}])):
+                fields = self._review_step_fields(run_id, {**recorded, **member}, review)
+                self._write_approval_step(run_id, approval["segment_id"], call, "superseded", fields)
+            refreshed = self._commit_refresh(run, resume_context, retire_pending=True)
+        self._active_segments[run_id] = monotonic()
+        self._notify_pause_changed()
+        return refreshed
+
     def decide_tool_approval(
         self, run_id: str, conversation_id: str, *, expected_revision: int,
         decision: Literal["approve", "deny"], current_intent: WorkActionIntent | None = None,
@@ -1423,16 +1491,11 @@ class WorkRunStore:
                 saved_group = None
                 if review is not None and (decision == "approve" or call["name"] in PROJECT_CHANGE_FUNCTIONS):
                     try:
+                        group = self._verified_change_reviews(run, call, group_calls)
                         if group_calls:
-                            group = self._project_group_review(run, review["revision"], group_calls)
-                            if not self._pending_group_matches(run["id"], approval, group):
-                                raise ProjectProposalError("proposal_revision_changed")
                             saved_group = group
                         else:
-                            candidate = self._project_action_review(run, review["revision"], call=call)
-                            if candidate.identity != review or candidate.intent.fingerprint(call) != approval["fingerprint"]:
-                                raise ProjectProposalError("proposal_revision_changed")
-                            saved_review = candidate
+                            saved_review = group.reviews[0]
                     except ProjectProposalError:
                         if decision == "approve":
                             raise
@@ -1618,7 +1681,7 @@ class WorkRunStore:
         members = WorkRunStore._approval_group_members(approval)
         if members is None or type(approval.get("revision")) is not int or approval["revision"] < 1:
             return None
-        if approval.get("decision") not in (None, "approve", "deny"):
+        if approval.get("decision") not in (None, "approve", "deny", "reassess"):
             return None
         index = next(index for index, member in enumerate(members, start=1) if member["call_id"] == approval["call_id"])
         return {"approval_revision": approval["revision"], "member_index": index, "member_count": len(members),
@@ -3146,7 +3209,8 @@ class WorkRunStore:
             if (data["call_id"] != call_id
                     or (approval["segment_id"], approval["response_id"], approval["call_id"]) != (segment_id, response_id, call_id)
                     or ("members" in approval and group is None)
-                    or approval["decision"] not in ({"approve", "deny", None} if group is not None else {"approve", "deny"})
+                    or (approval["decision"] not in {"approve", "deny", "reassess"}
+                        and not (group is not None and approval["decision"] is None))
                     or set(content) != fields
                     or len(_json(content).encode("utf-8")) > MAX_PROPOSAL_RECORD_BYTES
                     or WorkRunStore._edit_review_checksum(run["id"], approval, content) != saved["sha256"]):

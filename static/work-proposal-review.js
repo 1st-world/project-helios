@@ -118,7 +118,7 @@ function renderProposal(review) {
 
   const status = node('section', null, 'status-callout');
   const [label, tone, message] = review.status === 'recorded'
-    ? [review.decision === 'deny' ? 'Edit denied' : 'Edit approved', 'neutral',
+    ? [{ approve: 'Edit approved', deny: 'Edit denied', reassess: 'Edit superseded' }[review.decision], 'neutral',
       'This diff shows the changes reviewed at the time. Work process shows the recorded outcome.']
     : Object.hasOwn(states, review.status) ? states[review.status] : states.unavailable;
   status.dataset.tone = tone === 'success' ? 'neutral' : tone;
@@ -203,7 +203,7 @@ export function createWorkProposalReview() {
       if (active?.controller !== controller || (!deferOpen && !dialog.open)) return;
       if (review?.run_id !== runId || typeof review.path !== 'string'
         || (!resultQuery && review.revision !== revision)
-        || (resultQuery && (review.status !== 'recorded' || !['approve', 'deny'].includes(review.decision)))
+        || (resultQuery && (review.status !== 'recorded' || !['approve', 'deny', 'reassess'].includes(review.decision)))
         || (pending && (review.approval_revision !== approvalRevision || review.status !== 'waiting_approval'))
         || ![review.added_lines, review.removed_lines].every(value => Number.isSafeInteger(value) && value >= 0)) {
         throw new Error(failure);

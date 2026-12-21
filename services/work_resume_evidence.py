@@ -92,6 +92,7 @@ class WorkspaceRefresh:
     observations: list[dict]
     overview_changed: bool = False
     changed_pages: frozenset[int] = frozenset()
+    superseded_changes: tuple[dict, ...] = ()
 
     def message(self) -> dict:
         """Present current evidence and explicit coverage as provider-neutral data."""
@@ -104,13 +105,17 @@ class WorkspaceRefresh:
                 **({"page_changed": True} if index in self.changed_pages else {}),
             })
         change = "The root overview changed." if self.overview_changed else "Workspace evidence changed."
+        data = results
+        if self.superseded_changes:
+            change += " Pending changes and remaining calls were not executed. Recheck targets before proposing changes for new approval."
+            data = {"unexecuted_changes": self.superseded_changes, "current_observations": results}
         return {
             "role": "user",
             "content": (
                 f"Refreshed Workspace observations (JSON data). {change} "
                 "Reassess the original request against current results. Preserve external changes. "
                 "Old cursors and edit references expired. Recheck missing or partial results as needed.\n"
-                + json.dumps(results, ensure_ascii=False, separators=(",", ":"))
+                + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
             ),
         }
 
