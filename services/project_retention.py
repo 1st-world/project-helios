@@ -10,9 +10,9 @@ import anyio
 
 from services.conversation_workspaces import ConversationWorkspaces
 from services.local_work import run_local
-from services.project_access import ProjectAccess, ProjectReadError, directory_identity
+from services.project_access import ProjectReadError
 from services.project_proposal import ProjectProposalError
-from services.project_target import ProjectTargetConflict, ProjectTargetReader
+from services.project_target import ProjectTargetConflict, ProjectTargetReader, selected_workspace_identity
 from services.project_undo import ProjectUndoReview, publish_project_undo, review_project_undo
 from services.project_write import _checked_workspace_snapshot, cleanup_project_write_artifacts, recheck_project_write
 from services.project_write_journal import ProjectWriteAttempt, ProjectWriteJournal
@@ -60,22 +60,6 @@ class RetainedOriginalReview:
         }
 
 
-def _scope_identity(workspace: WorkspaceService, protected: list[Path]) -> tuple:
-    """Require an exact selected physical root without consulting stored paths outside it."""
-    root = workspace.root
-    if root is None:
-        raise ProjectTargetConflict("workspace_changed")
-    try:
-        access = ProjectAccess(root, protected, options=workspace.read_options)
-        if str(access.root) != str(root):
-            raise ProjectTargetConflict("workspace_changed")
-        identity = directory_identity(root)
-        access.check_root()
-        return identity
-    except OSError:
-        raise ProjectTargetConflict("workspace_changed") from None
-
-
 def _inspect_original(
     attempt: ProjectWriteAttempt, workspace: WorkspaceService, protected: list[Path], durable_state: str,
 ) -> RetainedOriginalReview:
@@ -90,6 +74,10 @@ def _inspect_original(
             raise ProjectTargetConflict("workspace_changed")
         reader = ProjectTargetReader(workspace, attempt.base.path, protected)
         with WindowsProjectWrite(reader, attempt.base, attempt.artifact_id) as writer:
+            if durable_state == "original_missing":
+                if writer.recovery_original_stamp() is None:
+                    return RetainedOriginalReview(attempt, binding, durable_state, size_bytes=0)
+                return RetainedOriginalReview(attempt, binding, "unavailable", reason="parked_original_unverified")
             writer.pin_parent()
             size = writer.retained_original_size(attempt)
             writer.check_scope()
@@ -129,7 +117,7 @@ async def list_retained_originals(
 ) -> tuple[list[RetainedOriginalReview], int | None, int]:
     """Page retained originals by selected physical root, including those whose owner was removed."""
     with _checked_workspace_snapshot(workspace_for) as workspace:
-        root_identity = await run_local(_scope_identity, workspace, protected)
+        root_identity = await run_local(selected_workspace_identity, workspace, protected)
         identities, next_offset = journal.retained_deletion_ids(
             str(workspace.root), offset=offset, limit=limit, include_resolved=include_resolved,
         )
@@ -148,9 +136,9 @@ async def list_retained_originals(
                     raise
                 unverifiable_records += 1
                 continue
-            if review is not None and (include_resolved or review.state not in {"discarded", "restored"}):
+            if review is not None and (include_resolved or review.state not in {"discarded", "restored", "original_missing"}):
                 results.append(review)
-        if await run_local(_scope_identity, workspace, protected) != root_identity:
+        if await run_local(selected_workspace_identity, workspace, protected) != root_identity:
             raise ProjectTargetConflict("workspace_changed")
     return results, next_offset, unverifiable_records
 
@@ -161,7 +149,7 @@ async def review_retained_original(
 ) -> RetainedOriginalReview | None:
     """Review the exact retained original with a fresh selected Workspace binding."""
     with _checked_workspace_snapshot(workspace_for) as workspace:
-        root_identity = await run_local(_scope_identity, workspace, protected)
+        root_identity = await run_local(selected_workspace_identity, workspace, protected)
         attempt = journal.retained_deletion(attempt_id, str(workspace.root))
         if attempt is None:
             return None
@@ -180,7 +168,7 @@ async def review_retained_original(
                     and review.restoration.status in {"pending", "needs_recovery"}
                     and attempt.base.matches_saved_scope(workspace.root, workspace.read_options)):
                 review = replace(review, actions=("recheck",))
-            elif review.state in {"restored", "discarded"} and owner_removed is not None and owner_removed(attempt):
+            elif review.state in {"restored", "discarded", "original_missing"} and owner_removed is not None and owner_removed(attempt):
                 family = journal.resolved_family(attempt)
                 if family:
                     review = replace(review, actions=("forget",), resolved_family=family)
@@ -188,7 +176,7 @@ async def review_retained_original(
             if ((review.state != "unavailable" and state != review.state)
                     or journal.find_undo(attempt.id) != review.restoration):
                 raise ProjectProposalError("project_retained_original_review_changed")
-        if await run_local(_scope_identity, workspace, protected) != root_identity:
+        if await run_local(selected_workspace_identity, workspace, protected) != root_identity:
             raise ProjectTargetConflict("workspace_changed")
     return review
 

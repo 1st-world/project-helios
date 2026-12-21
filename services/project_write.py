@@ -6,7 +6,7 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from copy import copy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
@@ -21,8 +21,8 @@ from services.project_change_set import ProjectChangeSet, verify_project_change_
 from services.project_edit_tool import require_native_change_eligible
 from services.project_overview import build_project_overview
 from services.project_proposal import PreparedProjectCreate, PreparedProjectDelete, PreparedProjectOperation, PreparedProjectProposal, PreparedProjectRename, ProjectProposalError, verify_project_edit
-from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision
-from services.project_write_journal import ProjectWriteAttempt, ProjectWriteJournal, inspect_project_write
+from services.project_target import ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision, selected_workspace_identity
+from services.project_write_journal import ProjectRecoveryAcceptance, ProjectWriteAttempt, ProjectWriteJournal, inspect_project_write
 from services.project_write_windows import ProjectWriteMetadataUnverified, WindowsProjectRename, WindowsProjectWrite
 from services.work_resume import WorkspaceCheckpoint, _entry_signature, workspace_checkpoint
 from services.work_resume_evidence import WorkspaceEvidenceChanged, WorkspaceEvidenceStale
@@ -384,6 +384,8 @@ class ProjectWriteRecoveryReview:
     target: ProjectTargetRevision | None = field(default=None, repr=False)
     target_bytes: int | None = None
     observed_reason: str | None = None
+    acceptance: ProjectRecoveryAcceptance | None = field(default=None, repr=False)
+    resolved_family: tuple[str, ...] = field(default=(), repr=False)
 
     def public_result(self) -> dict:
         """Expose actions and the review revision without revealing private file identities."""
@@ -391,7 +393,34 @@ class ProjectWriteRecoveryReview:
             "result": self.attempt.public_undo_result() if self.attempt.undo_of is not None else self.attempt.public_result(),
             "actions": list(self.actions), "revision": self.revision,
             "current_file_bytes": self.target_bytes, "observed_reason": self.observed_reason,
+            "entries": [entry.public_result() for entry in self.acceptance.entries] if self.acceptance else [],
+            "original_custody": self.acceptance.custody if self.acceptance else None,
         }
+
+
+def _recovery_acceptance(
+    attempt: ProjectWriteAttempt, workspace: WorkspaceService, protected: list[Path],
+) -> ProjectRecoveryAcceptance:
+    """Verify all affected names and private custody under the same saved Workspace authority."""
+    if not attempt.base.matches_saved_scope(workspace.root, workspace.read_options):
+        raise ProjectTargetConflict("workspace_changed")
+    if attempt.kind not in {"rename", "restore"}:
+        raise ProjectProposalError("project_write_recovery_required")
+    bases = (attempt.base, attempt.destination) if attempt.kind == "rename" else (attempt.base,)
+
+    def observe() -> ProjectRecoveryAcceptance:
+        """Capture both ends of a rename or the approved entry and private name of a restoration."""
+        entries = tuple(ProjectTargetReader(workspace, base.path, protected).recovery_entry(base) for base in bases)
+        if attempt.kind == "rename":
+            return ProjectRecoveryAcceptance(entries)
+        with _write_from_evidence(workspace, attempt, protected) as writer:
+            stamp = writer.recovery_original_stamp()
+        return ProjectRecoveryAcceptance(entries, "missing" if stamp is None else "present", stamp)
+
+    observed = observe()
+    if observe() != observed:
+        raise ProjectTargetConflict("file_changed")
+    return observed
 
 
 async def review_project_write_recovery(
@@ -405,13 +434,23 @@ async def review_project_write_recovery(
     target = None
     target_bytes = None
     observed_reason = None
+    acceptance = None
     if attempt.status in {"pending", "needs_recovery"} and attempt.acknowledged_at is None and not journal.has_live_run(attempt):
         actions.append("recheck")
         if attempt.status == "needs_recovery" and binding is not None and binding.root == attempt.base.workspace[0]:
             with _checked_workspace_snapshot(workspace_for) as snapshot:
-                if attempt.kind == "rename":
+                if attempt.kind in {"rename", "restore"}:
                     observed = await run_local(inspect_project_write, attempt, snapshot, protected)
                     observed_reason = observed[1]
+                    if observed[0] == "needs_recovery":
+                        try:
+                            candidate = await run_local(_recovery_acceptance, attempt, snapshot, protected)
+                            journal.require_recovery_acceptance(attempt, candidate)
+                        except (OSError, ProjectReadError, ProjectProposalError):
+                            pass
+                        else:
+                            acceptance = candidate
+                            actions.append("acknowledge")
                 elif attempt.artifact_id is not None:
                     observed = await run_local(inspect_project_write, attempt, snapshot, protected)
                     observed_reason = observed[1]
@@ -454,12 +493,58 @@ async def review_project_write_recovery(
         raise ProjectProposalError("project_write_recovery_changed")
     revision = sha256(json.dumps(
         [asdict(attempt), binding.model_dump() if binding else None, actions, observed_reason,
-         target.reference if target else None],
+         target.reference if target else None, acceptance.reference if acceptance else None],
         ensure_ascii=False, sort_keys=True,
     ).encode("utf-8")).hexdigest()
     return ProjectWriteRecoveryReview(
         attempt, tuple(actions), revision, target=target, target_bytes=target_bytes, observed_reason=observed_reason,
+        acceptance=acceptance,
     )
+
+
+async def list_workspace_write_recoveries(
+    journal: ProjectWriteJournal, workspace_for: Callable[[], WorkspaceService | None], protected: list[Path],
+    *, offset: int, limit: int, include_resolved: bool = False,
+) -> tuple[list[ProjectWriteAttempt], int | None, int]:
+    """Discover interrupted writes solely within the currently selected physical Workspace."""
+    with _checked_workspace_snapshot(workspace_for) as workspace:
+        identity = await run_local(selected_workspace_identity, workspace, protected)
+        ids, next_offset = journal.workspace_recovery_ids(str(workspace.root), offset=offset, limit=limit, include_resolved=include_resolved)
+        attempts = []
+        unverifiable = 0
+        for attempt_id in ids:
+            try:
+                attempt = journal.get(attempt_id)
+            except ProjectProposalError:
+                unverifiable += 1
+                continue
+            if (attempt.base.workspace[0] == str(workspace.root) and attempt.base.workspace[5] == identity
+                    and not journal.has_live_run(attempt)):
+                attempts.append(attempt)
+        if await run_local(selected_workspace_identity, workspace, protected) != identity:
+            raise ProjectTargetConflict("workspace_changed")
+    return attempts, next_offset, unverifiable
+
+
+async def review_workspace_write_recovery(
+    journal: ProjectWriteJournal, attempt_id: str, workspace_for: Callable[[], WorkspaceService | None], protected: list[Path],
+    *, owner_removed: Callable[[ProjectWriteAttempt], bool] | None = None,
+) -> ProjectWriteRecoveryReview | None:
+    """Review the exact receipt using the selected Workspace instead of a historical owner."""
+    with _checked_workspace_snapshot(workspace_for) as workspace:
+        identity = await run_local(selected_workspace_identity, workspace, protected)
+        attempt = journal.workspace_attempt(attempt_id, str(workspace.root))
+        if attempt is None or attempt.base.workspace[0] != str(workspace.root) or attempt.base.workspace[5] != identity:
+            return None
+        review = await review_project_write_recovery(journal, attempt, workspace_for, protected)
+        if not review.actions and owner_removed is not None and owner_removed(attempt):
+            family = journal.resolved_family(attempt, allow_retained=False)
+            if family:
+                revision = sha256(json.dumps([review.revision, family]).encode("utf-8")).hexdigest()
+                review = replace(review, actions=("forget",), revision=revision, resolved_family=family)
+        if await run_local(selected_workspace_identity, workspace, protected) != identity:
+            raise ProjectTargetConflict("workspace_changed")
+    return review
 
 
 async def restore_interrupted_project_write(
@@ -545,6 +630,39 @@ async def recheck_project_write(
     except _WorkspaceBindingConflict as exc:
         outcome, reason = "needs_recovery", exc.recovery_reason
     return journal.settle(attempt, outcome, reason, recovery=True)
+
+
+async def decide_project_write_recovery(
+    journal: ProjectWriteJournal, review: ProjectWriteRecoveryReview, action: str, expected_revision: str,
+    workspace_for: Callable[[], WorkspaceService | None], protected: list[Path],
+) -> ProjectWriteAttempt:
+    """Apply a freshly reviewed recovery decision through the shared journal and authority checks."""
+    if review.revision != expected_revision or action not in review.actions:
+        raise ProjectProposalError("project_write_recovery_changed")
+    attempt = review.attempt
+    if action == "restore":
+        return await restore_interrupted_project_write(journal, attempt, workspace_for, protected)
+    if action == "acknowledge":
+        try:
+            if review.acceptance is not None:
+                journal.require_recovery_acceptance(attempt, review.acceptance)
+                with _checked_workspace_snapshot(workspace_for) as snapshot:
+                    observed = await run_local(inspect_project_write, attempt, snapshot, protected)
+                    if observed[0] != "needs_recovery" or observed[1] != review.observed_reason:
+                        raise ProjectProposalError("project_write_recovery_changed")
+                    verified = await run_local(_recovery_acceptance, attempt, snapshot, protected)
+                if verified != review.acceptance:
+                    raise ProjectProposalError("project_write_recovery_changed")
+                return journal.accept_recovery(attempt, verified)
+            if review.target is None:
+                raise ProjectProposalError("project_write_recovery_changed")
+            return await acknowledge_project_write_recovery(journal, attempt, review.target, workspace_for, protected)
+        except OSError:
+            raise ProjectProposalError("project_write_recovery_changed") from None
+    if action != "recheck":
+        raise ProjectProposalError("project_write_recovery_changed")
+    result = await recheck_project_write(journal, attempt, workspace_for, protected)
+    return await cleanup_project_write_artifacts(journal, result, workspace_for, protected)
 
 
 async def reconcile_interrupted_project_writes(

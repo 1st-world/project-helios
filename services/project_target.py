@@ -67,6 +67,22 @@ def file_identity(info: os.stat_result) -> tuple:
             info.st_mode, info.st_nlink, getattr(info, "st_file_attributes", 0))
 
 
+def selected_workspace_identity(workspace: WorkspaceService, protected: list[Path]) -> tuple:
+    """Require the selected physical root before disclosing historical Workspace entries."""
+    root = workspace.root
+    if root is None:
+        raise ProjectTargetConflict("workspace_changed")
+    try:
+        access = ProjectAccess(root, protected, options=workspace.read_options)
+        if str(access.root) != str(root):
+            raise ProjectTargetConflict("workspace_changed")
+        identity = directory_identity(root)
+        access.check_root()
+        return identity
+    except OSError:
+        raise ProjectTargetConflict("workspace_changed") from None
+
+
 def _line_endings(data: bytes) -> str:
     """Classify physical line endings without normalizing the source bytes."""
     crlf = data.count(b"\r\n")
@@ -123,6 +139,25 @@ class ProjectVacantRevision:
         return sha256(json.dumps((
             "project-vacant-v1", self.path, self.workspace, self.parents, self.policy,
         ), ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class ProjectRecoveryEntry:
+    """Record the current authorized directory entry for a decision that never writes files."""
+
+    path: str
+    workspace: tuple = field(repr=False)
+    parents: tuple = field(repr=False)
+    policy: tuple = field(repr=False)
+    kind: str
+    stamp: tuple | None = field(default=None, repr=False)
+    content_sha256: str | None = field(default=None, repr=False)
+
+    def public_result(self) -> dict:
+        """Describe the observed entry and whether its bytes were verified."""
+        return {"path": self.path, "kind": self.kind,
+                "size_bytes": self.stamp[1][2] if self.kind == "file" else None,
+                "content_verified": self.content_sha256 is not None}
 
 
 def same_persistent_project_entry(
@@ -304,6 +339,41 @@ class ProjectTargetReader:
             raise ProjectTargetConflict("path_changed")
         if current.policy != expected.policy:
             raise ProjectTargetConflict("access_changed")
+
+    def recovery_entry(self, expected: ProjectTargetRevision | ProjectVacantRevision) -> ProjectRecoveryEntry:
+        """Review a vacant name, ordinary file, or directory without traversing or changing it."""
+        parent = self.check_recovery_parent(expected)
+        access = self._access()
+        try:
+            path = access.resolve(self.approved_path)
+        except FileNotFoundError:
+            vacant = self.capture_absence()
+            if not same_persistent_project_entry(vacant, expected):
+                raise ProjectTargetConflict("path_changed")
+            return ProjectRecoveryEntry(vacant.path, vacant.workspace, vacant.parents, vacant.policy, "vacant")
+        if str(path.parent) != str(parent) or path.name.casefold() != PurePosixPath(expected.path).name.casefold():
+            raise ProjectTargetConflict("path_changed")
+        info = path.lstat()
+        if is_link(info) or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise ProjectTargetConflict("path_changed")
+        kind = "file" if stat.S_ISREG(info.st_mode) else "directory"
+        stamp = (file_identity(info), signature(info))
+        digest = None
+        if kind == "file" and info.st_size <= MAX_TARGET_BYTES:
+            with access.open_file(path) as source:
+                content = read_bounded(source, MAX_TARGET_BYTES)
+                self._check_open_file(path, source, info, expected.parents, access=self._access())
+                if len(content) != info.st_size:
+                    raise ProjectTargetConflict("file_changed")
+                digest = sha256(content).hexdigest()
+        self.check_recovery_parent(expected)
+        if str(self._access().resolve(self.approved_path)) != str(path):
+            raise ProjectTargetConflict("path_changed")
+        current = path.lstat()
+        if (file_identity(current), signature(current)) != stamp:
+            raise ProjectTargetConflict("file_changed")
+        return ProjectRecoveryEntry(path.relative_to(self.root).as_posix(), (*self.binding, self.root_identity),
+                                    expected.parents, expected.policy, kind, stamp, digest)
 
     def inspect_parked_original(self, expected: ProjectTargetRevision, artifact_id: str) -> tuple[bool, bool]:
         """Verify the private original and report observed absence of the approved target."""

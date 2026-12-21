@@ -803,6 +803,24 @@ class WindowsProjectWrite:
         """Verify a retained deletion original or confirm its name is absent."""
         return self.retained_original_size(attempt) is not None
 
+    def recovery_original_stamp(self) -> tuple | None:
+        """Observe the private name without opening or changing an unverified artifact."""
+        self.pin_parent()
+
+        def observe() -> tuple | None:
+            """Distinguish an absent artifact from an observable but potentially damaged entry."""
+            try:
+                info = self.parked.lstat()
+            except FileNotFoundError:
+                return None
+            return file_identity(info), signature(info)
+
+        before = observe()
+        self.check_scope()
+        if observe() != before:
+            raise ProjectTargetConflict("file_changed")
+        return before
+
     def inspect_deletion(self, attempt) -> tuple[str, str]:
         """Reconcile the original's custody and the approved name without writing either."""
         self.pin_parent()

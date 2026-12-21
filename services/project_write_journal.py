@@ -20,7 +20,8 @@ from services.project_access import PROJECT_WRITE_ARTIFACT_ID, ProjectReadError
 from services.project_change_set import read_project_target_revision, read_project_vacant_revision
 from services.project_proposal import PreparedProjectCreate, PreparedProjectDelete, PreparedProjectProposal, PreparedProjectRename, ProjectProposalError, require_change_target
 from services.project_target import (
-    ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision, ProjectVacantRevision, same_persistent_project_entry,
+    ProjectRecoveryEntry, ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision, ProjectVacantRevision,
+    same_persistent_project_entry,
 )
 from services.project_tools import RESULT_CONTRACT_VERSION
 from services.project_write_windows import ProjectWriteMetadataUnverified, SUPPORTED_FILE_ATTRIBUTES, WindowsProjectRename, WindowsProjectWrite
@@ -62,7 +63,17 @@ _JOURNAL_SCHEMA_PREFIX = (
     f"acknowledged_at TEXT, {_ACKNOWLEDGED_TARGET_COLUMN}, {_DISCARD_COLUMN}, {_CLEANUP_COLUMN}, {_DESTINATION_COLUMN}, "
 )
 PRE_UNDO_JOURNAL_SCHEMA = _JOURNAL_SCHEMA_PREFIX + "UNIQUE(run_id, response_id, call_id, execution_revision));"
-JOURNAL_SCHEMA = _JOURNAL_SCHEMA_PREFIX + "undo_of TEXT CHECK(undo_of IS NULL OR (length(undo_of)>0 AND undo_of!=id)));"
+_UNDO_COLUMN = "undo_of TEXT CHECK(undo_of IS NULL OR (length(undo_of)>0 AND undo_of!=id))"
+_CUSTODY_COLUMN = (
+    "acknowledged_custody TEXT CHECK(acknowledged_custody IS NULL OR "
+    "(acknowledged_at IS NOT NULL AND acknowledged_custody IN ('missing', 'present')))"
+)
+_ACCEPTANCE_COLUMN = (
+    "acknowledged_observation_ref TEXT CHECK(acknowledged_observation_ref IS NULL OR "
+    "(acknowledged_at IS NOT NULL AND length(acknowledged_observation_ref)=64 "
+    "AND acknowledged_observation_ref NOT GLOB '*[^0-9a-f]*'))"
+)
+JOURNAL_SCHEMA = _JOURNAL_SCHEMA_PREFIX + f"{_UNDO_COLUMN}, {_CUSTODY_COLUMN}, {_ACCEPTANCE_COLUMN});"
 _BINDING_FIELDS = ("id", "conversation_id", "run_id", "segment_id", "response_id", "call_id",
                    "execution_revision", "target_key")
 _BINDING_SIZE = len(_BINDING_FIELDS)
@@ -73,7 +84,8 @@ PRE_CLEANUP_JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, evidence, evidence_sha2
 PRE_DISCARD_JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, evidence, evidence_sha256"
 PRE_RENAME_JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, discard_requested_at, evidence, evidence_sha256"
 PRE_UNDO_JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, discard_requested_at, destination_key, evidence, evidence_sha256"
-JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, discard_requested_at, destination_key, undo_of, evidence, evidence_sha256"
+PRE_ACCEPTANCE_JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, discard_requested_at, destination_key, undo_of, evidence, evidence_sha256"
+JOURNAL_COLUMNS = f"{_ACKNOWLEDGED_COLUMNS}, artifacts_cleaned_at, discard_requested_at, destination_key, undo_of, acknowledged_custody, acknowledged_observation_ref, evidence, evidence_sha256"
 WriteOutcome = Literal["applied", "unchanged", "conflicted", "needs_recovery"]
 _WRITE_OUTCOMES = get_args(WriteOutcome)
 _LEGACY_EVIDENCE_FIELDS = {
@@ -86,7 +98,7 @@ _CREATE_EVIDENCE_FIELDS = _PARKED_EVIDENCE_FIELDS | {"kind", "security_sha256"}
 _DELETE_EVIDENCE_FIELDS = _CREATE_EVIDENCE_FIELDS - {"result_sha256", "replacement_identity"}
 _RENAME_EVIDENCE_FIELDS = (_DELETE_EVIDENCE_FIELDS - {"artifact_id"}) | {"destination", "destination_key"}
 _INVERSE_KINDS = {"edit": "edit", "create": "delete", "delete": "restore", "rename": "rename"}
-_BLOCKING_INVERSE = "status IN ('pending', 'applied', 'needs_recovery')"
+_BLOCKING_INVERSE = "(status IN ('pending', 'applied') OR (status='needs_recovery' AND (acknowledged_at IS NULL OR acknowledged_custody IS NOT 'present')))"
 _RECOVERY_SCOPE_CONFLICTS = {"workspace_changed", "path_changed", "access_changed"}
 _PUBLIC_WRITE_REASONS = _RECOVERY_SCOPE_CONFLICTS | {
     "workspace_unavailable", "write_interrupted", "target_unverified", "target_differs", "base_verified",
@@ -110,7 +122,7 @@ def _directory_entry_key(parent: tuple | list, name: str) -> str:
     )
 
 
-def _target_key(base: ProjectTargetRevision | ProjectVacantRevision) -> str:
+def _target_key(base: ProjectTargetRevision | ProjectVacantRevision | ProjectRecoveryEntry) -> str:
     """Keep the lock key separate from the exact approved file spelling."""
     if not isinstance(base.path, str) or not isinstance(base.parents, tuple) or not base.parents:
         raise ValueError("Invalid write journal target path or parent.")
@@ -133,6 +145,11 @@ def _timestamp(value: object) -> bool:
 def _digest(value: object) -> bool:
     """Recognize a lowercase SHA-256 digest."""
     return isinstance(value, str) and len(value) == 64 and set(value) <= set("0123456789abcdef")
+
+
+def _acceptance_ref(attempt_id: str, custody: str | None, observation_ref: str) -> str:
+    """Bind the accepted observation and custody disposition to the exact journal row."""
+    return sha256(json.dumps([attempt_id, custody, observation_ref], separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def _encode_evidence(evidence: dict) -> tuple[str, str]:
@@ -237,6 +254,8 @@ class ProjectWriteAttempt:
     kind: Literal["edit", "create", "delete", "rename", "restore"] = "edit"
     destination: ProjectVacantRevision | None = field(default=None, repr=False)
     undo_of: str | None = field(default=None, repr=False)
+    acknowledged_custody: str | None = None
+    acknowledged_observation_ref: str | None = field(default=None, repr=False)
 
     @property
     def affected_paths(self) -> tuple[str, ...]:
@@ -253,6 +272,7 @@ class ProjectWriteAttempt:
             "checked_at": self.checked_at,
             "reason": self.reason if self.reason in _PUBLIC_WRITE_REASONS else None,
             "recovery_required": self.status == "needs_recovery" and self.acknowledged_at is None,
+            **({"acknowledged_custody": self.acknowledged_custody} if self.acknowledged_custody is not None else {}),
             **({"operation": self.kind} if self.kind != "edit" else {}),
             **({"destination": self.destination.path} if self.destination is not None else {}),
             **({"undo_of": self.undo_of, "operation": self.kind} if self.undo_of is not None else {}),
@@ -295,11 +315,13 @@ class ProjectWriteAttempt:
                 and identity[2] in creation_times and identity[3:] == staged[3:])
 
     @classmethod
-    def from_row(cls, row: tuple) -> "ProjectWriteAttempt":
+    def from_row(cls, row: tuple, *, legacy_acceptance: bool = False) -> "ProjectWriteAttempt":
         """Reconstruct one durable attempt or fail closed on damaged evidence."""
         try:
+            if legacy_acceptance:
+                row = (*row[:-2], None, None, *row[-2:])
             binding = dict(zip(_BINDING_FIELDS, row[:_BINDING_SIZE], strict=True))
-            status, created, checked, reason, acknowledged, acknowledged_ref, cleaned, discard, destination_key, undo_of, raw, checksum = row[_BINDING_SIZE:]
+            status, created, checked, reason, acknowledged, acknowledged_ref, cleaned, discard, destination_key, undo_of, custody, observation_ref, raw, checksum = row[_BINDING_SIZE:]
             evidence = _decode_evidence(raw, checksum)
             revision = binding["execution_revision"]
             kind = evidence.get("kind", "edit")
@@ -328,7 +350,12 @@ class ProjectWriteAttempt:
                                                 or not reason.strip()))
                     or (acknowledged is None and acknowledged_ref is not None)
                     or (acknowledged is not None and (status != "needs_recovery" or not _timestamp(acknowledged)
-                                                    or not _digest(acknowledged_ref) or kind in {"rename", "restore"}))
+                                                    or not _digest(acknowledged_ref)))
+                    or (custody is not None and (kind != "restore" or acknowledged is None or custody not in {"present", "missing"}))
+                    or (kind == "restore" and acknowledged is not None and custody is None)
+                    or (observation_ref is not None and (acknowledged is None or kind not in {"rename", "restore"}
+                        or not _digest(observation_ref) or acknowledged_ref != _acceptance_ref(binding["id"], custody, observation_ref)))
+                    or (kind in {"rename", "restore"} and acknowledged is not None and observation_ref is None)
                     or (kind != "rename" and destination_key is not None)
                     or (discard is not None and (not retained_deletion or not _timestamp(discard)))
                     or (cleaned is not None and (kind == "restore" or "artifact_id" not in evidence or not _timestamp(cleaned)
@@ -371,10 +398,25 @@ class ProjectWriteAttempt:
                 raise ValueError
             if kind == "edit" and undo_of is not None:
                 require_change_target(base.path, b"")
-            return cls(*row[:-3], evidence["approval_revision"], evidence["review_revision"], evidence["review_sha256"],
-                       base, result, identity, evidence.get("artifact_id"), evidence.get("security_sha256"), kind, destination, undo_of)
+            return cls(*row[:-5], evidence["approval_revision"], evidence["review_revision"], evidence["review_sha256"],
+                       base, result, identity, evidence.get("artifact_id"), evidence.get("security_sha256"), kind, destination, undo_of,
+                       custody, observation_ref)
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError, OverflowError):
             raise ProjectProposalError("project_write_journal_unavailable") from None
+
+
+@dataclass(frozen=True)
+class ProjectRecoveryAcceptance:
+    """Bind acceptance of both rename entries or restoration custody to a reviewed observation."""
+
+    entries: tuple[ProjectRecoveryEntry, ...] = field(repr=False)
+    custody: str | None = None
+    private_stamp: tuple | None = field(default=None, repr=False)
+
+    @property
+    def reference(self) -> str:
+        """Seal the current scoped observations without persisting any file contents."""
+        return sha256(json.dumps(asdict(self), sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def require_undo_source_eligibility(attempt: ProjectWriteAttempt) -> None:
@@ -430,10 +472,11 @@ def _validate_undo_pair(source: ProjectWriteAttempt, inverse: ProjectWriteAttemp
 class ProjectWriteJournal:
     """Use the owning work database for atomic claims and durable recovery evidence."""
 
-    def __init__(self, connection: sqlite3.Connection, may_publish: Callable[[str], bool]) -> None:
+    def __init__(self, connection: sqlite3.Connection, may_publish: Callable[[str], bool], *, legacy_acceptance: bool = False) -> None:
         """Share the run store transaction for approval and write reservation."""
         self.connection = connection
         self._may_publish = may_publish
+        self._legacy_acceptance = legacy_acceptance
         self._active_undos: set[str] = set()
 
     @staticmethod
@@ -459,7 +502,8 @@ class ProjectWriteJournal:
                 target = _target_key(read_project_target_revision(evidence["base"]))
                 binding["target_key"] = target
                 upgraded = _encode_evidence({**evidence, **binding})
-                ProjectWriteAttempt.from_row((*binding.values(), *row[_BINDING_SIZE:-2], None, None, None, *upgraded))
+                ProjectWriteAttempt.from_row((*binding.values(), *row[_BINDING_SIZE:-2], None, None, None, *upgraded),
+                                             legacy_acceptance=True)
                 raw, checksum = upgraded
             except (ValueError, TypeError, RecursionError):
                 # Preserve damaged evidence and fall back to the old reservation if needed.
@@ -509,6 +553,16 @@ class ProjectWriteJournal:
         connection.execute("DROP TABLE work_project_writes_before_undo")
 
     @staticmethod
+    def add_recovery_acceptance(connection: sqlite3.Connection) -> None:
+        """Expand acknowledgement custody without rewriting sealed write evidence."""
+        columns = {column[1] for column in connection.execute("PRAGMA table_info(work_project_writes)")}
+        if "acknowledged_custody" not in columns:
+            connection.execute(f"ALTER TABLE work_project_writes ADD COLUMN {_CUSTODY_COLUMN}")
+        if "acknowledged_observation_ref" not in columns:
+            connection.execute(f"ALTER TABLE work_project_writes ADD COLUMN {_ACCEPTANCE_COLUMN}")
+        connection.execute("DROP INDEX IF EXISTS work_project_writes_blocking_undo")
+
+    @staticmethod
     def ensure_indexes(connection: sqlite3.Connection) -> None:
         """Protect new claims and retain any number of legacy recovery records per target."""
         connection.execute(
@@ -523,6 +577,10 @@ class ProjectWriteJournal:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS work_project_writes_evidence_undo_source "
             f"ON work_project_writes(({_EVIDENCE_UNDO_SOURCE}))",
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS work_project_writes_workspace_root "
+            f"ON work_project_writes(({_EVIDENCE_WORKSPACE_ROOT}))",
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS work_project_writes_retained_root "
@@ -569,12 +627,13 @@ class ProjectWriteJournal:
 
     def _read_record(self, attempt_id: str) -> ProjectWriteAttempt:
         """Decode the row without following any inverse link."""
+        columns = PRE_ACCEPTANCE_JOURNAL_COLUMNS if self._legacy_acceptance else JOURNAL_COLUMNS
         row = self.connection.execute(
-            f"SELECT {JOURNAL_COLUMNS} FROM work_project_writes WHERE id=?", (attempt_id,),
+            f"SELECT {columns} FROM work_project_writes WHERE id=?", (attempt_id,),
         ).fetchone()
         if row is None:
             raise ProjectProposalError("project_write_journal_unavailable")
-        return ProjectWriteAttempt.from_row(row)
+        return ProjectWriteAttempt.from_row(row, legacy_acceptance=self._legacy_acceptance)
 
     def previous(
         self, run_id: str, conversation_id: str, response_id: str, call_id: str, execution_revision: int,
@@ -830,6 +889,22 @@ class ProjectWriteJournal:
         ).fetchone()
         return self.get(row[0]) if row is not None else None
 
+    def workspace_recovery_ids(self, root: str, *, offset: int, limit: int, include_resolved: bool = False) -> tuple[list[str], int | None]:
+        """Page unresolved recovery receipts within the selected root, independently of their owners."""
+        unresolved = "" if include_resolved else f"{_UNRESOLVED} AND "
+        rows = self.connection.execute(
+            f"SELECT id FROM work_project_writes WHERE {unresolved}{_EVIDENCE_WORKSPACE_ROOT}=? "
+            "ORDER BY rowid DESC LIMIT ? OFFSET ?", (root, limit + 1, offset),
+        ).fetchall()
+        return [identity for (identity,) in rows[:limit]], offset + limit if len(rows) > limit else None
+
+    def workspace_attempt(self, attempt_id: str, root: str) -> ProjectWriteAttempt | None:
+        """Resolve an exact scoped receipt, including a completed recovery decision."""
+        row = self.connection.execute(
+            f"SELECT id FROM work_project_writes WHERE id=? AND {_EVIDENCE_WORKSPACE_ROOT}=?", (attempt_id, root),
+        ).fetchone()
+        return self.get(attempt_id) if row is not None else None
+
     def retained_original_state(self, attempt: ProjectWriteAttempt) -> str:
         """Classify durable custody and block discard while an inverse might own the original."""
         if (self.get(attempt.id) != attempt or not _retained_deletion(attempt)
@@ -840,6 +915,8 @@ class ProjectWriteJournal:
         inverse = self.find_undo(attempt.id)
         if inverse is not None and inverse.status == "applied":
             return "restored"
+        if inverse is not None and inverse.acknowledged_custody == "missing":
+            return "original_missing"
         if self.has_live_run(attempt) or (inverse is not None and self.has_live_run(inverse)):
             return "busy"
         if self._undo_blocks_source(attempt.id):
@@ -874,7 +951,7 @@ class ProjectWriteJournal:
                 return self.get(current.id)
             return current
 
-    def resolved_family(self, attempt: ProjectWriteAttempt) -> tuple[str, ...]:
+    def resolved_family(self, attempt: ProjectWriteAttempt, *, allow_retained: bool = True) -> tuple[str, ...]:
         """Find a completely settled, verified family with no outstanding artifact obligations."""
         if self.get(attempt.id) != attempt:
             raise ProjectProposalError("project_write_recovery_changed")
@@ -887,7 +964,10 @@ class ProjectWriteJournal:
             """Check all linked retries and restoration descendants before removing any record."""
             if parent.id in identities or self.has_live_run(parent):
                 return False
-            if parent.status not in {"applied", "unchanged"} and not _retained_deletion(parent):
+            if not allow_retained and _retained_deletion(parent):
+                return False
+            accepted = parent.kind in {"rename", "restore"} and parent.acknowledged_at is not None
+            if parent.status not in {"applied", "unchanged"} and not _retained_deletion(parent) and not accepted:
                 return False
             identities.append(parent.id)
             children = [self.get(identity) for (identity,) in self.connection.execute(
@@ -897,11 +977,13 @@ class ProjectWriteJournal:
             if any(child.undo_of != parent.id for child in children):
                 raise ProjectProposalError("project_write_journal_unavailable")
             if (parent.discard_requested_at is not None
-                    and any(child.status in {"pending", "applied", "needs_recovery"} for child in children)):
+                    and any(child.status in {"pending", "applied", "needs_recovery"}
+                            and child.acknowledged_custody != "present" for child in children)):
                 return False
             if parent.artifact_id is not None and parent.kind != "restore" and parent.artifacts_cleaned_at is None:
                 consumed = _retained_deletion(parent) and any(
-                    child.kind == "restore" and child.status == "applied" for child in children
+                    child.kind == "restore" and (child.status == "applied" or child.acknowledged_custody == "missing")
+                    for child in children
                 )
                 if not consumed:
                     return False
@@ -917,11 +999,11 @@ class ProjectWriteJournal:
             raise ProjectProposalError("project_write_journal_unavailable")
         return tuple(identities)
 
-    def forget_resolved_family(self, attempt: ProjectWriteAttempt, expected_family: tuple[str, ...]) -> int:
+    def forget_resolved_family(self, attempt: ProjectWriteAttempt, expected_family: tuple[str, ...], *, allow_retained: bool = True) -> int:
         """Delete an explicitly released family in one transaction after revalidating every receipt."""
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
-            identities = self.resolved_family(attempt)
+            identities = self.resolved_family(attempt, allow_retained=allow_retained)
             if not identities or identities != expected_family:
                 raise ProjectProposalError("project_write_recovery_changed")
             self.connection.executemany(
@@ -937,9 +1019,7 @@ class ProjectWriteJournal:
         ).fetchall()
         for (identity,) in rows:
             try:
-                identities = self.resolved_family(self.get(identity))
-                if any(_retained_deletion(self.get(item)) for item in identities):
-                    continue
+                identities = self.resolved_family(self.get(identity), allow_retained=False)
             except ProjectProposalError:
                 continue
             self.connection.executemany("DELETE FROM work_project_writes WHERE id=?", [(item,) for item in reversed(identities)])
@@ -1001,6 +1081,46 @@ class ProjectWriteJournal:
             self.connection.execute(
                 "UPDATE work_project_writes SET acknowledged_at=?, acknowledged_target_ref=? WHERE id=?",
                 (_utc(), verified_target.reference, attempt.id),
+            )
+            return self.get(attempt.id)
+
+    def require_recovery_acceptance(self, attempt: ProjectWriteAttempt, acceptance: ProjectRecoveryAcceptance) -> None:
+        """Require the exact unsettled receipt and every reviewed directory entry before releasing restrictions."""
+        if attempt.kind not in {"rename", "restore"}:
+            raise ProjectProposalError("project_write_recovery_required")
+        current = self.get(attempt.id)
+        if (current != attempt or current.status != "needs_recovery" or current.acknowledged_at is not None
+                or self.has_live_run(current)):
+            raise ProjectProposalError("project_write_recovery_changed")
+        bases = (attempt.base, attempt.destination) if attempt.kind == "rename" else (attempt.base,)
+        if attempt.kind == "rename":
+            valid_custody = acceptance.custody is None and acceptance.private_stamp is None
+        else:
+            valid_custody = (acceptance.custody in {"missing", "present"}
+                             and (acceptance.private_stamp is None) == (acceptance.custody == "missing"))
+        if not valid_custody or len(acceptance.entries) != len(bases):
+            raise ProjectProposalError("project_write_recovery_changed")
+        for entry, base in zip(acceptance.entries, bases, strict=True):
+            if (_target_key(entry) != _target_key(base)
+                    or PurePosixPath(entry.path).parent != PurePosixPath(base.path).parent
+                    or entry.workspace[0] != base.workspace[0] or entry.workspace[3:] != base.workspace[3:]
+                    or entry.parents != base.parents or entry.policy != base.policy
+                    or entry.workspace != acceptance.entries[0].workspace
+                    or entry.kind not in {"vacant", "file", "directory"}
+                    or (entry.stamp is None) != (entry.kind == "vacant")
+                    or (entry.content_sha256 is not None and (entry.kind != "file" or not _digest(entry.content_sha256)))):
+                raise ProjectProposalError("project_write_recovery_changed")
+
+    def accept_recovery(self, attempt: ProjectWriteAttempt, acceptance: ProjectRecoveryAcceptance) -> ProjectWriteAttempt:
+        """Persist acceptance and release all affected names without altering the verified write outcome."""
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self.require_recovery_acceptance(attempt, acceptance)
+            observation = acceptance.reference
+            self.connection.execute(
+                "UPDATE work_project_writes SET acknowledged_at=?, acknowledged_target_ref=?, "
+                "acknowledged_custody=?, acknowledged_observation_ref=? WHERE id=?",
+                (_utc(), _acceptance_ref(attempt.id, acceptance.custody, observation), acceptance.custody, observation, attempt.id),
             )
             return self.get(attempt.id)
 

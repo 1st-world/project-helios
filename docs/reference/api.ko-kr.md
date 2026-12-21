@@ -324,11 +324,23 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 ### Workspace 쓰기 복구
 
-쓰기 복구는 쓰기가 중단됐거나 적용 결과를 확인할 수 없는 시도를 처리합니다. 기록된 결과를 다시 확인하거나, 교체가 중단될 때 보관한 원본을 복원하거나, 현재 파일을 검증한 뒤 이후 쓰기에 대한 제한을 해제할 수 있습니다.
+쓰기 복구는 쓰기가 중단됐거나 적용 결과를 확인할 수 없는 시도를 처리합니다. 기록된 결과를 다시 확인하거나, 교체가 중단될 때 보관한 원본을 복원하거나, 사용자가 현재 상태를 검토한 뒤 이후 쓰기에 대한 제한을 해제할 수 있습니다.
 
-`GET /api/conversations/{conversation_id}/work-runs/{run_id}/write-recovery`는 저장된 쓰기 시도 한 건을 검토합니다. 두 메서드 모두 `segment_id`, `response_id`, `call_id`를 쿼리 매개변수로 받습니다. 선택 매개변수 `undo_id`를 지정하면 해당 쓰기와 연결된 정확한 로컬 되돌리기를 대상으로 합니다. 응답에는 기록된 `result`, 가능한 `actions`, 불투명한 검토 리비전 `revision`과 `null`일 수 있는 두 필드가 포함됩니다. `current_file_bytes`는 현재 파일을 확인해 쓰기 제한을 해제할 수 있을 때 제공됩니다. `observed_reason`은 보관 원본의 미리 보기 검사 사유를 담습니다. 미리 보기는 파일과 시도의 상태를 유지합니다. 쓰기가 진행 중이거나 시도가 종결되었으면 선택할 수 있는 동작이 없습니다.
+`GET /api/conversations/{conversation_id}/work-runs/{run_id}/write-recovery`는 저장된 쓰기 시도 한 건을 검토합니다. 두 메서드 모두 `segment_id`, `response_id`, `call_id`를 쿼리 매개변수로 받습니다. 선택 매개변수 `undo_id`를 지정하면 해당 쓰기에 직접 연결된 정확한 로컬 되돌리기를 대상으로 합니다. 응답에는 기록된 `result`, 가능한 `actions`, 불투명한 검토 리비전 `revision`, `null`일 수 있는 `current_file_bytes`와 `observed_reason`이 포함됩니다. 상태 수용이 가능한 이름 변경 또는 복원의 경우 `entries`에 검토한 모든 상대 경로, `kind`(`vacant`, `file`, `directory`), `null`일 수 있는 `size_bytes`와 내용 검증 여부인 `content_verified`를 제공합니다. 복원은 `original_custody`(`missing` 또는 `present`)도 제공합니다. `present`는 비공개 항목의 존재를 확인한 상태입니다. 미리 보기는 파일과 시도의 상태를 유지합니다. 쓰기가 진행 중이거나 시도가 종결되었으면 복구 동작을 선택할 수 없습니다.
 
-같은 경로의 `POST`는 `action`과 `expected_revision`을 받습니다. `recheck`는 상태를 다시 검사해 판정을 기록합니다. `restore`는 보관한 원본을 검증하고 대상 이름이 비어 있을 때 복원합니다. `acknowledge`는 비공개 복구 파일이 없는 시도에서 검토 당시와 같은 파일인지 확인한 뒤 쓰기 제한을 해제합니다. 응답은 갱신된 `result`를 반환합니다. 대화에 해당하는 시도가 없으면 HTTP `404`, 검토 내용이 바뀌었거나 해당 동작을 할 수 없으면 HTTP `409`를 반환합니다. 저널 오류로 검토 자료를 불러오거나 복구 결과를 확인할 수 없으면 `project_write_journal_unavailable` 코드와 HTTP `503`을 반환합니다. 결정을 다시 시도하기 전에 복구 검토를 새로 불러와 저장된 상태를 확인합니다. 두 메서드는 성공 응답과 해당 오류 응답에 `Cache-Control: no-store`를 적용합니다.
+같은 경로의 `POST`는 `action`과 `expected_revision`을 받습니다. `recheck`는 상태를 다시 검사해 판정을 기록합니다. `restore`는 보관한 원본을 검증하고 대상 이름이 비어 있을 때 복원합니다. `acknowledge`는 검토한 상태를 재확인한 뒤 해당 쓰기 제한을 해제합니다. 이름 변경은 양쪽 경로, 복원은 승인된 경로와 비공개 원본의 존재 또는 검증된 부재를 다시 확인합니다. 이 두 가지의 상태 수용 동작은 저널만 변경합니다. 응답은 기존 판정을 보존한 갱신된 `result`를 반환하며 상태를 수용한 복원에는 `acknowledged_custody`가 포함됩니다.
+
+원래 대화와 독립적으로 명시적으로 선택한 Workspace에서 복구할 수도 있습니다. 역방향 삭제의 복원 및 소유 기록이 삭제된 쓰기를 포함합니다.
+
+| 메서드 및 경로 | 용도 |
+| --- | --- |
+| `GET /api/workspace/write-recoveries` | 선택한 실제 Workspace의 중단된 쓰기를 페이지별로 조회. |
+| `GET /api/workspace/write-recoveries/{attempt_id}` | 공통 복구 계약으로 정확한 쓰기 기록을 검토. |
+| `POST /api/workspace/write-recoveries/{attempt_id}` | 검토한 결정 또는 요건을 충족한 종결 기록의 명시적 정리를 요청. |
+
+선택한 Workspace를 사용하는 경로는 `workspace_session_id`, `workspace_revision`과 선택 매개변수 `conversation_id`를 받습니다. 목록은 `offset`, `limit`(기본값 `20`, 최댓값 `50`), `include_resolved`(기본값 `false`)를 받습니다. 각 쓰기 기록의 `id`, `result` 및 `null`일 수 있는 `owner`로 구성된 `items`와 `next_offset`, `unverifiable_records`를 반환합니다. 개별 검토는 공통 필드에 `id`와 `owner`를 추가합니다. 목록, 검토 및 결정 응답에서 로컬 역방향 변경의 `result`에는 해당 `id`, `undo_of`와 승인한 검토 `revision`이 포함됩니다. 과거 소유 기록이 없고 보관 원본과 관련 없는 연결 기록 전체가 종결된 경우 `forget`을 제공할 수 있습니다. 이 결정은 기록만 제거하며 `id`와 `forgotten`을 반환합니다. 보관 원본과 연결된 기록은 [보관 원본 검토](#workspace-보관-원본)에서 정리합니다.
+
+해당 Workspace에 속하는 시도가 없으면 HTTP `404`, 검토 내용이 바뀌었거나 해당 동작을 할 수 없으면 HTTP `409`를 반환합니다. 저널 오류로 검토 자료를 불러오거나 복구 결과를 확인할 수 없으면 `project_write_journal_unavailable` 코드와 HTTP `503`을 반환합니다. 결정을 다시 시도하기 전에 복구 검토를 새로 불러와 저장된 상태를 확인합니다. 성공 응답과 해당 오류 응답에 `Cache-Control: no-store`를 적용합니다. 이러한 동작은 Provider를 호출하지 않습니다.
 
 ### Workspace 되돌리기
 
@@ -356,9 +368,9 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 목록은 페이지의 `items`, `next_offset`, `unverifiable_records`를 반환합니다. `offset`(기본값 `0`), `limit`(기본값 `20`, 최댓값 `50`), `include_resolved`(기본값 `false`)를 받습니다. 후보 기록을 기준으로 페이지를 나누므로 필터링되거나 현재 권한에 속하지 않는 항목을 제외하면 반환한 항목 수가 더 적을 수 있습니다. 손상된 기록은 경로를 노출하지 않고 개수를 집계합니다.
 
-각 검토에는 쓰기 기록의 `id`, 상대 경로 `path`, `state`, 검증된 논리적 크기 `size_bytes`(또는 `null`), `reason`, 가능한 `actions`, 불투명한 `revision`이 포함됩니다. 쓰기 및 폐기 상태의 시각, 원래 `write_status`와 되돌리기로 삭제된 파일의 `undo_of`도 제공합니다. `owner`는 저장된 대화와 실행이 모두 남아 있을 때 해당 식별 정보를 제공하며 없으면 `null`입니다. 검증된 원본은 `retained`, 명시적 폐기를 요청한 뒤에는 `discard_pending` 상태가 됩니다. `busy`, `recovery_required`, `unavailable`이면 동작이 제한됩니다. `restored` 또는 `discarded`로 확정된 원본은 정확한 ID로 조회할 수 있으며 기본 보관 목록에서는 제외됩니다.
+각 검토에는 쓰기 기록의 `id`, 상대 경로 `path`, `state`, 검증된 논리적 크기 `size_bytes`(또는 `null`), `reason`, 가능한 `actions`, 불투명한 `revision`이 포함됩니다. 쓰기 및 폐기 상태의 시각, 원래 `write_status`와 되돌리기로 삭제된 파일의 `undo_of`도 제공합니다. `owner`는 저장된 대화와 실행이 모두 남아 있을 때 해당 식별 정보를 제공하며 없으면 `null`입니다. 검증된 원본은 `retained`, 명시적 폐기를 요청한 뒤에는 `discard_pending` 상태가 됩니다. `busy`, `recovery_required`, `unavailable`이면 동작이 제한됩니다. `restored` 또는 `discarded`로 확정된 원본과 원본 부재를 수용한 `original_missing`은 정확한 ID로 조회할 수 있으며 현재 상태를 검증할 수 있으면 기본 보관 목록에서 제외됩니다.
 
-결정하기 전에 개별 원본을 검토합니다. 개별 검토에는 `null`일 수 있는 정확한 `restore_review`, `restore_unavailable_reason`과 가능한 복원, 재검사 및 기록 정리 동작을 추가합니다. `restoration_result`는 최신 연결 복원 결과가 있을 때 해당 내용을 제공합니다. 목록에는 상세 복원 미리 보기가 포함되지 않습니다.
+결정하기 전에 개별 원본을 검토합니다. 개별 검토에는 `null`일 수 있는 정확한 `restore_review`, `restore_unavailable_reason`과 가능한 복원, 재검사 및 기록 정리 동작을 추가합니다. `restoration_result`는 최신 연결 복원 결과가 있을 때 해당 내용을 제공합니다. 미확정 복원의 `id`로 선택한 Workspace의 [쓰기 복구 API](#workspace-쓰기-복구)에서 현재 상태를 검토하고 수용할 수 있습니다. 존재한다고 수용한 비공개 원본은 이후 복원하거나 폐기하기 전에 무결성을 검증해야 합니다. 목록에는 상세 복원 미리 보기가 포함되지 않습니다.
 
 | 동작 | 필요한 리비전 | 처리 내용 |
 | --- | --- | --- |
