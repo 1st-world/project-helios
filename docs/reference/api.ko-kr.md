@@ -340,6 +340,8 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 `GET /api/conversations/{conversation_id}/work-runs/{run_id}/write-undo/result`는 최신 연결 `result`를 반환하며, 선택 매개변수 `revision`으로 특정 결과를 조회할 수 있습니다. 두 결과 반환 경로는 원래 단계의 식별 매개변수를 받습니다. 결과에는 일반 쓰기 결과, 로컬 시도의 `id`, 원래 쓰기 ID인 `undo_of`, 승인한 검토 `revision`이 포함됩니다. `operation`은 `edit`, `delete`, `rename`, `restore` 중 하나이며 `restore`는 보관 원본 자체의 이동을 의미합니다. [쓰기 복구 API](#workspace-쓰기-복구)에 로컬 `id`를 `undo_id`로 전달해 복구할 수 있습니다.
 
+생성을 되돌려 삭제했던 파일의 보관 원본을 나중에 복원하면 로컬 삭제 결과에 같은 형식의 `restoration_result`가 포함됩니다. 기존 삭제 결과는 보존합니다. [보관 원본 API](#workspace-보관-원본)에서 해당 원본의 쓰기 기록 ID로 검토, 복원 및 재검사를 수행합니다.
+
 대화에 해당하는 시도나 결과가 없으면 HTTP `404`, 과거 근거를 확인할 수 없거나 검토가 바뀌었거나 요청이 진행 중인 경우에는 HTTP `409`를 반환합니다. 저널 처리 결과를 확인할 수 없으면 `project_write_journal_unavailable` 코드와 HTTP `503`을 반환합니다. 연결이 끊기면 예약 전에는 결정을 취소하며, 예약 뒤에는 로컬 작업을 마무리해 결과를 조회할 수 있도록 합니다. 되돌리기 경로의 성공 응답과 해당 오류 응답에는 `Cache-Control: no-store`를 적용합니다. 되돌리기는 Provider를 호출하지 않습니다.
 
 ### Workspace 보관 원본
@@ -350,13 +352,22 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 | --- | --- |
 | `GET /api/workspace/retained-originals` | 선택한 Workspace의 보관 원본을 페이지별로 조회. |
 | `GET /api/workspace/retained-originals/{attempt_id}` | 정확한 원본과 가능한 동작을 검토. |
-| `POST /api/workspace/retained-originals/{attempt_id}` | `action: "discard"`와 표시된 `expected_revision`을 제출. |
+| `POST /api/workspace/retained-originals/{attempt_id}` | 검토한 `action`과 `expected_revision`을 제출. |
 
-목록은 페이지의 `items`, `next_offset`, `unverifiable_records`를 반환합니다. `offset`(기본값 `0`)과 `limit`(기본값 `20`, 최댓값 `50`)을 받습니다. 후보 기록을 기준으로 페이지를 나누므로 복원 또는 폐기가 끝난 원본이나 현재 권한에 속하지 않는 항목을 제외하면 반환한 항목 수가 더 적을 수 있습니다. 손상된 기록은 경로를 노출하지 않고 개수를 집계합니다.
+목록은 페이지의 `items`, `next_offset`, `unverifiable_records`를 반환합니다. `offset`(기본값 `0`), `limit`(기본값 `20`, 최댓값 `50`), `include_resolved`(기본값 `false`)를 받습니다. 후보 기록을 기준으로 페이지를 나누므로 필터링되거나 현재 권한에 속하지 않는 항목을 제외하면 반환한 항목 수가 더 적을 수 있습니다. 손상된 기록은 경로를 노출하지 않고 개수를 집계합니다.
 
-각 검토에는 쓰기 기록의 `id`, 상대 경로 `path`, `state`, 검증된 논리적 크기 `size_bytes`(또는 `null`), `reason`, 가능한 `actions`, 불투명한 `revision`이 포함됩니다. 쓰기 및 폐기 상태의 시각, 원래 `write_status`와 되돌리기로 삭제된 파일의 `undo_of`도 제공합니다. `owner`는 저장된 대화와 실행이 모두 남아 있을 때 해당 식별 정보를 제공하며 없으면 `null`입니다. 검증된 원본은 `retained`, 명시적 폐기를 요청한 뒤에는 `discard_pending` 상태가 됩니다. `busy`, `recovery_required`, `unavailable`이면 동작이 제한됩니다. `restored` 또는 `discarded`로 확정된 원본은 정확한 ID로 조회할 수 있으며 보관 목록에서는 제외됩니다.
+각 검토에는 쓰기 기록의 `id`, 상대 경로 `path`, `state`, 검증된 논리적 크기 `size_bytes`(또는 `null`), `reason`, 가능한 `actions`, 불투명한 `revision`이 포함됩니다. 쓰기 및 폐기 상태의 시각, 원래 `write_status`와 되돌리기로 삭제된 파일의 `undo_of`도 제공합니다. `owner`는 저장된 대화와 실행이 모두 남아 있을 때 해당 식별 정보를 제공하며 없으면 `null`입니다. 검증된 원본은 `retained`, 명시적 폐기를 요청한 뒤에는 `discard_pending` 상태가 됩니다. `busy`, `recovery_required`, `unavailable`이면 동작이 제한됩니다. `restored` 또는 `discarded`로 확정된 원본은 정확한 ID로 조회할 수 있으며 기본 보관 목록에서는 제외됩니다.
 
-폐기할 때 검토 근거를 다시 확인하고 원본을 제거하기 전에 명시적 요청을 기록합니다. 성공 응답은 갱신된 검토를 반환합니다. 정리 도중 중단되면 대기 중인 요청을 검토해 재시도할 수 있으며 검증한 원본이 이미 제거된 경우도 포함합니다. 현재 대상 파일을 보존합니다. 원본이 없거나 해당 Workspace에 속하지 않으면 HTTP `404`, 권한이 변경됐거나 해당 동작을 할 수 없으면 HTTP `409`, 저널 오류가 발생하면 `project_write_journal_unavailable` 코드와 HTTP `503`을 반환합니다. 성공 응답과 해당 오류 응답에는 `Cache-Control: no-store`를 적용합니다.
+결정하기 전에 개별 원본을 검토합니다. 개별 검토에는 `null`일 수 있는 정확한 `restore_review`, `restore_unavailable_reason`과 가능한 복원, 재검사 및 기록 정리 동작을 추가합니다. `restoration_result`는 최신 연결 복원 결과가 있을 때 해당 내용을 제공합니다. 목록에는 상세 복원 미리 보기가 포함되지 않습니다.
+
+| 동작 | 필요한 리비전 | 처리 내용 |
+| --- | --- | --- |
+| `discard` | `revision` | 검증한 원본을 제거하기 전에 명시적 요청을 기록합니다. 현재 대상 파일을 보존합니다. 검증한 원본이 이미 제거되었어도 대기 중인 정리를 재시도할 수 있습니다. |
+| `restore` | `restore_review.revision` | 현재 Workspace에서 검증된 원본을 비어 있는 이름으로 복원합니다. 갱신된 검토 및 정확한 로컬 `result`를 반환합니다. 이미 예약한 리비전을 다시 제출하면 해당 결과를 조회합니다. |
+| `recheck` | `revision` | 중단된 복원의 관찰 결과를 기록합니다. 파일을 이동하지 않으며 현재 Workspace 권한이 일치할 때 사용할 수 있습니다. |
+| `forget` | `revision` | 원래 소유 기록이 삭제되고 모든 보존 의무가 해결된 연결 쓰기 기록 전체를 제거합니다. `id`와 제거한 기록 수인 `forgotten`을 반환합니다. 파일은 변경하지 않습니다. |
+
+`forget`을 제외한 결정은 갱신된 검토를 반환합니다. 경쟁 파일이 있으면 복원을 차단하고 해당 파일을 보존합니다. 종결된 보존 기록은 요건을 충족하는 검토에서 명시적으로 정리할 때까지 조회할 수 있습니다. 읽을 수 없는 소유 기록은 삭제된 것으로 간주하지 않습니다. 원본이 없거나 해당 Workspace에 속하지 않으면 HTTP `404`, 권한이 변경됐거나 해당 동작을 할 수 없으면 HTTP `409`, 저널 오류가 발생하면 `project_write_journal_unavailable` 코드와 HTTP `503`을 반환합니다. 성공 응답과 해당 오류 응답에는 `Cache-Control: no-store`를 적용합니다. 이러한 동작은 Provider를 호출하지 않습니다.
 
 ## 저장소 유지 보수 및 진단 API
 

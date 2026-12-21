@@ -326,13 +326,13 @@ class StorageScan:
             if ((version != "0.1" and "work_execution_segments" not in tables)
                     or (version not in {"0.1", "0.2"} and "work_segment_contexts" not in tables)
                     or (version not in {"0.1", "0.2", "0.3"} and "work_resume_contexts" not in tables)
-                    or (version in {"0.5", "0.6", "0.7", "0.8", "0.9", current} and JOURNAL_TABLE not in tables)):
+                    or (version in {"0.5", "0.6", "0.7", "0.8", "0.9", "0.10", current} and JOURNAL_TABLE not in tables)):
                 return "invalid_data", None
             db.execute("SELECT id, conversation_id, status, data FROM work_runs LIMIT 0")
-            if version in {"0.6", "0.7", "0.8", "0.9", current}:
+            if version in {"0.6", "0.7", "0.8", "0.9", "0.10", current}:
                 columns = {"0.6": PRE_CLEANUP_JOURNAL_COLUMNS, "0.7": PRE_DISCARD_JOURNAL_COLUMNS,
                            "0.8": PRE_RENAME_JOURNAL_COLUMNS, "0.9": PRE_UNDO_JOURNAL_COLUMNS,
-                           current: JOURNAL_COLUMNS}[version]
+                           "0.10": JOURNAL_COLUMNS, current: JOURNAL_COLUMNS}[version]
                 query = f"SELECT {columns} FROM {JOURNAL_TABLE}"
                 rows = db.execute(query if self.deep else f"{query} LIMIT 0")
                 journal = ProjectWriteJournal(db, lambda _: False)
@@ -347,7 +347,7 @@ class StorageScan:
                             row = (*row[:-2], None, None, *row[-2:])
                         elif version == "0.9":
                             row = (*row[:-2], None, *row[-2:])
-                        if version == current:
+                        if version in {"0.10", current}:
                             journal.get(row[0])
                         else:
                             ProjectWriteAttempt.from_row(row)

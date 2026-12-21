@@ -1,8 +1,8 @@
-"""Review and discard retained Workspace deletion originals under current local authority."""
+"""Review, restore, and discard retained Workspace deletion originals under current local authority."""
 
 import json
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -13,7 +13,8 @@ from services.local_work import run_local
 from services.project_access import ProjectAccess, ProjectReadError, directory_identity
 from services.project_proposal import ProjectProposalError
 from services.project_target import ProjectTargetConflict, ProjectTargetReader
-from services.project_write import _checked_workspace_snapshot, cleanup_project_write_artifacts
+from services.project_undo import ProjectUndoReview, publish_project_undo, review_project_undo
+from services.project_write import _checked_workspace_snapshot, cleanup_project_write_artifacts, recheck_project_write
 from services.project_write_journal import ProjectWriteAttempt, ProjectWriteJournal
 from services.project_write_windows import WindowsProjectWrite
 from services.workspace_service import WorkspaceService
@@ -29,12 +30,18 @@ class RetainedOriginalReview:
     size_bytes: int | None = None
     reason: str | None = None
     actions: tuple[str, ...] = ()
+    restoration: ProjectWriteAttempt | None = field(default=None, repr=False)
+    restore_review: ProjectUndoReview | None = field(default=None, repr=False)
+    restore_unavailable_reason: str | None = None
+    resolved_family: tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def revision(self) -> str:
         """Invalidate a decision when the retained receipt, authority, or available action changes."""
         return sha256(json.dumps(
-            [asdict(self.attempt), self.binding, self.state, self.size_bytes, self.reason, self.actions],
+            [asdict(self.attempt), self.binding, self.state, self.size_bytes, self.reason,
+             asdict(self.restoration) if self.restoration is not None else None,
+             self.resolved_family],
             ensure_ascii=False, sort_keys=True,
         ).encode("utf-8")).hexdigest()
 
@@ -47,6 +54,9 @@ class RetainedOriginalReview:
             "revision": self.revision, "created_at": source.created_at, "checked_at": source.checked_at,
             "write_status": source.status, "undo_of": source.undo_of,
             "discard_requested_at": source.discard_requested_at, "artifacts_cleaned_at": source.artifacts_cleaned_at,
+            "restoration_result": self.restoration.public_undo_result() if self.restoration is not None else None,
+            "restore_review": self.restore_review.public_result() if self.restore_review is not None else None,
+            "restore_unavailable_reason": self.restore_unavailable_reason,
         }
 
 
@@ -106,20 +116,23 @@ async def _review_receipt(
     if attempt.base.workspace[0] != str(workspace.root) or attempt.base.workspace[5] != root_identity:
         return None
     state = journal.retained_original_state(attempt)
+    restoration = journal.find_undo(attempt.id)
     result = await run_local(_inspect_original, attempt, workspace, protected, state)
-    if journal.retained_original_state(attempt) != state:
+    if journal.retained_original_state(attempt) != state or journal.find_undo(attempt.id) != restoration:
         raise ProjectProposalError("project_retained_original_review_changed")
-    return result
+    return replace(result, restoration=restoration)
 
 
 async def list_retained_originals(
     journal: ProjectWriteJournal, workspace_for: Callable[[], WorkspaceService | None], protected: list[Path],
-    *, offset: int, limit: int,
+    *, offset: int, limit: int, include_resolved: bool = False,
 ) -> tuple[list[RetainedOriginalReview], int | None, int]:
     """Page retained originals by selected physical root, including those whose owner was removed."""
     with _checked_workspace_snapshot(workspace_for) as workspace:
         root_identity = await run_local(_scope_identity, workspace, protected)
-        identities, next_offset = journal.retained_deletion_ids(str(workspace.root), offset=offset, limit=limit)
+        identities, next_offset = journal.retained_deletion_ids(
+            str(workspace.root), offset=offset, limit=limit, include_resolved=include_resolved,
+        )
         results = []
         unverifiable_records = 0
         for identity in identities:
@@ -135,7 +148,7 @@ async def list_retained_originals(
                     raise
                 unverifiable_records += 1
                 continue
-            if review is not None and review.state not in {"discarded", "restored"}:
+            if review is not None and (include_resolved or review.state not in {"discarded", "restored"}):
                 results.append(review)
         if await run_local(_scope_identity, workspace, protected) != root_identity:
             raise ProjectTargetConflict("workspace_changed")
@@ -144,7 +157,7 @@ async def list_retained_originals(
 
 async def review_retained_original(
     journal: ProjectWriteJournal, attempt_id: str, workspace_for: Callable[[], WorkspaceService | None],
-    protected: list[Path],
+    protected: list[Path], *, owner_removed: Callable[[ProjectWriteAttempt], bool] | None = None,
 ) -> RetainedOriginalReview | None:
     """Review the exact retained original with a fresh selected Workspace binding."""
     with _checked_workspace_snapshot(workspace_for) as workspace:
@@ -153,6 +166,28 @@ async def review_retained_original(
         if attempt is None:
             return None
         review = await _review_receipt(journal, attempt, workspace, protected, root_identity)
+        if review is not None:
+            if review.state == "retained":
+                try:
+                    restore = await review_project_undo(journal, attempt, workspace_for, protected)
+                except (ProjectReadError, ProjectProposalError) as exc:
+                    if exc.code == "project_write_journal_unavailable":
+                        raise
+                    review = replace(review, restore_unavailable_reason=exc.code)
+                else:
+                    review = replace(review, restore_review=restore, actions=(*review.actions, "restore"))
+            elif (review.state == "recovery_required" and review.restoration is not None
+                    and review.restoration.status in {"pending", "needs_recovery"}
+                    and attempt.base.matches_saved_scope(workspace.root, workspace.read_options)):
+                review = replace(review, actions=("recheck",))
+            elif review.state in {"restored", "discarded"} and owner_removed is not None and owner_removed(attempt):
+                family = journal.resolved_family(attempt)
+                if family:
+                    review = replace(review, actions=("forget",), resolved_family=family)
+            state = journal.retained_original_state(attempt)
+            if ((review.state != "unavailable" and state != review.state)
+                    or journal.find_undo(attempt.id) != review.restoration):
+                raise ProjectProposalError("project_retained_original_review_changed")
         if await run_local(_scope_identity, workspace, protected) != root_identity:
             raise ProjectTargetConflict("workspace_changed")
     return review
@@ -160,10 +195,11 @@ async def review_retained_original(
 
 async def discard_retained_original(
     journal: ProjectWriteJournal, attempt_id: str, expected_revision: str,
-    workspace_for: Callable[[], WorkspaceService | None], protected: list[Path],
+    workspace_for: Callable[[], WorkspaceService | None], protected: list[Path], *,
+    owner_removed: Callable[[ProjectWriteAttempt], bool] | None = None,
 ) -> RetainedOriginalReview | None:
     """Revalidate an explicit discard and finish its durable request before releasing the lease."""
-    review = await review_retained_original(journal, attempt_id, workspace_for, protected)
+    review = await review_retained_original(journal, attempt_id, workspace_for, protected, owner_removed=owner_removed)
     if review is None:
         return None
     if review.revision != expected_revision or "discard" not in review.actions:
@@ -174,4 +210,48 @@ async def discard_retained_original(
         if workspace is None or ConversationWorkspaces.binding(workspace).model_dump() != review.binding:
             raise ProjectTargetConflict("workspace_changed")
         await cleanup_project_write_artifacts(journal, review.attempt, workspace_for, protected, discard_retained=True)
-        return await review_retained_original(journal, attempt_id, workspace_for, protected)
+        return await review_retained_original(journal, attempt_id, workspace_for, protected, owner_removed=owner_removed)
+
+
+async def restore_retained_original(
+    journal: ProjectWriteJournal, attempt_id: str, expected_revision: str,
+    workspace_for: Callable[[], WorkspaceService | None], protected: list[Path], *,
+    owner_removed: Callable[[ProjectWriteAttempt], bool] | None = None,
+) -> tuple[RetainedOriginalReview, ProjectWriteAttempt] | None:
+    """Reuse the exact inverse review and replay its receipt without requiring the original owner."""
+    review = await review_retained_original(journal, attempt_id, workspace_for, protected, owner_removed=owner_removed)
+    if review is None:
+        return None
+    previous = journal.find_undo(review.attempt.id, revision=expected_revision)
+    if previous is not None:
+        return review, previous
+    if review.restore_review is None or review.restore_review.revision != expected_revision:
+        raise ProjectProposalError("project_retained_original_review_changed")
+
+    def check_authority() -> None:
+        """Confirm current selection before the native publisher reserves an inverse."""
+        current = workspace_for()
+        if current is None or ConversationWorkspaces.binding(current).model_dump() != review.binding:
+            raise ProjectTargetConflict("workspace_changed")
+
+    check_authority()
+    workspace = workspace_for()
+    if workspace is None:
+        raise ProjectTargetConflict("workspace_changed")
+    result = await publish_project_undo(journal, review.restore_review, workspace, protected, check_authority=check_authority)
+    refreshed = await review_retained_original(journal, attempt_id, workspace_for, protected, owner_removed=owner_removed)
+    if refreshed is None:
+        raise ProjectProposalError("project_retained_original_review_changed")
+    return refreshed, result
+
+
+async def recheck_retained_restoration(
+    journal: ProjectWriteJournal, review: RetainedOriginalReview,
+    workspace_for: Callable[[], WorkspaceService | None], protected: list[Path], *,
+    owner_removed: Callable[[ProjectWriteAttempt], bool] | None = None,
+) -> RetainedOriginalReview | None:
+    """Settle an interrupted restoration under the current authority without moving its original."""
+    if "recheck" not in review.actions or review.restoration is None:
+        raise ProjectProposalError("project_retained_original_review_changed")
+    await recheck_project_write(journal, review.restoration, workspace_for, protected)
+    return await review_retained_original(journal, review.attempt.id, workspace_for, protected, owner_removed=owner_removed)

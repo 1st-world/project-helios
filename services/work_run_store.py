@@ -45,8 +45,8 @@ from services.work_handoff import (
 from services.work_resume import WorkspaceCheckpoint
 from services.work_resume_evidence import observation_depends_on_write, workspace_write_boundaries
 
-WORK_RUN_SCHEMA_VERSION = "0.10"
-OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9"}
+WORK_RUN_SCHEMA_VERSION = "0.11"
+OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10"}
 ACTIVE_STATES = {"preparing", "model", "tools", "ready"}
 TERMINAL_STATES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
 DORMANT_DEADLINES = {"paused": "pause_expires_at", "waiting_approval": "approval_expires_at"}
@@ -184,10 +184,10 @@ class WorkRunStore:
                 if (row[0] != "0.1"
                         and "work_execution_segments" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if (row[0] in {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", WORK_RUN_SCHEMA_VERSION}
+                if (row[0] in {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", WORK_RUN_SCHEMA_VERSION}
                         and "work_segment_contexts" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if row[0] in {"0.5", "0.6", "0.7", "0.8", "0.9", WORK_RUN_SCHEMA_VERSION} and JOURNAL_TABLE not in existing:
+                if row[0] in {"0.5", "0.6", "0.7", "0.8", "0.9", "0.10", WORK_RUN_SCHEMA_VERSION} and JOURNAL_TABLE not in existing:
                     raise ValueError("Unsupported work run schema.")
             self.connection.executescript(
                 "BEGIN IMMEDIATE;"
@@ -627,6 +627,10 @@ class WorkRunStore:
             return False
         deadline = WorkRunStore._dormant_deadline(run)
         return deadline is not None and deadline <= now
+
+    def has_saved_run(self, run_id: str) -> bool:
+        """Check physical run ownership without decoding or changing possibly damaged metadata."""
+        return self.connection.execute("SELECT 1 FROM work_runs WHERE id=?", (run_id,)).fetchone() is not None
 
     def get(self, run_id: str, conversation_id: str | None = None) -> dict:
         """Read one run and finalize expired checkpoints."""
@@ -2995,7 +2999,7 @@ class WorkRunStore:
                             try:
                                 inverse = self.write_journal.find_undo(attempt.id)
                                 if inverse is not None:
-                                    undo_result = inverse.public_undo_result()
+                                    undo_result = self.write_journal.public_undo_result(inverse)
                             except ProjectProposalError:
                                 undo_result = {"status": "unavailable"}
             steps.append({
@@ -3443,6 +3447,7 @@ class WorkRunStore:
             raise ValueError("Active work runs cannot be deleted.")
         identities = self._run_attachment_ids(run)
         with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
             self.write_journal.forget_resolved(run_id)
             self.connection.execute("DELETE FROM work_runs WHERE id=?", (run_id,))
         with self._attachment_lock:
@@ -3463,6 +3468,7 @@ class WorkRunStore:
             except WorkContextUnavailableError:
                 logger.warning("Skipped damaged unfinished work while forgetting conversation (run_id=%s)", row[0])
         with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
             self.write_journal.forget_resolved(conversation_id, conversation=True)
             self.connection.execute(
                 "DELETE FROM work_project_proposals WHERE run_id IN ("

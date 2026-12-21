@@ -340,6 +340,8 @@ The review requires verified current entries, an eligible settled source, and no
 
 `GET /api/conversations/{conversation_id}/work-runs/{run_id}/write-undo/result` returns the latest linked `result`, or the exact result selected by an optional `revision` query parameter. Both result routes use the original step's identity parameters. The result includes the standard write outcome, the local attempt `id`, `undo_of` (the original write ID), and the approved review `revision`. Its `operation` is `edit`, `delete`, `rename`, or `restore`, where `restore` moves the retained original itself. Use the local `id` as `undo_id` in the [write recovery API](#workspace-write-recovery).
 
+When undo deletes a previously created file and that retained original is later restored, the local deletion result includes `restoration_result` in the same format. The deletion result retains its original outcome. The [retained-original API](#retained-workspace-originals) reviews, restores, and rechecks that original by its own receipt ID.
+
 A missing owned attempt or result returns HTTP `404`. Unavailable historical evidence, a changed review or a busy conversation returns HTTP `409`. An unconfirmed journal operation returns HTTP `503` with `project_write_journal_unavailable`. A disconnected decision is cancelled before reservation, or finishes locally after reservation so its result can be retrieved. The undo endpoints use `Cache-Control: no-store` in successful responses and these errors. Undo involves no Provider calls.
 
 ### Retained Workspace originals
@@ -350,13 +352,22 @@ These routes require the explicitly selected Workspace through `workspace_sessio
 | --- | --- |
 | `GET /api/workspace/retained-originals` | Page the retained originals in the selected Workspace. |
 | `GET /api/workspace/retained-originals/{attempt_id}` | Review the exact original and available actions. |
-| `POST /api/workspace/retained-originals/{attempt_id}` | Submit `action: "discard"` and the displayed `expected_revision`. |
+| `POST /api/workspace/retained-originals/{attempt_id}` | Submit the reviewed `action` and `expected_revision`. |
 
-The list returns `items`, `next_offset`, and `unverifiable_records` for the page. It accepts `offset` (default `0`) and `limit` (default `20`, maximum `50`). Pagination advances through candidate receipts, so consumed or unauthorized entries can make a page shorter. Damaged receipts are counted without exposing their paths.
+The list returns `items`, `next_offset`, and `unverifiable_records` for the page. It accepts `offset` (default `0`), `limit` (default `20`, maximum `50`), and `include_resolved` (default `false`). Pagination advances through candidate receipts, so filtered or unauthorized entries can make a page shorter. Damaged receipts are counted without exposing their paths.
 
-Each review includes the receipt `id`, relative `path`, `state`, verified logical `size_bytes` (or `null`), `reason`, available `actions`, and opaque `revision`. It records the write and discard timestamps, original `write_status`, and `undo_of` for a deletion caused by undo. The nullable `owner` identifies the saved conversation and run when both remain available. Verified originals are `retained`, or `discard_pending` after an explicit discard request. `busy`, `recovery_required`, and `unavailable` indicate blocked actions. Completed `restored` or `discarded` originals remain readable by exact ID and are omitted from the retained list.
+Each review includes the receipt `id`, relative `path`, `state`, verified logical `size_bytes` (or `null`), `reason`, available `actions`, and opaque `revision`. It records the write and discard timestamps, original `write_status`, and `undo_of` for a deletion caused by undo. The nullable `owner` identifies the saved conversation and run when both remain available. Verified originals are `retained`, or `discard_pending` after an explicit discard request. `busy`, `recovery_required`, and `unavailable` restrict available actions. Completed `restored` or `discarded` originals remain readable by exact ID and are omitted from the default retained list.
 
-Discard verifies the review and records the explicit request before removing the original. A successful decision returns the refreshed review. If cleanup is interrupted, a pending request can be reviewed and retried, including when the verified original was already removed. The current target is preserved. The routes return HTTP `404` for a missing or unrelated original, `409` for changed authority or unavailable decisions, and `503` with `project_write_journal_unavailable` for journal failures. Successful responses and these errors use `Cache-Control: no-store`.
+Open the individual review before deciding. It adds the exact nullable `restore_review`, `restore_unavailable_reason`, and available restoration, recheck, and record cleanup actions. `restoration_result` describes the latest linked restoration when one exists. The list omits the detailed restoration preview.
+
+| Action | Required revision | Effect |
+| --- | --- | --- |
+| `discard` | `revision` | Records the explicit request before removing the verified original. The current target is preserved. A pending cleanup can be retried even if the verified original was already removed. |
+| `restore` | `restore_review.revision` | Restores the verified original to its vacant name using the current Workspace. Returns the refreshed review and the exact local `result`. Repeating an already reserved revision retrieves that result. |
+| `recheck` | `revision` | Records the observed outcome of an interrupted restoration without moving files. Available under matching current Workspace authority. |
+| `forget` | `revision` | Removes an entirely settled family of linked receipts when the original owner has been removed and all artifact obligations are resolved. Returns `id` and `forgotten` (the number of removed receipts). No files are changed. |
+
+Except for `forget`, decisions return the refreshed review. A competing target prevents restoration and remains untouched. Resolved receipts remain available until explicitly forgotten through an eligible review. An unreadable owner does not qualify as removed. The routes return HTTP `404` for a missing or unrelated original, `409` for changed authority or unavailable decisions, and `503` with `project_write_journal_unavailable` for journal failures. Successful responses and these errors use `Cache-Control: no-store`. These operations involve no Provider calls.
 
 ## Storage maintenance and diagnostics API
 

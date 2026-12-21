@@ -103,7 +103,8 @@ from services.project_write import (
 from services.project_write_journal import ProjectWriteAttempt
 from services.project_undo import publish_project_undo, review_project_undo
 from services.project_retention import (
-    RetainedOriginalReview, discard_retained_original, list_retained_originals, review_retained_original,
+    RetainedOriginalReview, discard_retained_original, list_retained_originals, recheck_retained_restoration,
+    restore_retained_original, review_retained_original,
 )
 from services.project_access import ProjectReadError
 from services.project_change_set import ProjectChangeSet, project_review_fields, verify_project_change_set
@@ -781,7 +782,7 @@ class RetainedOriginalDecisionRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["discard"]
+    action: Literal["discard", "restore", "recheck", "forget"]
     expected_revision: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
@@ -2490,6 +2491,7 @@ async def decide_write_undo(
 
     try:
         result = await until_disconnect(request, apply)
+        public_result = journal.public_undo_result(result)
     except WorkContextUnavailableError:
         raise HTTPException(status_code=409, headers=headers, detail={
             "code": "project_undo_review_unavailable", "message": "The saved edit review could not be verified.",
@@ -2505,7 +2507,7 @@ async def decide_write_undo(
         }) from None
     except HTTPException as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=headers) from None
-    return JSONResponse({"result": result.public_undo_result()}, headers=headers)
+    return JSONResponse({"result": public_result}, headers=headers)
 
 
 @router.get("/api/conversations/{conversation_id}/work-runs/{run_id}/write-undo/result")
@@ -2519,7 +2521,9 @@ async def get_write_undo_result(
     headers = {"Cache-Control": "no-store"}
     try:
         source = require_project_write_attempt(conversation_id, run_id, segment_id, response_id, call_id, headers)
-        result = current_runtime().work_run_store.write_journal.find_undo(source.id, revision=revision)
+        journal = current_runtime().work_run_store.write_journal
+        result = journal.find_undo(source.id, revision=revision)
+        public_result = journal.public_undo_result(result) if result is not None else None
     except ProjectProposalError as exc:
         raise HTTPException(status_code=409, headers=headers, detail={
             "code": exc.code, "message": "The saved undo result could not be verified.",
@@ -2530,7 +2534,7 @@ async def get_write_undo_result(
         }) from None
     if result is None:
         raise HTTPException(status_code=404, headers=headers, detail="Workspace undo result not found.")
-    return JSONResponse({"result": result.public_undo_result()}, headers=headers)
+    return JSONResponse({"result": public_result}, headers=headers)
 
 
 @router.get("/api/conversations/{conversation_id}/work-runs/{run_id}/write-recovery")
@@ -3079,6 +3083,23 @@ def retained_original_payload(review: RetainedOriginalReview) -> dict:
     return {**review.public_result(), "owner": owner}
 
 
+def retained_original_owner_removed(attempt: ProjectWriteAttempt) -> bool:
+    """Recognize an absent owner without treating an unreadable saved conversation as deleted."""
+    runtime = current_runtime()
+    manager = runtime.conversation_manager
+    if manager.get(attempt.conversation_id) is None:
+        try:
+            path, _ = manager.saved_transcript(attempt.conversation_id)
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return path.parent.is_dir()
+        except (OSError, ValueError):
+            return False
+        return False
+    return not runtime.work_run_store.has_saved_run(attempt.run_id)
+
+
 @contextmanager
 def retained_original_errors() -> Iterator[dict[str, str]]:
     """Use the same non-cacheable retention error contract for all review and decision paths."""
@@ -3102,6 +3123,7 @@ async def get_retained_originals(
     request: Request, workspace_session_id: Annotated[str, Query(min_length=1)],
     workspace_revision: Annotated[int, Query(ge=0)], conversation_id: str | None = None,
     offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    include_resolved: bool = False,
 ):
     """List verified retained originals for the selected Workspace, including orphaned receipts."""
     journal = current_runtime().work_run_store.write_journal
@@ -3113,7 +3135,7 @@ async def get_retained_originals(
     with retained_original_errors() as headers:
         reviews, next_offset, unverifiable = await until_disconnect(
             request, list_retained_originals, journal, workspace_for, project_protected_paths(),
-            offset=offset, limit=limit,
+            offset=offset, limit=limit, include_resolved=include_resolved,
         )
         return JSONResponse({
             "items": [retained_original_payload(review) for review in reviews],
@@ -3136,6 +3158,7 @@ async def get_retained_original(
     with retained_original_errors() as headers:
         review = await until_disconnect(
             request, review_retained_original, journal, attempt_id, workspace_for, project_protected_paths(),
+            owner_removed=retained_original_owner_removed,
         )
         if review is None:
             raise HTTPException(status_code=404, detail="Retained original not found.")
@@ -3148,7 +3171,7 @@ async def decide_retained_original(
     workspace_session_id: Annotated[str, Query(min_length=1)], workspace_revision: Annotated[int, Query(ge=0)],
     conversation_id: str | None = None,
 ):
-    """Discard the exact reviewed original using the selected Workspace and durable cleanup request."""
+    """Execute the exact reviewed retention decision under the selected Workspace authority."""
     runtime = current_runtime()
     journal = runtime.work_run_store.write_journal
 
@@ -3156,8 +3179,8 @@ async def decide_retained_original(
         """Resolve the same live Workspace, including a browser draft without a conversation."""
         return retained_original_workspace(conversation_id, workspace_session_id, workspace_revision)
 
-    async def apply() -> RetainedOriginalReview | None:
-        """Serialize discard with inverse publication and recovery while holding local authority."""
+    async def apply() -> dict | None:
+        """Serialize decisions with inverse publication and recovery while holding local authority."""
         async with runtime.project_write_recovery_lock:
             workspace = workspace_for()
             require_workspace_idle(workspace)
@@ -3166,18 +3189,49 @@ async def decide_retained_original(
                 if owner is None:
                     leases.callback(claim_workspace(workspace))
                 else:
+                    if payload.action == "restore":
+                        require_resolved_work_wait(owner)
                     operation = runtime.context_recovery.begin(owner)
                     leases.callback(operation.close)
                     operation.release_workspace = claim_workspace(workspace)
-                return await discard_retained_original(
-                    journal, attempt_id, payload.expected_revision, workspace_for, project_protected_paths(),
-                )
+                protected = project_protected_paths()
+                if payload.action == "restore":
+                    restored = await restore_retained_original(
+                        journal, attempt_id, payload.expected_revision, workspace_for, protected,
+                        owner_removed=retained_original_owner_removed,
+                    )
+                    if restored is None:
+                        return None
+                    review, result = restored
+                    return {**retained_original_payload(review), "result": result.public_undo_result()}
+                if payload.action == "discard":
+                    review = await discard_retained_original(
+                        journal, attempt_id, payload.expected_revision, workspace_for, protected,
+                        owner_removed=retained_original_owner_removed,
+                    )
+                else:
+                    review = await review_retained_original(
+                        journal, attempt_id, workspace_for, protected, owner_removed=retained_original_owner_removed,
+                    )
+                    if review is None:
+                        return None
+                    if review.revision != payload.expected_revision or payload.action not in review.actions:
+                        raise ProjectProposalError("project_retained_original_review_changed")
+                    if payload.action == "forget":
+                        if not retained_original_owner_removed(review.attempt):
+                            raise ProjectProposalError("project_retained_original_review_changed")
+                        count = journal.forget_resolved_family(review.attempt, review.resolved_family)
+                        return {"id": attempt_id, "forgotten": count}
+                    review = await recheck_retained_restoration(
+                        journal, review, workspace_for, protected, owner_removed=retained_original_owner_removed,
+                    )
+                return retained_original_payload(review) if review is not None else None
 
     with retained_original_errors() as headers:
-        review = await until_disconnect(request, apply)
-        if review is None:
+        result = await until_disconnect(request, apply)
+        if result is None:
             raise HTTPException(status_code=404, detail="Retained original not found.")
-        return JSONResponse(retained_original_payload(review), headers=headers)
+        return JSONResponse(result, headers=headers)
 
 
 @router.get("/api/workspace")

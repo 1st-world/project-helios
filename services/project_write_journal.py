@@ -378,15 +378,14 @@ class ProjectWriteAttempt:
 
 
 def require_undo_source_eligibility(attempt: ProjectWriteAttempt) -> None:
-    """Require a settled model write with intact custody where an inverse needs it."""
-    if attempt.undo_of is None:
-        if attempt.kind == "delete":
-            if (_retained_deletion(attempt) and attempt.artifact_id is not None
-                    and attempt.discard_requested_at is None and attempt.artifacts_cleaned_at is None):
-                return
-        elif (attempt.status == "applied" and attempt.kind in {"edit", "create", "rename"}
-              and (attempt.artifact_id is None or attempt.artifacts_cleaned_at is not None)):
+    """Require a settled model write or a deletion with intact retained custody."""
+    if attempt.kind == "delete":
+        if (_retained_deletion(attempt) and attempt.artifact_id is not None
+                and attempt.discard_requested_at is None and attempt.artifacts_cleaned_at is None):
             return
+    elif (attempt.undo_of is None and attempt.status == "applied" and attempt.kind in {"edit", "create", "rename"}
+          and (attempt.artifact_id is None or attempt.artifacts_cleaned_at is not None)):
+        return
     raise ProjectProposalError("project_undo_unavailable")
 
 
@@ -398,7 +397,7 @@ def _retained_deletion(attempt: ProjectWriteAttempt) -> bool:
 
 def _validate_undo_pair(source: ProjectWriteAttempt, inverse: ProjectWriteAttempt) -> None:
     """Verify a sealed inverse against its original immutable receipt, including both rename entries."""
-    if (source.undo_of is not None or inverse.undo_of != source.id
+    if ((source.undo_of is not None and source.kind != "delete") or inverse.undo_of != source.id
             or not (source.status == "applied" or _retained_deletion(source))
             or inverse.kind != _INVERSE_KINDS.get(source.kind)
             or (inverse.artifact_id is not None and inverse.artifact_id == source.artifact_id and inverse.kind != "restore")
@@ -559,7 +558,13 @@ class ProjectWriteJournal:
         """Read a private attempt independently of the lifetime of its run."""
         attempt = self._read_record(attempt_id)
         if attempt.undo_of is not None:
-            _validate_undo_pair(self._read_record(attempt.undo_of), attempt)
+            source = self._read_record(attempt.undo_of)
+            if source.undo_of is not None:
+                ancestor = self._read_record(source.undo_of)
+                if ancestor.undo_of is not None or source.kind != "delete" or attempt.kind != "restore":
+                    raise ProjectProposalError("project_write_journal_unavailable")
+                _validate_undo_pair(ancestor, source)
+            _validate_undo_pair(source, attempt)
         return attempt
 
     def _read_record(self, attempt_id: str) -> ProjectWriteAttempt:
@@ -610,6 +615,15 @@ class ProjectWriteJournal:
             if revision is None or inverse.review_sha256 == revision:
                 return inverse
         return None
+
+    def public_undo_result(self, attempt: ProjectWriteAttempt) -> dict:
+        """Project the original local inverse and any later restoration of its retained deletion."""
+        result = attempt.public_undo_result()
+        if attempt.kind == "delete":
+            restoration = self.find_undo(attempt.id)
+            if restoration is not None:
+                result["restoration_result"] = restoration.public_undo_result()
+        return result
 
     def require_undo_source(self, source: ProjectWriteAttempt) -> None:
         """Require an unchanged source receipt which is not already being reversed."""
@@ -795,10 +809,13 @@ class ProjectWriteJournal:
         )
         return [identity for identity, run_id in rows if identity not in self._active_undos and not self._may_publish(run_id)]
 
-    def retained_deletion_ids(self, root: str, *, offset: int, limit: int) -> tuple[list[str], int | None]:
+    def retained_deletion_ids(
+        self, root: str, *, offset: int, limit: int, include_resolved: bool = False,
+    ) -> tuple[list[str], int | None]:
         """Page candidate deletion receipts for a selected root without interpreting their evidence."""
+        custody = "" if include_resolved else "artifacts_cleaned_at IS NULL AND "
         rows = self.connection.execute(
-            f"SELECT id FROM work_project_writes WHERE artifacts_cleaned_at IS NULL AND {_RETAINED_DELETION} "
+            f"SELECT id FROM work_project_writes WHERE {custody}{_RETAINED_DELETION} "
             f"AND ({_DELETION_EVIDENCE}) AND {_EVIDENCE_WORKSPACE_ROOT}=? ORDER BY rowid DESC LIMIT ? OFFSET ?",
             (root, limit + 1, offset),
         ).fetchall()
@@ -857,29 +874,75 @@ class ProjectWriteJournal:
                 return self.get(current.id)
             return current
 
+    def resolved_family(self, attempt: ProjectWriteAttempt) -> tuple[str, ...]:
+        """Find a completely settled, verified family with no outstanding artifact obligations."""
+        if self.get(attempt.id) != attempt:
+            raise ProjectProposalError("project_write_recovery_changed")
+        root = attempt
+        while root.undo_of is not None:
+            root = self.get(root.undo_of)
+        identities = []
+
+        def collect(parent: ProjectWriteAttempt) -> bool:
+            """Check all linked retries and restoration descendants before removing any record."""
+            if parent.id in identities or self.has_live_run(parent):
+                return False
+            if parent.status not in {"applied", "unchanged"} and not _retained_deletion(parent):
+                return False
+            identities.append(parent.id)
+            children = [self.get(identity) for (identity,) in self.connection.execute(
+                f"SELECT id FROM work_project_writes WHERE undo_of=? OR {_EVIDENCE_UNDO_SOURCE}=? ORDER BY rowid",
+                (parent.id, parent.id),
+            )]
+            if any(child.undo_of != parent.id for child in children):
+                raise ProjectProposalError("project_write_journal_unavailable")
+            if (parent.discard_requested_at is not None
+                    and any(child.status in {"pending", "applied", "needs_recovery"} for child in children)):
+                return False
+            if parent.artifact_id is not None and parent.kind != "restore" and parent.artifacts_cleaned_at is None:
+                consumed = _retained_deletion(parent) and any(
+                    child.kind == "restore" and child.status == "applied" for child in children
+                )
+                if not consumed:
+                    return False
+            return all(collect(child) for child in children)
+
+        if not collect(root) or attempt.id not in identities:
+            return ()
+        dispatch_ids = {identity for (identity,) in self.connection.execute(
+            "SELECT id FROM work_project_writes WHERE run_id=? AND response_id=? AND call_id=? AND execution_revision=?",
+            (root.run_id, root.response_id, root.call_id, root.execution_revision),
+        )}
+        if dispatch_ids != set(identities):
+            raise ProjectProposalError("project_write_journal_unavailable")
+        return tuple(identities)
+
+    def forget_resolved_family(self, attempt: ProjectWriteAttempt, expected_family: tuple[str, ...]) -> int:
+        """Delete an explicitly released family in one transaction after revalidating every receipt."""
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            identities = self.resolved_family(attempt)
+            if not identities or identities != expected_family:
+                raise ProjectProposalError("project_write_recovery_changed")
+            self.connection.executemany(
+                "DELETE FROM work_project_writes WHERE id=?", [(identity,) for identity in reversed(identities)],
+            )
+            return len(identities)
+
     def forget_resolved(self, owner_id: str, *, conversation: bool = False) -> None:
-        """Remove resolved records whose cleanup does not depend on retained artifact evidence."""
+        """Remove settled history while keeping retained-original decisions independently replayable."""
         owner_column = "conversation_id" if conversation else "run_id"
         rows = self.connection.execute(
-            f"SELECT {JOURNAL_COLUMNS} FROM work_project_writes "
-            f"WHERE {owner_column}=? AND (status IN ('applied', 'unchanged') OR "
-            f"(status='needs_recovery' AND acknowledged_at IS NOT NULL AND artifacts_cleaned_at IS NOT NULL AND ({_DELETION_EVIDENCE}))) "
-            "AND undo_of IS NULL AND NOT EXISTS(SELECT 1 FROM work_project_writes AS child "
-            "WHERE child.undo_of=work_project_writes.id OR (CASE WHEN json_valid(child.evidence) "
-            "THEN json_extract(child.evidence, '$.undo_of') END)=work_project_writes.id)",
-            (owner_id,),
+            f"SELECT id FROM work_project_writes WHERE {owner_column}=? AND undo_of IS NULL", (owner_id,),
         ).fetchall()
-        for row in rows:
+        for (identity,) in rows:
             try:
-                attempt = ProjectWriteAttempt.from_row(row)
+                identities = self.resolved_family(self.get(identity))
+                if any(_retained_deletion(self.get(item)) for item in identities):
+                    continue
             except ProjectProposalError:
                 continue
-            if attempt.artifact_id is None or attempt.artifacts_cleaned_at is not None:
-                self.connection.execute(
-                    "DELETE FROM work_project_writes WHERE id=? AND status=? AND artifacts_cleaned_at IS ? "
-                    "AND evidence=? AND evidence_sha256=?",
-                    (attempt.id, attempt.status, attempt.artifacts_cleaned_at, *row[-2:]),
-                )
+            self.connection.executemany("DELETE FROM work_project_writes WHERE id=?", [(item,) for item in reversed(identities)])
 
     def settle(
         self, attempt: ProjectWriteAttempt, outcome: WriteOutcome, reason: str, *, recovery: bool = False,
