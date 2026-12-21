@@ -4434,7 +4434,7 @@ async def estimate_saved_context(payload: ContextEstimateRequest, request: Reque
 
     async def estimate() -> int:
         """Load retained observations on the thread that owns the SQLite connection."""
-        builder = PromptBuilder(runtime.work_run_store, conversation_id)
+        builder = PromptBuilder(runtime.work_run_store, conversation_id, reply_tools=tools)
         return await run_local(estimate_inputs, builder.with_loaded_observations(history[start:]))
 
     try:
@@ -5080,7 +5080,7 @@ async def prepare_chat(
     reply_progress = progress or MemoryPreparation(lambda: None)
     replay = None
     try:
-        builder = PromptBuilder(runtime.work_run_store, conversation.id)
+        builder = PromptBuilder(runtime.work_run_store, conversation.id, reply_tools=exploration_tools)
         history = [replace(message) for message in request_messages[:history_end]]
         original_context = builder.build(
             history,

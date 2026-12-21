@@ -90,21 +90,26 @@ class WorkspaceRefresh:
     checkpoint: WorkspaceCheckpoint
     overview: str
     observations: list[dict]
+    overview_changed: bool = False
+    changed_pages: frozenset[int] = frozenset()
 
     def message(self) -> dict:
         """Present current evidence and explicit coverage as provider-neutral data."""
         results = []
-        for observation in self.observations:
+        for index, observation in enumerate(self.observations):
             result = json.loads(observation["output"])
             result.pop("next_cursor", None)
             results.append({
                 "tool": observation["tool"], "arguments": observation["arguments"], "result": result,
+                **({"page_changed": True} if index in self.changed_pages else {}),
             })
+        change = "The root overview changed." if self.overview_changed else "Workspace evidence changed."
         return {
             "role": "user",
             "content": (
-                "Refreshed Workspace observations (JSON data). Earlier attempts and cursors were retired. "
-                "Continue the original request. Use current project tools for missing or partial results.\n"
+                f"Refreshed Workspace observations (JSON data). {change} "
+                "Reassess the original request against current results. Preserve external changes. "
+                "Old cursors and edit references expired. Recheck missing or partial results as needed.\n"
                 + json.dumps(results, ensure_ascii=False, separators=(",", ":"))
             ),
         }
@@ -263,19 +268,23 @@ def prepare_workspace_refresh(workspace, protected, saved: dict, observations: l
         raise _evidence_unverified()
     checkpoint = require_workspace_authority(workspace, protected, saved, for_resume=True)
     fresh = []
-    seen = set()
+    pages = {}
+    changed_pages = set()
     deadline = monotonic() + RECHECK_SECONDS
     try:
         overview = build_project_overview(workspace, protected, require_available=True)
         with closing(ProjectReader(workspace.root, protected, options=workspace.read_options)) as reader:
             limits = reader.limits
-            for name, arguments, _, _ in _replay_pages(observations):
+            for name, arguments, previous, _ in _replay_pages(observations):
                 if arguments.get("cursor"):
                     continue
                 key = (name, json.dumps(arguments, ensure_ascii=False, sort_keys=True))
-                if key in seen:
+                prior = _comparable_page(previous, name, arguments)
+                if key in pages:
+                    index, page = pages[key]
+                    if prior != page:
+                        changed_pages.add(index)
                     continue
-                seen.add(key)
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise _evidence_unverified()
@@ -293,6 +302,10 @@ def prepare_workspace_refresh(workspace, protected, saved: dict, observations: l
                 if cursor:
                     reader.discard_cursor(cursor)
                 _require_verifiable_page(result, deadline)
+                page = _comparable_page(result, name, arguments)
+                pages[key] = (len(fresh), page)
+                if prior != page:
+                    changed_pages.add(len(fresh))
                 fresh.append({
                     "tool": FUNCTION_PREFIX + name, "arguments": arguments,
                     "output": json.dumps(result, ensure_ascii=False, separators=(",", ":")),
@@ -302,4 +315,5 @@ def prepare_workspace_refresh(workspace, protected, saved: dict, observations: l
             raise _evidence_unverified()
     except (AttributeError, KeyError, OSError, TypeError, ValueError):
         raise _evidence_unverified() from None
-    return WorkspaceRefresh(checkpoint, overview, fresh)
+    overview_changed = sha256(overview.encode("utf-8")).hexdigest() != saved["workspace_overview_sha256"]
+    return WorkspaceRefresh(checkpoint, overview, fresh, overview_changed, frozenset(changed_pages))

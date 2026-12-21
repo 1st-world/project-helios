@@ -344,10 +344,10 @@ class ConversationMemoryService:
         """Expose activation and planning information without private connection data."""
         return self.describe_summary_policy(self._profile(profile_id))
 
-    def _prompt_builder(self, conversation_id: str | None) -> PromptBuilder:
+    def _prompt_builder(self, conversation_id: str | None, *, reply_tools: list[dict] | None = None) -> PromptBuilder:
         """Resolve durable work context through the request's shared run store."""
         return PromptBuilder(
-            getattr(self.ai_service, "work_run_store", None), conversation_id,
+            getattr(self.ai_service, "work_run_store", None), conversation_id, reply_tools=reply_tools,
         )
 
     @staticmethod
@@ -750,7 +750,7 @@ class ConversationMemoryService:
         progress: MemoryPreparation | None = None,
     ) -> tuple[str, list[dict]]:
         """Apply memory thresholds and enforce blocking without forcing history summaries."""
-        builder = self._prompt_builder(conversation.id)
+        builder = self._prompt_builder(conversation.id, reply_tools=reply_tools)
         limit = (
             input_limit
             if input_limit is not None else self.context_budget.input_limit

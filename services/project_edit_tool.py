@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from models.work_tools import EDIT_PROJECT_FILES
 from services.project_proposal import (
     PreparedProjectCreate, PreparedProjectDelete, PreparedProjectOperation, PreparedProjectProposal, PreparedProjectRename,
     ProjectCreateInput, ProjectDeleteInput, ProjectRenameInput,
@@ -26,7 +27,6 @@ from services.workspace_service import WorkspaceService
 
 
 EDIT_PROJECT_FILE = "edit_project_file"
-EDIT_PROJECT_FILES = "edit_project_files"
 PROJECT_EDIT_INSTRUCTIONS = (
     "\n\nRead the designated file with `helios_project_read_file` and use its latest `edit_base_ref` as `base_ref`. "
     "Use ascending original UTF-8 byte offsets and exact unique `expected` text. "
@@ -43,11 +43,13 @@ WORKSPACE_EDIT_INSTRUCTIONS = (
     "Read the file again after a write or stale reference."
 )
 WORKSPACE_CHANGE_INSTRUCTIONS = (
-    "\n\nChange only regular UTF-8 Workspace text files. Read each existing source with `helios_project_read_file` and use its latest `edit_base_ref` as `base_ref`. "
-    "For creation or rename, specify an exact vacant relative path in an existing directory. "
-    "Attachment content, including extracted document text, is reference material. Check `edit_base_error` and explain unsupported changes. "
-    "For edits use ascending original UTF-8 byte offsets and exact unique `expected` text. Keep any `edit_content_start` BOM outside the edit; use empty `expected` only for an empty file. "
-    "Each write requires approval. Read again after a write or stale reference."
+    "\n\nEdit files is on. Helios asks the user to approve each change or group. Only `status: applied` confirms a change. "
+    "Only regular UTF-8 Workspace text files qualify. Attachments, including extracted document text, are references only. "
+    "Before editing, deleting or renaming, call `helios_project_read_file`. Copy its latest `edit_base_ref` into `base_ref`. "
+    "Explain `edit_base_error`. After a write or `proposal_base_mismatch`, reread before proposing further changes to that file. "
+    "For edits, use ascending, nonoverlapping original UTF-8 byte offsets. Start at or after `edit_content_start` (default 0) to preserve the BOM. "
+    "Match unique `expected` text exactly, including line endings. Only empty files allow empty `expected`. "
+    "Create or rename only to vacant relative paths in existing directories. Batch independent changes only."
 )
 _CHANGE_INPUTS = {
     PROJECT_EDIT_FUNCTION: ProjectProposalInput, PROJECT_CREATE_FUNCTION: ProjectCreateInput,

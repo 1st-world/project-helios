@@ -79,6 +79,8 @@ Only Provider-supplied `summary_text` is handled. It is not raw internal reasoni
 
 The [Work tools registry](../../services/work_tool_registry.py) resolves the user's selections and scoped dependencies into the function definitions and instructions for a request. Composer estimates, input checks, and Explore share that contract, and the run stores the resolved scope and function definitions for **Resume** and model handoff.
 
+The [prompt builder](../../services/prompt_builder.py) uses the current functions and publicly selectable tools to explain missing access, including on the first turn. Without live reads, it suggests attaching files or enabling **Tools → Explore project**, connecting a Workspace if needed. Explore alone grants read access. The internal editing grant requires a fresh read reference for existing files and a confirmed `applied` result before reporting a change. Prior observations, attachments, and chat consent grant no access.
+
 **Automatic reading** reads custom exclusions from a user-managed `.heliosignore` at the Workspace root, using UTF-8 and case-sensitive `.gitignore`-style patterns. Without that file, the custom exclusion list is empty. **Exclude hidden paths** starts **Off** and saves per conversation. `.gitignore` is a regular project file under this policy. Older bindings retain their hidden-path setting. Checkpoints and write evidence that depended on Git rules cannot supply current authority.
 
 Explicit inclusions (`!`) in `.heliosignore` can override the selected defaults once the parent folders are included. [ProjectAccess](../../services/project_access.py) always excludes `.git`, symbolic links, junctions, hard links, paths outside the Workspace, and protected host paths (Helios credentials, backups, runtime stores, registry staging files, SQLite sidecars, and roots inside protected folders). On Windows, checks use the on-disk spelling and reject 8.3 aliases. Enforcement runs at the application layer, while explicit attachment selection uses separate access rules.
@@ -114,7 +116,9 @@ During searches and reads, the host requests progress for the specific call, and
 
 ### Evidence refresh and continuation
 
-[Workspace evidence checks](../../services/work_resume_evidence.py) verify the run's authority before checking for changes within the recorded scope. Initial and resumed Explore apply the same checks after Provider client preparation and before adopting a final answer. When evidence changes, Explore can automatically open one refreshed segment under the same run and accumulated time, preparing input with the current evidence and opening a new local session as needed while preserving original calls and results in work history.
+[Workspace evidence checks](../../services/work_resume_evidence.py) verify the run's authority before checking for changes within the recorded scope. Initial and resumed Explore apply the same checks after Provider client preparation and before adopting a final answer. With automatic reads, an active run can open one refreshed segment before the first applied change. It keeps the original calls, results, and cumulative usage in work history.
+
+The refreshed input identifies a changed root overview and marks changed first pages with `page_changed`. It supplies current results within the original scope, omitting old cursors and edit references. A later page can change while the first page stays the same. The model must reassess the request and check incomplete coverage as needed. A pending file-change decision cannot transfer to a different target revision. Changed evidence after an applied write currently blocks automatic refresh.
 
 When the run completes, the store saves the latest refresh observations in `work_refresh_observations` before clearing the private continuation input. Follow-up turns and memory summaries place those observations before later tool results, and the observations are removed when the run is deleted.
 

@@ -6,7 +6,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 EXPLORE_PROJECT: Literal["explore_project"] = "explore_project"
-WorkToolChoices = Annotated[tuple[Literal["explore_project"], ...], Field(max_length=1)]
+EDIT_PROJECT_FILES = "edit_project_files"
+SelectableWorkTool = Literal["explore_project"]
+WorkToolChoices = Annotated[tuple[SelectableWorkTool, ...], Field(max_length=1)]
 
 
 class WorkToolsSelection(BaseModel):
