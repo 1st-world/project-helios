@@ -26,7 +26,7 @@ export function memoryWaitingLabel(source) {
   return phaseLabels.waiting;
 }
 
-export function workProgressLabel(event = {}) {
+export function workProgressLabel(event = {}, goals) {
   if (event.type === 'cancel_requested') return phaseLabels.stopping;
   if (event.type === 'pause_requested') return phaseLabels.pausing;
   if (event.type === 'reasoning_summary') return phaseLabels.reasoning;
@@ -34,7 +34,12 @@ export function workProgressLabel(event = {}) {
   if (event.type === 'work_usage') return 'Processing model response';
   if (event.type === 'delta') return phaseLabels.finalizing;
   if (event.phase === 'model') return phaseLabels.waiting;
-  if (event.phase === 'workspace_refreshed') return 'Using updated Workspace evidence';
+  if (event.phase === 'workspace_refreshed') {
+    const used = event.automatic_refresh_count;
+    const limit = goals?.automatic_refresh_limit;
+    return Number.isSafeInteger(used) && used > 0 && Number.isSafeInteger(limit) && limit >= used
+      ? `Workspace refreshed · ${used} of ${limit}` : 'Using updated Workspace evidence';
+  }
   if (event.phase === 'tool_completed' && event.approval_outcome === 'skipped_after_workspace_change') return 'Workspace changed';
   if (event.phase === 'tool_completed') return event.failed ? 'Tool reported a problem' : 'Preparing next step';
   if (event.phase === 'tool' || event.phase === 'tool_progress') {

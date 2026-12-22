@@ -15,13 +15,24 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
   const dialog = $('#work-tools-settings-dialog');
   const form = $('#work-tools-settings-form');
   const approval = $('#work-tools-read-approval');
+  const policy = $('#work-tools-change-policy');
+  const refreshLimit = $('#work-tools-refresh-limit');
   const validation = createFieldValidation(form, updateValidity);
   initializeHelpPopovers(dialog);
   let applied = {};
   let readApproval = 'automatic';
+  let changePolicy = 'refresh_evidence';
+  let draftPolicy = changePolicy;
+  let automaticLimit = 1;
+
+  function refreshEnabled() {
+    return approval.value !== 'ask' && draftPolicy === 'refresh_evidence';
+  }
 
   function hasChanges() {
-    return approval.value !== readApproval || fields.some(([id, key]) => {
+    if (approval.value !== readApproval || (approval.value !== 'ask' && draftPolicy !== changePolicy)) return true;
+    if (refreshEnabled() && (refreshLimit.validity.badInput || refreshLimit.valueAsNumber !== automaticLimit)) return true;
+    return fields.some(([id, key]) => {
       const input = $(`#${id}`);
       const value = input.value === '' ? undefined : input.valueAsNumber;
       return input.validity.badInput || value !== applied[key];
@@ -36,6 +47,16 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
     const busy = isGenerating();
     for (const [id] of fields) $(`#${id}`).disabled = busy;
     approval.disabled = busy;
+    const ask = approval.value === 'ask';
+    policy.value = ask ? 'pause_for_review' : draftPolicy;
+    policy.disabled = busy || ask;
+    refreshLimit.disabled = busy || !refreshEnabled();
+    $('#work-tools-change-policy-hint').textContent = ask
+      ? 'Work pauses when results become outdated. Reading again requires your approval.'
+      : refreshEnabled()
+        ? 'Recheck affected results and continue. Additional model calls may incur charges.'
+        : 'Pause when results become outdated. Resume to refresh and continue.';
+    validation.refresh();
     updateApplyButton();
     const status = $('#work-tools-settings-status');
     const message = busy ? 'Settings are read-only while a response is being generated.' : '';
@@ -46,25 +67,33 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
   function restoreDraft() {
     validation.reset();
     approval.value = readApproval;
+    draftPolicy = changePolicy;
+    refreshLimit.value = String(automaticLimit);
     for (const [id, key] of fields) {
       const value = applied[key];
       $(`#${id}`).value = value == null ? '' : String(value);
     }
-    updateApplyButton();
+    updateState();
+  }
+
+  function integerRange(value) {
+    return value > Number.MAX_SAFE_INTEGER
+      ? `Enter a whole number no greater than ${Number.MAX_SAFE_INTEGER.toLocaleString()}`
+      : 'Enter a whole number of at least 1';
   }
 
   function updateValidity() {
+    refreshLimit.setCustomValidity('');
+    if (refreshEnabled() && (!Number.isSafeInteger(refreshLimit.valueAsNumber) || refreshLimit.valueAsNumber < 1)) {
+      refreshLimit.setCustomValidity(`${integerRange(refreshLimit.valueAsNumber)}.`);
+    }
     for (const [id, key] of fields) {
       const input = $(`#${id}`);
       input.setCustomValidity('');
       const modelCallLimit = key === 'max_model_calls';
       if (input.validity.badInput || (input.value !== '' && (!Number.isFinite(input.valueAsNumber) || input.valueAsNumber <= 0
           || (modelCallLimit && !Number.isSafeInteger(input.valueAsNumber))))) {
-        const range = modelCallLimit
-          ? input.valueAsNumber > Number.MAX_SAFE_INTEGER
-            ? `Enter a whole number no greater than ${Number.MAX_SAFE_INTEGER.toLocaleString()}`
-            : 'Enter a whole number of at least 1'
-          : 'Enter a number greater than 0';
+        const range = modelCallLimit ? integerRange(input.valueAsNumber) : 'Enter a number greater than 0';
         input.setCustomValidity(`${range}, or leave blank for ${modelCallLimit ? 'no limit' : 'no target'}.`);
       }
     }
@@ -80,20 +109,25 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
   function open({ focusLimits = false } = {}) {
     $('#work-tools').open = false;
     restoreDraft();
-    updateState();
     dialog.showModal();
     if (focusLimits && !isGenerating()) $('#work-tools-call-limit').focus();
   }
 
   $('#work-tools-settings').onclick = open;
   form.addEventListener('input', updateApplyButton);
-  form.addEventListener('change', updateApplyButton);
+  form.addEventListener('change', ({ target }) => {
+    if (target === policy && !policy.disabled) draftPolicy = policy.value;
+    if (target === approval || target === policy) updateState();
+    else updateApplyButton();
+  });
   form.onsubmit = event => {
     event.preventDefault();
     if (isGenerating() || !hasChanges() || !validation.showErrors()) return;
     applied = Object.fromEntries(fields.map(([id, key]) => [key, $(`#${id}`).valueAsNumber])
       .filter(([, value]) => Number.isFinite(value)));
     readApproval = approval.value;
+    if (readApproval !== 'ask') changePolicy = draftPolicy;
+    if (refreshEnabled()) automaticLimit = refreshLimit.valueAsNumber;
     dialog.close();
     toast('Work tools settings applied.', 'success');
   };
@@ -104,6 +138,16 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
     $('#work-tools-trigger').focus({ preventScroll: true });
   });
   restoreDraft();
-  updateState();
-  return { limits: () => ({ ...applied }), readApproval: () => readApproval, beforeDialogClose, updateState, open };
+
+  function workspaceChangePolicy() {
+    return readApproval === 'ask' ? 'pause_for_review' : changePolicy;
+  }
+
+  function limits() {
+    const goals = { ...applied };
+    if (workspaceChangePolicy() === 'refresh_evidence' && automaticLimit !== 1) goals.automatic_refresh_limit = automaticLimit;
+    return goals;
+  }
+
+  return { limits, readApproval: () => readApproval, workspaceChangePolicy, beforeDialogClose, updateState, open };
 }

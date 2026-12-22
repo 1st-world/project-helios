@@ -53,7 +53,12 @@ function approvalFields(run, previous) {
   return { pending_approval, pending_change_review, action };
 }
 
-export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () => ({}), getReadApproval = () => 'automatic', proposalReview, writeRecovery, onAction = () => {}, renderContent = render => render(), onPausedChange = () => {}, onApprovalChange = () => {}, onSelectionChange = () => {} }) {
+export function createWorkRuns({
+  getWorkspace, chooseWorkspace, getLimits = () => ({}), getReadApproval = () => 'automatic',
+  getWorkspaceChangePolicy = () => 'refresh_evidence', proposalReview, writeRecovery,
+  onAction = () => {}, renderContent = render => render(), onPausedChange = () => {},
+  onApprovalChange = () => {}, onSelectionChange = () => {}
+}) {
   const choice = $('#explore-project');
   const tools = $('#work-tools');
   const switches = new Map([...tools.querySelectorAll('input[data-work-tool]')].map(input => {
@@ -170,6 +175,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     const goals = getLimits();
     if (Object.keys(goals).length) selected.exploration_limits = goals;
     if (getReadApproval() === 'ask') selected.project_read_approval = 'ask';
+    selected.workspace_change_policy = getWorkspaceChangePolicy();
     return selected;
   }
 
@@ -1227,9 +1233,10 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
     if (event.type === 'work_progress') {
       card.activeTool = null;
       if (event.phase !== 'model') card.memorySource = null;
-      card.phase = card.memorySource ? memoryWaitingLabel(card.memorySource) : workProgressLabel(event);
+      card.phase = card.memorySource ? memoryWaitingLabel(card.memorySource) : workProgressLabel(event, card.run.goals);
       card.loaded = false;
       if (event.phase === 'workspace_refreshed') {
+        card.run.automatic_refresh_count = event.automatic_refresh_count;
         card.run.execution_segment_id = segmentId;
         card.run.execution_revision = event.execution_revision;
         card.run.execution_segments = event.execution_segments;

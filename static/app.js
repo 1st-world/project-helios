@@ -31,6 +31,7 @@ const exploration = createWorkRuns({
   chooseWorkspace: workspace.chooseWorkspace,
   getLimits: () => workToolSettings.limits(),
   getReadApproval: () => workToolSettings.readApproval(),
+  getWorkspaceChangePolicy: () => workToolSettings.workspaceChangePolicy(),
   proposalReview: createWorkProposalReview(),
   writeRecovery: createWorkWriteRecovery(),
   onSelectionChange: () => contextUsage.refresh({ force: true }),

@@ -161,7 +161,7 @@
     <div class="dialog-heading"><div><i data-lucide="tool-case" aria-hidden="true"></i><h2 id="work-tools-settings-title">Work tools</h2></div><button class="dialog-close" type="button" data-close-dialog="work-tools-settings-dialog" aria-label="Close Work tools settings" title="Close Work tools settings"><i data-lucide="x" aria-hidden="true"></i></button></div>
     <form id="work-tools-settings-form" class="work-tools-settings-form" novalidate>
       <div class="work-tools-settings-body">
-        <div class="info-callout"><i data-lucide="info" aria-hidden="true"></i><p>Use the Tools menu to turn tools on or off.</p></div>
+        <div class="info-callout"><i data-lucide="info" aria-hidden="true"></i><p>These settings apply to new runs across chats until you reload this page.</p></div>
         <section class="work-tools-settings-group" aria-labelledby="work-tools-run-title">
           <div class="work-tools-settings-heading"><div class="dialog-section-title"><h3 id="work-tools-run-title">Run limits &amp; targets</h3><button class="help-popover-trigger" type="button" popovertarget="work-tools-help-limits" aria-controls="work-tools-help-limits" aria-expanded="false" aria-label="About run limits and targets" title="About run limits and targets"><i data-lucide="info" aria-hidden="true"></i></button></div></div>
           <div class="work-tools-settings-content">
@@ -178,7 +178,9 @@
         <section class="work-tools-settings-group" aria-labelledby="work-tools-scope-title">
           <div class="work-tools-settings-heading"><div class="dialog-section-title"><h3 id="work-tools-scope-title">Explore project</h3><button class="help-popover-trigger" type="button" popovertarget="work-tools-help-explore" aria-controls="work-tools-help-explore" aria-expanded="false" aria-label="About Explore project" title="About Explore project"><i data-lucide="info" aria-hidden="true"></i></button></div></div>
           <div class="work-tools-settings-content">
-            <div class="work-tools-setting"><div class="work-tools-setting-copy"><span id="work-tools-read-approval-label" class="work-tools-setting-label">Read approval</span><small id="work-tools-read-approval-hint">Applies when Explore project starts a new run.</small></div><div class="field-control"><select id="work-tools-read-approval" aria-labelledby="work-tools-read-approval-label" aria-describedby="work-tools-read-approval-hint"><option value="automatic">Automatic</option><option value="ask">Ask before each read</option></select></div></div>
+            <div class="work-tools-setting"><div class="work-tools-setting-copy"><span id="work-tools-read-approval-label" class="work-tools-setting-label">Read approval</span><small id="work-tools-read-approval-hint">Choose whether to approve each folder listing, search or file read.</small></div><div class="field-control"><select id="work-tools-read-approval" aria-labelledby="work-tools-read-approval-label" aria-describedby="work-tools-read-approval-hint"><option value="automatic">Automatic</option><option value="ask">Ask before each read</option></select></div></div>
+            <div class="work-tools-setting"><div class="work-tools-setting-copy"><span id="work-tools-change-policy-label" class="work-tools-setting-label">On Workspace changes</span><small id="work-tools-change-policy-hint" aria-live="polite"></small></div><div class="field-control"><select id="work-tools-change-policy" aria-labelledby="work-tools-change-policy-label" aria-describedby="work-tools-change-policy-hint"><option value="pause_for_review">Pause for review</option><option value="refresh_evidence">Refresh evidence</option></select></div></div>
+            <div class="work-tools-setting" data-field-row><div class="work-tools-setting-copy"><span id="work-tools-refresh-limit-label" class="work-tools-setting-label">Automatic refresh limit</span><small id="work-tools-refresh-hint">Maximum per run. If another refresh is needed, work pauses.</small></div><div class="field-control" data-field-control><input id="work-tools-refresh-limit" type="number" min="1" step="1" required value="1" aria-labelledby="work-tools-refresh-limit-label" aria-describedby="work-tools-refresh-hint"></div></div>
           </div>
           <div class="work-tools-settings-guidance">
             <dl class="work-tools-workspace"><div><dt>Workspace</dt><dd id="work-tools-workspace"></dd></div></dl>
@@ -198,12 +200,13 @@
     </form>
     <div id="work-tools-help-limits" class="help-popover" popover="auto" role="note" tabindex="0" aria-labelledby="work-tools-help-limits-title" hidden>
       <h4 id="work-tools-help-limits-title">Run limits &amp; targets</h4>
-      <p>Limits and targets apply to one run. Blank fields leave a limit or target unset. Applied values last until changed or this page is reloaded.</p>
+      <p>Limits and targets apply to one run. Blank fields in this section leave a limit or target unset.</p>
     </div>
     <div id="work-tools-help-explore" class="help-popover" popover="auto" role="note" tabindex="0" aria-labelledby="work-tools-help-explore-title" hidden>
       <h4 id="work-tools-help-explore-title">Explore project</h4>
       <p>The model can list folders, search text, and read allowed UTF-8 file ranges within the connected Workspace. Files stay unchanged and commands are unavailable.</p>
       <p>Both approval modes follow Workspace exclusions and protect Git metadata, links and Helios runtime data. When confirmation is required, review each folder listing, search or file read in Work process. Explicit attachments use separate selection rules.</p>
+      <p>When earlier results become outdated, a refresh updates the Workspace overview and checks previously explored sources. Resume refreshes paused work without using or resetting the automatic allowance. Each new model call can incur a charge.</p>
       <p>Stop ends further work. Calls already made can still incur cost; saved activity and usage records are retained.</p>
     </div>
   </dialog>

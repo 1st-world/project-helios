@@ -2930,7 +2930,7 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"],
 }
 .work-tools-settings .work-tools-setting {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 180px;
+  grid-template-columns: minmax(0, 1fr) max(180px, calc(180px * var(--ui-font-scale)));
   align-items: center;
   padding: 16px 0;
   gap: 0 20px;
