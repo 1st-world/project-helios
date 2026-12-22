@@ -735,7 +735,8 @@ class WorkRunStore:
     def _archive_refresh_observations(self, run_id: str) -> None:
         """Retain only the final evidence scope before private resume input is cleared."""
         row = self.connection.execute(
-            "SELECT json_extract(c.data, '$.workspace_refresh_observations') "
+            "SELECT json_extract(c.data, '$.workspace_refresh_observations'), "
+            "json_extract(c.data, '$.workspace_refresh_writes') "
             "FROM work_execution_segments s LEFT JOIN work_segment_contexts c "
             "ON c.run_id=s.run_id AND c.segment_id=s.id WHERE s.run_id=? "
             "AND json_extract(s.data, '$.kind')='refresh' "
@@ -748,7 +749,14 @@ class WorkRunStore:
             source = decode_storage_json(row[0])
             if not isinstance(source, list):
                 raise ValueError
-            observations = [_historical_observation(entry) for entry in source]
+            writes = decode_storage_json(row[1]) if row[1] is not None else []
+            if not isinstance(writes, list):
+                raise ValueError
+            observations = [_historical_observation({
+                "tool": FUNCTION_PREFIX + change["operation"] + "_file", "arguments": {},
+                "output": _json({"status": "applied", **change}),
+            }) for change in writes]
+            observations.extend(_historical_observation(entry) for entry in source)
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
             raise WorkContextUnavailableError("The refreshed Workspace evidence is incomplete.") from None
         if observations:
@@ -1121,6 +1129,8 @@ class WorkRunStore:
             ).rowcount
             if not changed:
                 raise ValueError("The saved handoff boundary was already claimed.")
+            if kind == "refresh":
+                self._check_refresh_writes(original, context)
             self.connection.execute(
                 "INSERT INTO work_execution_segments VALUES (?, ?, ?, ?)",
                 (run_id, segment_id, position, _json(segment)),
@@ -1156,6 +1166,7 @@ class WorkRunStore:
         expected_segment = self._segment_id(run)
         expected_revision = run["execution_revision"]
         automatic = run["status"] != "waiting_approval"
+        self._check_refresh_writes(run, resume_context)
         source = self._read_current_segment(run)
         segment_id = str(uuid4())
         position = self.connection.execute(
@@ -1408,11 +1419,10 @@ class WorkRunStore:
         return ProjectGroupReview((call,), (candidate,))
 
     def reassessment_reviews(self, run: dict) -> ProjectGroupReview:
-        """Require an intact, unstarted review before the run's first write attempt."""
+        """Require an intact, unstarted review with no unresolved dispatch."""
         approval = run.get("pending_approval")
         if (not self.approval_matches(run) or "change_review" not in approval or run.get("pending_handoff")
                 or not workspace_edit_granted(run["snapshot"])
-                or self.connection.execute("SELECT 1 FROM work_project_writes WHERE run_id=? LIMIT 1", (run["id"],)).fetchone()
                 or self.connection.execute(
                     "SELECT 1 FROM tool_steps WHERE run_id=? AND status='in_progress' LIMIT 1", (run["id"],),
                 ).fetchone()):
@@ -2073,6 +2083,10 @@ class WorkRunStore:
             "WHERE t.run_id=? AND t.segment_id=? AND t.response_id=? AND t.call_id=?",
             (attempt.run_id, attempt.segment_id, attempt.response_id, attempt.call_id),
         ).fetchone()
+        stamps = checkpoint.entry_stamps()
+        if tuple(stamps) != attempt.affected_paths:
+            raise WorkContextUnavailableError("The verified Workspace entries are unavailable.")
+        saved.setdefault("workspace_write_entries", {}).update(stamps)
         for path in attempt.affected_paths:
             boundaries[path] = [model_position, tool_position]
             if attempt.kind != "edit":
@@ -2089,6 +2103,68 @@ class WorkRunStore:
         else:
             self.connection.execute("UPDATE work_segment_contexts SET data=? WHERE run_id=? AND segment_id=?",
                                     (_json(saved), attempt.run_id, attempt.segment_id))
+
+    def verified_refresh_writes(self, run: dict, saved: dict) -> list[dict]:
+        """Reconcile ordered effects with approvals, journal receipts and both retirement boundaries."""
+        run_id = run["id"]
+        applied = []
+        writes, entries = {}, {}
+        try:
+            rows = self.connection.execute(
+                "SELECT w.id, w.segment_id, w.response_id, w.call_id, m.position, t.position, "
+                "t.status, json_extract(t.data, '$.output') FROM work_project_writes w "
+                "LEFT JOIN tool_steps t ON t.run_id=w.run_id AND t.segment_id=w.segment_id "
+                "AND t.response_id=w.response_id AND t.call_id=w.call_id "
+                "LEFT JOIN model_steps m ON m.run_id=w.run_id AND m.segment_id=w.segment_id "
+                "AND m.response_id=w.response_id WHERE w.run_id=? ORDER BY m.position, t.position", (run_id,),
+            )
+            for identity, segment, response, call, model_pos, tool_pos, status, output in rows:
+                attempt = self.write_attempt(run, segment, response, call)
+                if (attempt is None or attempt.id != identity or attempt.status != "applied" or status != "completed"
+                        or model_pos is None or decode_storage_json(output) != attempt.model_result()):
+                    raise ValueError
+                self.write_journal.require_entries_available(attempt.base, attempt.destination)
+                applied.append({"operation": attempt.kind, "path": attempt.base.path,
+                                **({"destination": attempt.destination.path} if attempt.destination else {})})
+                for path in attempt.affected_paths:
+                    writes[path] = [model_pos, tool_pos]
+                    if attempt.kind != "edit":
+                        entries[path] = [model_pos, tool_pos]
+            count = self.connection.execute(
+                "SELECT COUNT(*) FROM tool_steps WHERE run_id=? AND status='completed' "
+                "AND json_extract(data, '$.approval.decision')='approve' "
+                "AND json_type(data, '$.approval.change_review')='object'", (run_id,),
+            ).fetchone()[0]
+            if count != len(applied) or (writes, entries) != workspace_write_boundaries(saved):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, RecursionError, sqlite3.Error):
+            raise WorkContextUnavailableError("The previous Workspace changes could not be verified.") from None
+        return applied
+
+    def _check_refresh_writes(self, run: dict, context: dict) -> None:
+        """Reject a claim if the confirmed effects changed after input preparation."""
+        if self.verified_refresh_writes(run, context) != context.get("workspace_refresh_writes", []):
+            raise WorkContextUnavailableError("The previous Workspace changes no longer match the prepared input.")
+
+    def skipped_group_changes(self, run: dict, from_position: int) -> list[dict]:
+        """Expose only the operation and paths of unstarted reviewed members closed by Pause."""
+        rows = self.connection.execute(
+            "SELECT t.segment_id, t.response_id, t.call_id, t.data FROM tool_steps t "
+            "JOIN work_execution_segments s ON s.run_id=t.run_id AND s.id=t.segment_id "
+            "WHERE t.run_id=? AND s.position>=? AND t.status='failed' AND json_type(t.data, '$.edit_review')='object' "
+            "AND CASE WHEN json_valid(json_extract(t.data, '$.output')) THEN "
+            "json_extract(json_extract(t.data, '$.output'), '$.error.code')=? END ORDER BY t.rowid",
+            (run["id"], from_position, SKIPPED_AFTER_GROUP_PAUSE),
+        )
+        skipped = []
+        for segment, response, call, raw in rows:
+            step = decode_storage_json(raw)
+            review = self._saved_edit_review(run, segment, response, call, step)
+            if step.get("started") or review["decision"] != "approve" or "approval_group" not in review:
+                raise WorkContextUnavailableError("The skipped change group could not be verified.")
+            skipped.append({"operation": review.get("operation", "edit"), "path": review["path"],
+                            **({"destination": review["destination"]} if "destination" in review else {})})
+        return skipped
 
     def steps(self, run_id: str, *, segment_id: str | None = None) -> list[dict]:
         """Return complete model steps in request order, without a page truncation."""

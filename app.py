@@ -1587,18 +1587,20 @@ def require_fixed_workspace_inputs(workspace: WorkspaceService, saved: dict, pro
 
 def require_resume_local_inputs(
     workspace: WorkspaceService, saved: dict, observations: list[dict], *, allow_refresh: bool = False,
+    refresh_group: bool = False, strict_reads: bool = False,
 ) -> WorkspaceCheckpoint | WorkspaceRefresh:
     """Verify input originals and prepare a refresh only before a continuation is claimed."""
     protected = project_protected_paths()
     require_fixed_workspace_inputs(workspace, saved, protected)
+    if refresh_group:
+        return prepare_workspace_refresh(workspace, protected, saved, [] if strict_reads else observations)
+    if strict_reads and saved.get("workspace_write_boundaries"):
+        current = require_workspace_authority(workspace, protected, saved, for_resume=True)
+        if not current.matches_manifest(saved.get("workspace_fingerprint")):
+            return prepare_workspace_refresh(workspace, protected, saved, [])
     try:
         return require_workspace_evidence(workspace, protected, saved, observations)
     except WorkspaceEvidenceStale:
-        if saved.get("workspace_write_boundaries"):
-            raise WorkspaceEvidenceChanged(
-                "Workspace evidence changed after an applied file change. Prepare a new request.",
-                issue="workspace_changed_after_write",
-            ) from None
         if not allow_refresh:
             raise
     return prepare_workspace_refresh(workspace, protected, saved, observations)
@@ -1627,10 +1629,13 @@ def resume_observations(store: WorkRunStore, run_id: str, saved: dict) -> list[d
         boundaries, entry_boundaries = workspace_write_boundaries(saved)
     except ValueError as exc:
         raise WorkContextUnavailableError(str(exc)) from None
+    # A refresh seed already reflects all writes up to its own boundary.
+    prior = saved.get("workspace_refresh_last_write", [])
     seed = [{**item, "refresh_seed": True} for item in saved.get("workspace_refresh_observations", [])
-            if not (any(observation_depends_on_write(item["tool"], item["arguments"], path) for path in boundaries)
+            if not (any(position > prior and observation_depends_on_write(item["tool"], item["arguments"], path)
+                        for path, position in boundaries.items())
                     or any(observation_depends_on_write(item["tool"], item["arguments"], path, entry_changed=True)
-                           for path in entry_boundaries))]
+                           for path, position in entry_boundaries.items() if position > prior))]
     position = saved.get("workspace_refresh_position", 0)
     return [*seed, *store.verification_observations(
         run_id, limit=max(0, MAX_RECHECK_PAGES + 1 - len(seed)), from_position=position, write_boundaries=boundaries,
@@ -1646,12 +1651,18 @@ def portable_resume_inputs(
     original = material["input_messages"]
     if refresh is None:
         return material, [*original, *render_handoff_history(material)], {}
-    inputs, metadata = refreshed_workspace_inputs(material, saved, refresh)
+    inputs, metadata = refreshed_workspace_inputs(store, run, material, saved, refresh)
     return material, inputs, metadata
 
 
-def refreshed_workspace_inputs(base_context: dict, saved: dict, refresh: WorkspaceRefresh) -> tuple[list[dict], dict]:
+def refreshed_workspace_inputs(
+    store: WorkRunStore, run: dict, base_context: dict, saved: dict, refresh: WorkspaceRefresh,
+) -> tuple[list[dict], dict]:
     """Swap the overview and retire previous run history while keeping the prepared request."""
+    applied = store.verified_refresh_writes(run, saved)
+    skipped = store.skipped_group_changes(run, saved.get("workspace_refresh_position", 0))
+    refresh = replace(refresh, applied_changes=tuple(applied),
+                      superseded_changes=(*skipped, *refresh.superseded_changes))
     original = base_context["input_messages"]
     base = PromptBuilder.replace_workspace_overview(
         original[:base_context.get("workspace_refresh_base_count", len(original))],
@@ -1662,8 +1673,9 @@ def refreshed_workspace_inputs(base_context: dict, saved: dict, refresh: Workspa
         "workspace_overview_sha256": sha256(refresh.overview.encode("utf-8")).hexdigest(),
         "workspace_refresh_base_count": len(base),
         "workspace_refresh_observations": refresh.observations,
-        "workspace_write_boundaries": {},
-        "workspace_entry_boundaries": {},
+        "workspace_refresh_writes": applied,
+        "workspace_refresh_last_write": max(saved.get("workspace_write_boundaries", {}).values(), default=[]),
+        "workspace_write_entries": refresh.checkpoint.entry_stamps(),
         "workspace_write_overview_sha256": None,
     }
 
@@ -1708,7 +1720,7 @@ def work_workspace_checks(
                 resume_observations(store, run_id, saved),
             )
             base = store.workspace_base_context(run_id, saved.get("workspace_refresh_position", 0))
-            inputs, metadata = refreshed_workspace_inputs(base, saved, refreshed)
+            inputs, metadata = refreshed_workspace_inputs(store, store.get(run_id), base, saved, refreshed)
         except WorkContextUnavailableError as exc:
             raise WorkspaceEvidenceChanged(str(exc), issue="saved_input_unavailable") from None
         return {**saved, **metadata, "input_messages": inputs}
@@ -1862,11 +1874,6 @@ async def continue_work_run(
 
         observations = resume_observations(store, run_id, active_saved)
         if reassess:
-            if active_saved.get("workspace_write_boundaries"):
-                raise WorkspaceEvidenceChanged(
-                    "Workspace evidence changed after an applied file change. Prepare a new request.",
-                    issue="workspace_changed_after_write",
-                )
             try:
                 superseded = store.reassessment_reviews(run)
             except ProjectProposalError as exc:
@@ -1886,6 +1893,8 @@ async def continue_work_run(
             preparation = await until_disconnect(
                 request, run_local, require_resume_local_inputs, workspace, active_saved, observations,
                 allow_refresh=not (strict_reads or change_approval),
+                refresh_group=approval is None and run.get("pause_reason") == "workspace_changed_after_write",
+                strict_reads=approval is None and strict_reads,
             )
         refresh = preparation if isinstance(preparation, WorkspaceRefresh) else None
         verified_workspace = refresh.checkpoint if refresh else preparation
@@ -1985,7 +1994,7 @@ async def continue_work_run(
                 check_exploration_limits(store, run_id, runtime.call_usage_store, limits)
                 if reassess:
                     material = store.workspace_base_context(run_id, active_saved.get("workspace_refresh_position", 0))
-                    handoff_inputs, refresh_context = refreshed_workspace_inputs(material, active_saved, refresh)
+                    handoff_inputs, refresh_context = refreshed_workspace_inputs(store, run, material, active_saved, refresh)
                 else:
                     material, handoff_inputs, refresh_context = portable_resume_inputs(store, run, active_saved, refresh)
             except (WorkContextUnavailableError, ExplorationError) as exc:
@@ -2166,10 +2175,15 @@ async def continue_work_run(
                             )
                         except WorkspaceEvidenceStale:
                             if index:
-                                raise WorkspaceEvidenceChanged(
-                                    "Workspace evidence changed after an applied file change. Prepare a new request.",
-                                    issue="workspace_changed_after_write",
-                                ) from None
+                                await run_local(require_workspace_authority, workspace, protected, active_saved)
+                                await run_local(require_fixed_workspace_inputs, workspace, active_saved, protected)
+                                check_write_claim()
+                                if store.pause(run_id, reason="workspace_changed_after_write"):
+                                    event = {"type": "paused", "run_id": run_id, "segment_id": claimed_run["execution_segment_id"],
+                                             "usage": store.usage(run_id, runtime.call_usage_store)}
+                                    close_work_boundary(operation, conversation, event)
+                                    yield f"data: {json.dumps(event)}\n\n"
+                                    return
                             raise
                         check_write_claim()
                         claim = {
@@ -4391,6 +4405,8 @@ async def estimate_resume_context(run: dict, conversation, workspace, profile: C
         preparation = await until_disconnect(
             request, run_local, require_resume_local_inputs, snapshot, base,
             resume_observations(store, run_id, base), allow_refresh=not project_reads_require_approval(run),
+            refresh_group=run.get("pause_reason") == "workspace_changed_after_write",
+            strict_reads=project_reads_require_approval(run),
         )
         refresh = preparation if isinstance(preparation, WorkspaceRefresh) else None
         pending_tools = False

@@ -318,13 +318,15 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 대기 중인 개별 파일 변경 또는 변경 묶음을 결정하려면 [승인 요청](#읽기-승인) 필드와 `expected_proposal_revision`을 `POST /api/work-runs/{run_id}/approval`에 보냅니다. 오래되었거나 이미 처리된 결정은 `approval_conflict`를 반환합니다. 승인하면 쓰기 전에 정확한 기준 리비전과 검토 자료를 확인합니다. 입력으로 직접 선택한 Workspace 파일은 같은 실행의 변경 대상이 될 수 없습니다(`project_write_selected_input`). 이름 변경에서는 원본과 새 경로 모두 이 규칙을 따릅니다. 사전 검사에 실패하면 HTTP `409`를 반환하고 승인 대기 상태를 유지합니다. 승인한 대상의 처리 중인 예약(`project_write_target_busy`) 또는 미확정 복구로 인한 쓰기 제한(`project_write_recovery_required`)도 이에 해당합니다. 스트림은 첫 배치 전에 저널 예약 및 묶음을 다시 검사합니다. 거절하면 검토한 동작마다 거절 결과를 기록하고 같은 응답의 이후 미검토 호출을 건너뜁니다.
 
-첫 쓰기 시도 전에는 같은 리비전 쌍과 `decision: "reassess"`로 범위 기반 변경안을 다시 검토하도록 요청할 수 있습니다. 읽기 승인에는 사용할 수 없습니다. 저장된 Workspace 목록 지문과 차이가 없으면 HTTP `409`(`approval_not_stale`), 갱신한 입력이 한도를 넘으면 HTTP `413`(`resume_refresh_input_blocked`)을 반환합니다. 사전 검사 실패 시 검토는 대기 상태로 남습니다.
+같은 리비전 쌍과 `decision: "reassess"`로 범위 기반 변경안을 다시 검토하도록 요청할 수 있습니다. 같은 실행에서 이미 적용한 변경은 저널과 실행 기록이 일치해야 합니다. 읽기 승인에는 사용할 수 없습니다. 저장된 Workspace 목록 지문과 차이가 없으면 HTTP `409`(`approval_not_stale`), 갱신한 입력이 한도를 넘으면 HTTP `413`(`resume_refresh_input_blocked`)을 반환합니다. 사전 검사 실패 시 검토는 대기 상태로 남습니다.
 
 요청을 수락하면 `start` 이벤트에 `workspace_refreshed: true`를 포함합니다. 기존 변경안과 같은 응답의 남은 호출은 실행하지 않고 `superseded`로 기록합니다. 재검토는 추가 Provider 호출과 비용을 발생시킬 수 있습니다. 새 변경안은 별도로 승인해야 합니다.
 
-개별 동작의 쓰기 결과를 기록하면 승인 후 스트림은 `phase: "tool_completed"`와 `write_result`를 담은 `work_progress`를 보냅니다. 파일 변경 결과를 확인하면 같은 실행 구간에서 작업을 이어갈 수 있습니다. 묶음 내 동작을 적용할 수 없거나 복구가 필요하거나 동시 변경으로 검증할 수 없으면 후속 동작과 다음 Provider 호출 전에 스트림을 중단합니다. 앞서 검증된 쓰기 결과는 [활동 조회 API](#저장된-활동과-근거)에 남습니다. 묶음 동작 사이에 일시 중지하면 남은 묶음 승인을 폐기하며 재개한 모델은 기록된 결과로 남은 작업을 다시 판단할 수 있습니다.
+개별 동작의 쓰기 결과를 기록하면 승인 후 스트림은 `phase: "tool_completed"`와 `write_result`를 담은 `work_progress`를 보냅니다. 적용이 확인된 변경은 [활동 조회 API](#저장된-활동과-근거)에 남습니다.
 
-쓰기 후 근거 충돌이 발생하면 SSE 오류와 저장된 `run.failure`에 `evidence_issue: "workspace_changed_after_write"`가 포함됩니다. 재개 또는 재개 컨텍스트 추정을 준비하다 같은 충돌을 발견하면 HTTP `409`에 해당 필드를 포함하고 일시 중지 상태를 유지합니다. 활동 조회 API는 실제 함수 이름으로 해당 단계를 식별합니다.
+묶음에서 한 동작의 적용을 확인한 뒤 다음 동작을 시작하기 전에 Workspace가 바뀌면, 안전한 체크포인트를 저장할 수 있는 경우 `paused` 이벤트와 `run.pause_reason: "workspace_changed_after_write"`를 반환합니다. 남은 승인은 폐기하며 자동으로 모델을 호출하지 않습니다. 재개 미리 보기와 재개는 이전 적용 결과와 건너뛴 변경을 구분해 새 입력을 준비합니다. 이후 변경에는 새 승인이 필요합니다.
+
+쓰기 직후 결과와 Workspace 상태를 함께 검증할 수 없으면 실행을 중단하고 SSE 오류와 저장된 `run.failure`에 `evidence_issue: "workspace_changed_after_write"`를 기록합니다. 적용하지 못한 묶음 동작이나 복구가 필요한 쓰기도 후속 동작과 다음 모델 호출을 차단합니다.
 
 ### Workspace 쓰기 복구
 

@@ -47,7 +47,13 @@ def prepare_project_write_baseline(
 ) -> WorkspaceCheckpoint:
     """Capture the exact present and vacant entries before an approved operation can take effect."""
     paths = (proposal.base.path, proposal.destination.path) if isinstance(proposal, PreparedProjectRename) else (proposal.base.path,)
-    before = workspace_checkpoint(workspace, protected, write_paths=paths)
+    try:
+        before = workspace_checkpoint(workspace, protected, write_paths=paths)
+    except ContextChangedError:
+        current = workspace_checkpoint(workspace, protected)
+        if current.authority == verified.authority and current.manifest != verified.manifest:
+            raise WorkspaceEvidenceStale("Workspace evidence changed before the approved file change could start.") from None
+        raise
     expected = (True, False) if isinstance(proposal, PreparedProjectRename) else (not isinstance(proposal, PreparedProjectCreate),)
     if ((before.manifest, before.authority) != (verified.manifest, verified.authority)
             or tuple(entry is not None for _, entry in before.write_entries) != expected):
@@ -101,7 +107,8 @@ def verify_project_write_baseline(
             "The file change was applied, but Workspace evidence changed. Prepare a new request.",
             issue="workspace_changed_after_write",
         ) from None
-    return WorkspaceCheckpoint(after.manifest, after.authority, overview_sha256=updated_overview)
+    return WorkspaceCheckpoint(after.manifest, after.authority, write_entries=after.write_entries,
+                               overview_sha256=updated_overview)
 
 
 class _WorkspaceBindingConflict(ProjectTargetConflict):

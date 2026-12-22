@@ -61,6 +61,11 @@ def workspace_write_boundaries(saved: dict) -> tuple[dict, dict]:
             raise ValueError("Saved Workspace write boundaries are unavailable.")
     if any(path not in writes or position > writes[path] for path, position in entries.items()):
         raise ValueError("Saved Workspace entry boundaries are unavailable.")
+    prior = saved.get("workspace_refresh_last_write", [])
+    if prior != [] and (not isinstance(prior, list) or len(prior) != 2
+                        or any(type(index) is not int or index < 0 for index in prior)
+                        or prior > max(writes.values(), default=[])):
+        raise ValueError("The saved refresh position is unavailable.")
     return writes, entries
 
 
@@ -93,6 +98,8 @@ class WorkspaceRefresh:
     overview_changed: bool = False
     changed_pages: frozenset[int] = frozenset()
     superseded_changes: tuple[dict, ...] = ()
+    applied_changes: tuple[dict, ...] = ()
+    changed_entries: frozenset[str] = frozenset()
 
     def message(self) -> dict:
         """Present current evidence and explicit coverage as provider-neutral data."""
@@ -105,10 +112,23 @@ class WorkspaceRefresh:
                 **({"page_changed": True} if index in self.changed_pages else {}),
             })
         change = "The root overview changed." if self.overview_changed else "Workspace evidence changed."
-        data = results
+        data: dict | list = results
+        if self.superseded_changes or self.applied_changes:
+            data = {"current_observations": results}
+        if self.applied_changes:
+            change += (
+                " Applied changes are historical. Do not repeat them. Current entries show presence only."
+                " Read again before relying on file contents."
+            )
+            data["applied_changes"] = self.applied_changes
+            data["current_entries"] = [
+                {"path": path, "state": "vacant" if entry is None else "file",
+                 **({"changed_since_checkpoint": True} if path in self.changed_entries else {})}
+                for path, entry in self.checkpoint.write_entries
+            ]
         if self.superseded_changes:
             change += " Pending changes and remaining calls were not executed. Recheck targets before proposing changes for new approval."
-            data = {"unexecuted_changes": self.superseded_changes, "current_observations": results}
+            data["unexecuted_changes"] = self.superseded_changes
         return {
             "role": "user",
             "content": (
@@ -219,11 +239,14 @@ def recheck_project_evidence(reader: ProjectReader, observations: list[dict]) ->
         reader.limits = limits
 
 
-def require_workspace_authority(workspace, protected, saved: dict, *, for_resume: bool = False) -> WorkspaceCheckpoint:
+def require_workspace_authority(
+    workspace, protected, saved: dict, *, for_resume: bool = False, write_paths: tuple[str, ...] = (),
+) -> WorkspaceCheckpoint:
     """Check pinned authority, allowing Resume to retain a modern checkpoint on scan failure."""
     authority = saved.get("workspace_authority")
     try:
-        current = workspace_checkpoint(workspace, protected, previous_manifest=saved.get("workspace_fingerprint"))
+        current = workspace_checkpoint(workspace, protected, previous_manifest=saved.get("workspace_fingerprint"),
+                                       write_paths=write_paths)
     except ContextChangedError:
         if not for_resume or authority is None:
             raise
@@ -235,34 +258,49 @@ def require_workspace_authority(workspace, protected, saved: dict, *, for_resume
     return current
 
 
+def _evidence_checkpoint(workspace, protected, saved: dict) -> WorkspaceCheckpoint:
+    """Track the last verified file or vacancy even when its previous reads have been retired."""
+    try:
+        writes, _ = workspace_write_boundaries(saved)
+    except ValueError:
+        raise _evidence_unverified() from None
+    stamps = saved.get("workspace_write_entries", {})
+    if (not isinstance(stamps, dict) or set(stamps) != set(writes)
+            or any(value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value))
+                   for value in stamps.values())):
+        raise _evidence_unverified()
+    digest = saved.get("workspace_write_overview_sha256")
+    if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+        raise _evidence_unverified()
+    return require_workspace_authority(workspace, protected, saved, for_resume=True, write_paths=tuple(stamps))
+
+
 def require_workspace_evidence(
     workspace, protected, saved: dict, observations: list[dict],
 ) -> WorkspaceCheckpoint:
     """Permit changed entries only after confirming the pinned authority and saved observations."""
-    current = require_workspace_authority(workspace, protected, saved, for_resume=True)
-    write_overview_digest = saved.get("workspace_write_overview_sha256")
-    if write_overview_digest is not None and (
-        not isinstance(write_overview_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", write_overview_digest)
-    ):
-        raise _evidence_unverified()
-    if current.matches_manifest(saved.get("workspace_fingerprint")):
+    current = _evidence_checkpoint(workspace, protected, saved)
+    entries_changed = current.entry_stamps() != saved.get("workspace_write_entries", {})
+    if current.matches_manifest(saved.get("workspace_fingerprint")) and not entries_changed:
         return current
-    overview_digest = write_overview_digest if write_overview_digest is not None else saved.get("workspace_overview_sha256")
+    overview_digest = saved.get("workspace_write_overview_sha256") or saved.get("workspace_overview_sha256")
     if not overview_digest:
         raise _evidence_unverified()
     try:
+        if entries_changed:
+            raise WorkspaceEvidenceStale("A previously changed Workspace entry changed again.")
         overview = build_project_overview(workspace, protected, require_available=True)
         if sha256(overview.encode("utf-8")).hexdigest() != overview_digest:
             raise WorkspaceEvidenceStale("The saved Workspace overview changed.")
         with closing(ProjectReader(workspace.root, protected, options=workspace.read_options)) as reader:
             recheck_project_evidence(reader, observations)
     except WorkspaceEvidenceStale:
-        if require_workspace_authority(workspace, protected, saved, for_resume=True) != current:
+        if _evidence_checkpoint(workspace, protected, saved) != current:
             raise _evidence_unverified() from None
         raise
     except (OSError, ProjectReadError):
         raise _evidence_unverified() from None
-    if require_workspace_authority(workspace, protected, saved, for_resume=True) != current:
+    if _evidence_checkpoint(workspace, protected, saved) != current:
         raise _evidence_unverified()
     return current
 
@@ -271,7 +309,7 @@ def prepare_workspace_refresh(workspace, protected, saved: dict, observations: l
     """Refresh previously used scopes under the same authority and fixed local limits."""
     if not saved.get("workspace_overview_sha256") or len(observations) > MAX_RECHECK_PAGES:
         raise _evidence_unverified()
-    checkpoint = require_workspace_authority(workspace, protected, saved, for_resume=True)
+    checkpoint = _evidence_checkpoint(workspace, protected, saved)
     fresh = []
     pages = {}
     changed_pages = set()
@@ -316,9 +354,13 @@ def prepare_workspace_refresh(workspace, protected, saved: dict, observations: l
                     "output": json.dumps(result, ensure_ascii=False, separators=(",", ":")),
                 })
         if (monotonic() >= deadline
-                or require_workspace_authority(workspace, protected, saved, for_resume=True) != checkpoint):
+                or _evidence_checkpoint(workspace, protected, saved) != checkpoint):
             raise _evidence_unverified()
     except (AttributeError, KeyError, OSError, TypeError, ValueError):
         raise _evidence_unverified() from None
-    overview_changed = sha256(overview.encode("utf-8")).hexdigest() != saved["workspace_overview_sha256"]
-    return WorkspaceRefresh(checkpoint, overview, fresh, overview_changed, frozenset(changed_pages))
+    prior = saved.get("workspace_write_overview_sha256") or saved["workspace_overview_sha256"]
+    overview_changed = sha256(overview.encode("utf-8")).hexdigest() != prior
+    changed_entries = frozenset(path for path, stamp in checkpoint.entry_stamps().items()
+                                if saved["workspace_write_entries"][path] != stamp)
+    return WorkspaceRefresh(checkpoint, overview, fresh, overview_changed, frozenset(changed_pages),
+                            changed_entries=changed_entries)

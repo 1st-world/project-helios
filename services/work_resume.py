@@ -45,6 +45,10 @@ class WorkspaceCheckpoint:
         """Recognize the current manifest or a positively verified prior representation."""
         return saved == self.manifest or (self.legacy_manifest is not None and saved == self.legacy_manifest)
 
+    def entry_stamps(self) -> dict[str, str | None]:
+        """Retain an opaque metadata stamp or a verified vacancy for each affected name."""
+        return {path: _digest(entry) if entry is not None else None for path, entry in self.write_entries}
+
 
 def _digest(value: object) -> str:
     """Hash a deterministic JSON value without retaining its encoded payload."""

@@ -29,7 +29,7 @@ const compatibilityReasons = new Set(['exploration_protocol_error', 'exploration
 const workspaceEvidenceMessages = new Map([
   ['refresh_limit', 'Workspace evidence changed again after the automatic refresh. Review the Workspace before preparing a new request.'],
   ['saved_input_unavailable', 'The saved Workspace input could not be used to refresh this run. Prepare a new request to continue.'],
-  ['workspace_changed_after_write', 'The edit was applied. Helios could not confirm the Workspace evidence afterward. Review the Workspace before preparing a new request.']
+  ['workspace_changed_after_write', 'The file change was applied. Helios could not confirm the Workspace evidence afterward. Review the Workspace before preparing a new request.']
 ]);
 
 export const WORK_ACTION_LABELS = {
@@ -75,7 +75,10 @@ export function describeWorkRun(run = {}) {
       details.unshift(`The ${action} was not completed${failure.title === 'Request failed' ? '' : ` (${failure.title})`}. The previous checkpoint is preserved. Review usage before retrying or choosing another model.`);
     }
     if (Number.isFinite(Date.parse(run.pause_expires_at))) details.push(`Resume is available until ${formatTimestamp(run.pause_expires_at)}. Work never resumes automatically.`);
-    return neutral('Paused', 'pause', `Work paused between complete steps${run.profile?.name ? ` on ${nameInText(run.profile.name)}` : ''}. No model call or tool is running. Choose a model in the composer to continue, or discard this run before sending another message. Resume checks the saved question, connection, Workspace and files.`,
+    const message = run.pause_reason === 'workspace_changed_after_write'
+      ? 'The Workspace changed during a group of file changes. Helios kept the completed changes and skipped the rest. Resume to reassess the remaining work. New changes need your approval.'
+      : `Work paused between complete steps${run.profile?.name ? ` on ${nameInText(run.profile.name)}` : ''}. No model call or tool is running. Choose a model in the composer to continue, or discard this run before sending another message. Resume checks the saved question, connection, Workspace and files.`;
+    return neutral('Paused', 'pause', message,
       run.resume_available === false ? ['stop-run'] : ['resume-run', 'stop-run'], details);
   }
   if (run.status === 'completed') {
