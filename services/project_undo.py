@@ -186,7 +186,7 @@ def prepare_project_undo(
                     writer.open_edit_target()
                     security = sha256(writer.original_security).hexdigest()
                 writer.check_scope()
-        if attempt.kind != "edit" and security != attempt.security_sha256:
+        if attempt.security_sha256 is not None and security != attempt.security_sha256:
             raise ProjectProposalError("project_undo_target_changed")
         return ProjectUndoReview(attempt, change, security)
     except (OSError, UnicodeError):

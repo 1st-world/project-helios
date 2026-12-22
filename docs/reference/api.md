@@ -329,6 +329,8 @@ The approval stream sends `work_progress` with `phase: "tool_completed"` and `wr
 
 If the Workspace changes after approval but before a write reservation, Helios verifies that the remaining calls have not run and records `skipped_after_workspace_change` for them. By default the stream emits `paused` with `run.pause_reason` set to `workspace_changed_before_write` before the first change or `workspace_changed_after_write` between group members. Resume or an allowed automatic replan distinguishes applied changes from skipped ones. New changes require new approval.
 
+If other paths change during a verified write, Helios rechecks the remaining evidence and approvals. Work continues without using an automatic refresh if both remain valid. Stale evidence follows the refresh policy. Retiring an unused approval triggers a pause or authorized replanning.
+
 If Helios cannot verify the Workspace immediately after publication, the run stops and reports `evidence_issue: "workspace_changed_after_write"` in the SSE error and saved `run.failure`. An unapplied group member or a write requiring recovery also blocks further dispatch and the next model call.
 
 ### Workspace write recovery

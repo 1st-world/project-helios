@@ -2166,14 +2166,16 @@ async def continue_work_run(
                     protected = project_protected_paths()
                     selected_files = active_saved.get("selected_files", [])
 
-                    async def retire_interrupted(index: int, conflict: Exception) -> str:
+                    async def retire_interrupted(index: int, conflict: Exception, *, after_write: bool = False) -> str:
                         """Retire the unused batch only for verified drift before a write reservation."""
                         if isinstance(conflict, ProjectTargetConflict) and conflict.reason not in {
                             "target_exists", "path_changed", "file_changed",
                         }:
                             raise ContextChangedError("The approved file is no longer accessible.") from conflict
                         current = await run_local(require_workspace_authority, workspace, protected, active_saved)
-                        if current.matches_manifest(checkpoint.manifest):
+                        if after_write and current.manifest != checkpoint.manifest:
+                            raise WorkspaceEvidenceChanged("The Workspace changed again during verification.") from conflict
+                        if not after_write and current.matches_manifest(checkpoint.manifest):
                             raise WorkspaceEvidenceChanged("The file change could not be verified.") from conflict
                         try:
                             await run_local(require_fixed_workspace_inputs, workspace, active_saved, protected)
@@ -2186,6 +2188,39 @@ async def continue_work_run(
                         except ProjectProposalError as exc:
                             raise ContextChangedError("The interrupted approval could not be verified.") from exc
                         return "workspace_changed_after_write" if index else "workspace_changed_before_write"
+
+                    async def recheck_surroundings(index: int, before: WorkspaceCheckpoint) -> str | None:
+                        """Recheck surviving evidence and outstanding approvals after a verified write."""
+                        check_write_claim()
+                        saved_input = store.segment_context(run_id)
+                        if not saved_input:
+                            raise WorkspaceEvidenceChanged("The saved Workspace input is unavailable.", issue="saved_input_unavailable")
+                        remaining = approved_changes[index + 1:]
+                        try:
+                            # Force a comparison against the observations that survived this write.
+                            current = await run_local(
+                                require_resume_local_inputs, workspace,
+                                {**saved_input, "workspace_fingerprint": before.manifest},
+                                resume_observations(store, run_id, saved_input), strict_reads=strict_reads,
+                            )
+                            if current.manifest != checkpoint.manifest:
+                                raise WorkspaceEvidenceChanged("The Workspace changed again during verification.")
+                            if remaining:
+                                check_write_claim()
+                                await run_local(
+                                    preflight_project_group, copy(workspace), protected,
+                                    ProjectChangeSet(tuple(review.proposal for _, review in remaining)),
+                                    selected_files=selected_files,
+                                )
+                        except (WorkspaceEvidenceStale, ProjectTargetConflict) as exc:
+                            if remaining:
+                                return await retire_interrupted(index + 1, exc, after_write=True)
+                            return "workspace_changed"
+                        except AttachmentError as exc:
+                            raise ContextChangedError(str(exc)) from exc
+                        except (ProjectReadError, ProjectProposalError) as exc:
+                            raise WorkspaceEvidenceChanged("The remaining file changes could not be verified.") from exc
+                        return None
 
                     check_write_claim()
                     try:
@@ -2270,6 +2305,13 @@ async def continue_work_run(
                                     verify_project_write_baseline, copy(workspace), protected, before, attempt,
                                     track_overview=active_saved.get("workspace_overview_sha256") is not None,
                                 )
+                                if checkpoint.overview_sha256 and before.other_root_entries != checkpoint.other_root_entries:
+                                    # Do not accept a concurrent root listing change as part of our own write.
+                                    saved_input = store.segment_context(run_id)
+                                    if not saved_input or not saved_input.get("workspace_overview_sha256"):
+                                        raise WorkspaceEvidenceChanged("The saved Workspace input is unavailable.", issue="saved_input_unavailable")
+                                    prior = saved_input.get("workspace_write_overview_sha256") or saved_input["workspace_overview_sha256"]
+                                    checkpoint = replace(checkpoint, overview_sha256=prior)
                             except WorkspaceEvidenceChanged as exc:
                                 evidence_error = exc
                         check_write_claim()
@@ -2280,6 +2322,11 @@ async def continue_work_run(
                         yield f"data: {json.dumps({**tool_event, 'phase': 'tool_completed', 'failed': failed, 'edit_review_available': True, 'write_result': attempt.public_result()})}\n\n"
                         if evidence_error is not None:
                             raise evidence_error
+                        if not failed and before.other_entries != checkpoint.other_entries:
+                            interrupted = await recheck_surroundings(index, before)
+                            check_write_claim()
+                            if interrupted:
+                                break
                         if attempt.status in {"pending", "needs_recovery"}:
                             raise ExplorationError("project_write_needs_recovery", "The file change needs recovery before work can continue.", stopped=True)
                         if failed and group_changes is not None:

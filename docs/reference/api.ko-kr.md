@@ -329,6 +329,8 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 승인 후 쓰기를 예약하기 전에 Workspace가 바뀌면 남은 호출의 미실행 여부를 확인하고 `skipped_after_workspace_change`를 기록합니다. 기본적으로 첫 변경 전에는 `run.pause_reason`을 `workspace_changed_before_write`로, 묶음을 일부 적용한 뒤에는 `workspace_changed_after_write`로 지정해 `paused` 이벤트를 보냅니다. 수동 재개와 허용된 자동 재계획 모두 이미 적용한 변경과 건너뛴 변경을 구분합니다. 새 변경에는 새 승인이 필요합니다.
 
+쓰기 결과가 확인된 뒤 다른 경로에서도 변경이 감지되면 기존 근거와 남은 승인을 다시 검사합니다. 둘 다 유효하면 자동 갱신 횟수를 차감하지 않고 계속합니다. 근거가 바뀌면 갱신 정책을 적용하고, 남은 승인을 폐기해야 하면 일시 중지하거나 허용된 범위에서 재계획합니다.
+
 쓰기 직후 결과와 Workspace 상태를 함께 검증할 수 없으면 실행을 중단하고 SSE 오류와 저장된 `run.failure`에 `evidence_issue: "workspace_changed_after_write"`를 기록합니다. 적용하지 못한 묶음 동작이나 복구가 필요한 쓰기도 후속 동작과 다음 모델 호출을 차단합니다.
 
 ### Workspace 쓰기 복구

@@ -73,19 +73,23 @@ def verify_project_write_baseline(
             "edit": ((True,), (True,)), "create": ((False,), (True,)),
             "delete": ((True,), (False,)), "rename": ((True, False), (False, True)),
         }[attempt.kind]
-        if (attempt.status != "applied" or after.authority != before.authority or after.other_entries != before.other_entries
+        if (attempt.status != "applied" or after.authority != before.authority or not before.other_entries
+                or not before.other_root_entries
                 or tuple(path for path, _ in before.write_entries) != paths
                 or tuple(entry is not None for _, entry in before.write_entries) != expected_before
                 or tuple(entry is not None for _, entry in after.write_entries) != expected_after):
             raise ProjectTargetConflict("file_changed")
         if attempt.kind == "edit":
             name = attempt.base.path
-            target = ProjectTargetReader(workspace, name, protected).read().revision
+            reader = ProjectTargetReader(workspace, name, protected)
+            target = reader.read().revision
             if (target.path != name or target.workspace != attempt.base.workspace
                     or target.parents != attempt.base.parents or target.policy != attempt.base.policy
                     or target.content_sha256 != attempt.result_sha256
                     or not attempt.matches_replacement_identity(target.file_identity)):
                 raise ProjectTargetConflict("file_changed")
+            with WindowsProjectWrite(reader, attempt.base, attempt.artifact_id) as writer:
+                writer.verify_applied_edit(attempt)
         elif inspect_project_write(attempt, workspace, protected)[0] != "applied":
             raise ProjectTargetConflict("file_changed")
         for name, entry in after.write_entries:
@@ -107,8 +111,7 @@ def verify_project_write_baseline(
             "The file change was applied, but Workspace evidence changed. Prepare a new request.",
             issue="workspace_changed_after_write",
         ) from None
-    return WorkspaceCheckpoint(after.manifest, after.authority, write_entries=after.write_entries,
-                               overview_sha256=updated_overview)
+    return replace(after, overview_sha256=updated_overview)
 
 
 class _WorkspaceBindingConflict(ProjectTargetConflict):
@@ -201,7 +204,7 @@ async def publish_claimed_project_edit(
             check_authority()
         attempt, acquired = store.begin_project_write(
             **claim, staged_sha256=edit.proposal.result_sha256, staged_identity=identity, artifact_id=artifact_id,
-            expected_proposal=edit.proposal,
+            security_sha256=sha256(writer.original_security).hexdigest(), expected_proposal=edit.proposal,
         )
         if not acquired:
             return attempt

@@ -333,7 +333,9 @@ class ProjectWriteAttempt:
                 fields.remove("undo_of")
             elif "undo_of" in fields or kind == "restore":
                 raise ValueError
-            edit_fields = (_PARKED_EVIDENCE_FIELDS | {"security_sha256"},) if undo_of is not None else (_EVIDENCE_FIELDS, _PARKED_EVIDENCE_FIELDS)
+            edit_fields = (_PARKED_EVIDENCE_FIELDS | {"security_sha256"},)
+            if undo_of is None:
+                edit_fields += (_EVIDENCE_FIELDS, _PARKED_EVIDENCE_FIELDS)
             retained_deletion = kind == "delete" and (status == "applied" or (status == "needs_recovery" and acknowledged is not None))
             if (not ((kind == "edit" and fields in edit_fields)
                      or (kind in {"create", "restore"} and fields == _CREATE_EVIDENCE_FIELDS)
@@ -394,7 +396,7 @@ class ProjectWriteAttempt:
                     raise ValueError
             elif kind == "edit" and (not _same_mode_and_attributes(identity, base) or base.content_sha256 == result
                   or ("artifact_id" in evidence and not _valid_parked_evidence(evidence["artifact_id"], base, identity))
-                  or (undo_of is not None and not _valid_native_artifact_evidence(evidence["artifact_id"], identity, evidence["security_sha256"]))):
+                  or ("security_sha256" in evidence and not _valid_native_artifact_evidence(evidence["artifact_id"], identity, evidence["security_sha256"]))):
                 raise ValueError
             if kind == "edit" and undo_of is not None:
                 require_change_target(base.path, b"")
@@ -463,8 +465,8 @@ def _validate_undo_pair(source: ProjectWriteAttempt, inverse: ProjectWriteAttemp
         valid = (same_persistent_project_entry(inverse.base, source.base)
                  and inverse.base.content_sha256 == source.result_sha256
                  and source.matches_replacement_identity(inverse.base.file_identity)
-                 and (inverse.result_sha256 == source.base.content_sha256 if source.kind == "edit"
-                      else inverse.security_sha256 == source.security_sha256))
+                 and (source.kind != "edit" or inverse.result_sha256 == source.base.content_sha256)
+                 and (source.security_sha256 is None or inverse.security_sha256 == source.security_sha256))
     if not valid:
         raise ProjectProposalError("project_write_journal_unavailable")
 
@@ -818,7 +820,8 @@ class ProjectWriteJournal:
         elif creating:
             if not _valid_native_artifact_evidence(artifact_id, staged_identity, security_sha256):
                 raise ProjectProposalError("project_write_stage_changed")
-        elif (security_sha256 is not None or not _same_mode_and_attributes(staged_identity, base)
+        elif (not _same_mode_and_attributes(staged_identity, base)
+              or (security_sha256 is not None and not _valid_native_artifact_evidence(artifact_id, staged_identity, security_sha256))
               or (artifact_id is not None and not _valid_parked_evidence(artifact_id, base, staged_identity))):
             raise ProjectProposalError("project_write_stage_changed")
         target, destination_key = self.require_available(proposal)
@@ -839,9 +842,10 @@ class ProjectWriteJournal:
             "review_revision": review["revision"],
             "review_sha256": review["sha256"],
             **({"artifact_id": artifact_id} if artifact_id is not None else {}),
-            **({"kind": "create", "security_sha256": security_sha256} if creating else {}),
-            **({"kind": "delete", "security_sha256": security_sha256} if deleting else {}),
-            **({"kind": "rename", "security_sha256": security_sha256, "destination_key": destination_key,
+            **({"security_sha256": security_sha256} if security_sha256 is not None else {}),
+            **({"kind": "create"} if creating else {}),
+            **({"kind": "delete"} if deleting else {}),
+            **({"kind": "rename", "destination_key": destination_key,
                 "destination": asdict(proposal.destination)} if renaming else {}),
         }
         return self._insert_attempt(binding, evidence, destination_key=destination_key)

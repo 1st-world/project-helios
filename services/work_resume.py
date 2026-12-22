@@ -40,6 +40,7 @@ class WorkspaceCheckpoint:
     write_entries: tuple[tuple[str, tuple | None], ...] = ()
     overview_sha256: str | None = None
     legacy_manifest: str | None = field(default=None, compare=False, repr=False)
+    other_root_entries: str | None = None
 
     def matches_manifest(self, saved: str | None) -> bool:
         """Recognize the current manifest or a positively verified prior representation."""
@@ -272,7 +273,10 @@ def workspace_checkpoint(
             return WorkspaceCheckpoint(manifest, authority, legacy_manifest=legacy_manifest)
         targets = {("file", name) for name in write_paths}
         manifest_data["entries"] = [entry for entry in manifest_data["entries"] if tuple(entry[:2]) not in targets]
-        return WorkspaceCheckpoint(manifest, authority, _digest(manifest_data), tuple(write_entries), legacy_manifest=legacy_manifest)
+        # A root-level write must not absorb a concurrent change to the rest of the listing.
+        root_entries = [entry[:2] for entry in manifest_data["entries"] if "/" not in entry[1]]
+        return WorkspaceCheckpoint(manifest, authority, _digest(manifest_data), tuple(write_entries),
+                                   legacy_manifest=legacy_manifest, other_root_entries=_digest(root_entries))
     except (OSError, ProjectReadError, TypeError, ValueError):
         raise ContextChangedError(
             "The Workspace could not be verified for resumption. Prepare a new request."

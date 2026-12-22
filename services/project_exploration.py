@@ -539,9 +539,10 @@ class ProjectExplorer:
                 while True:
                     self._guard()
                     if interrupted:
+                        stale_evidence = interrupted == "workspace_changed"
                         event = await self._refresh_workspace(
-                            stack, WorkspaceEvidenceStale("The approved changes were interrupted."),
-                            interrupted=interrupted,
+                            stack, WorkspaceEvidenceStale("The Workspace changed after approval."),
+                            retire_pending=stale_evidence, interrupted=None if stale_evidence else interrupted,
                         )
                         if event is None:
                             boundary = "paused"

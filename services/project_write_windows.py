@@ -853,6 +853,18 @@ class WindowsProjectWrite:
             return "needs_recovery", "original_metadata_unverified"
         return "unchanged", "base_verified"
 
+    def verify_applied_edit(self, attempt):
+        """Recheck the installed edit even after the verified original has been cleaned up."""
+        if not attempt.artifacts_cleaned_at:
+            self.verify_published_metadata(attempt)
+            return
+        self.pin_parent()
+        with self.api.file(self.parent, self.target.name) as destination:
+            self._verify_placed(attempt, destination)
+            if self._plain_security_digest(destination) != attempt.security_sha256:
+                raise ProjectWriteMetadataUnverified()
+            self.check_scope()
+
     def verify_published_metadata(self, attempt):
         """Reopen the exact placed pair and verify the metadata before recovering an applied result."""
         self.pin_parent()
