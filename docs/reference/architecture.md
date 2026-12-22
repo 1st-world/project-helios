@@ -116,7 +116,7 @@ During searches and reads, the host requests progress for the specific call, and
 
 ### Evidence refresh and continuation
 
-[Workspace evidence checks](../../services/work_resume_evidence.py) verify the run's authority before checking for changes within the recorded scope. Initial and resumed Explore apply the same checks after Provider client preparation and before adopting a final answer. With automatic reads, an active run can open one refreshed segment per run. It keeps the original calls, results, and cumulative usage in work history.
+[Workspace evidence checks](../../services/work_resume_evidence.py) verify the run's authority before checking for changes within the recorded scope. Initial and resumed Explore apply the same checks after Provider client preparation and before adopting a final answer. With automatic reads, the run uses the refresh limit saved at submission. The store counts committed automatic refresh segments across the run before preparation and again inside the claim transaction. Older runs default to one refresh. It keeps the original calls, results, and cumulative usage in work history.
 
 The refreshed input identifies a changed root overview and marks changed first pages with `page_changed`. It supplies current results within the original scope, omitting old cursors and edit references. A later page can change while the first page stays the same. The model must reassess the request and check incomplete coverage as needed. A pending file-change decision cannot transfer to a different target revision. Verified writes do not consume the automatic refresh allowance.
 

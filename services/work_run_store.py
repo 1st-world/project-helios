@@ -43,7 +43,9 @@ from services.work_handoff import (
     WorkHandoffError, build_handoff_material, build_work_history, render_handoff_history,
 )
 from services.work_resume import WorkspaceCheckpoint
-from services.work_resume_evidence import observation_depends_on_write, workspace_write_boundaries
+from services.work_resume_evidence import (
+    DEFAULT_AUTOMATIC_REFRESH_LIMIT, WorkspaceEvidenceChanged, observation_depends_on_write, workspace_write_boundaries,
+)
 
 WORK_RUN_SCHEMA_VERSION = "0.12"
 OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11"}
@@ -359,6 +361,8 @@ class WorkRunStore:
             segment = json.loads(raw)
             if not isinstance(segment, dict) or segment.get("id") != segment_id:
                 raise WorkContextUnavailableError("The saved model execution segment is unavailable.")
+            if "automatic" in segment and not isinstance(segment["automatic"], bool):
+                raise WorkContextUnavailableError("The saved refresh origin is invalid.")
             segments.append(segment)
         return segments
 
@@ -598,6 +602,12 @@ class WorkRunStore:
                 raise ValueError
             snapshot = data.get("snapshot", {})
             if not isinstance(snapshot, dict):
+                raise ValueError
+            goals = snapshot.get("goals", {})
+            if not isinstance(goals, dict):
+                raise ValueError
+            refresh_limit = goals.get("automatic_refresh_limit", DEFAULT_AUTOMATIC_REFRESH_LIMIT)
+            if type(refresh_limit) is not int or refresh_limit < 1:
                 raise ValueError
             sources = snapshot.get("resume_attachment_sources")
             if sources is not None and not isinstance(sources, list):
@@ -1143,6 +1153,23 @@ class WorkRunStore:
         self._notify_pause_changed()
         return run
 
+    @staticmethod
+    def _automatic_refresh_count(segments: list[dict]) -> int:
+        """Count committed automatic refreshes across all profiles and continuations."""
+        return sum(
+            segment.get("kind") == "refresh" and segment.get("state", "committed") == "committed"
+            and segment.get("automatic") is True for segment in segments
+        )
+
+    def require_automatic_refresh(self, run: dict) -> None:
+        """Check the original run allowance before preparation and again in the claim transaction."""
+        goals = run["snapshot"].get("goals", {})
+        limit = goals.get("automatic_refresh_limit", DEFAULT_AUTOMATIC_REFRESH_LIMIT)
+        if self._automatic_refresh_count(self._read_execution_segments(run["id"])) >= limit:
+            raise WorkspaceEvidenceChanged(
+                "Workspace evidence changed again. The automatic refresh limit was reached.", issue="refresh_limit",
+            )
+
     def claim_active_refresh(self, run_id: str, *, expected_segment: str,
                              expected_revision: int, resume_context: dict, retire_pending: bool = False) -> dict:
         """Replace a segment at a safe boundary, optionally retiring its unstarted calls."""
@@ -1158,6 +1185,7 @@ class WorkRunStore:
                         (run_id, expected_segment, retire_pending),
                     ).fetchone()):
                 raise WorkContextUnavailableError("The active Workspace boundary changed before refresh.")
+            self.require_automatic_refresh(run)
             return self._commit_refresh(run, resume_context, retire_pending=retire_pending)
 
     def _commit_refresh(self, run: dict, resume_context: dict, *, retire_pending: bool) -> dict:
@@ -2444,7 +2472,8 @@ class WorkRunStore:
             "profile": current["profile"],
             "execution_segments": segments,
             **({"proposal_revision": proposal_revision} if proposal_revision is not None else {}),
-            "goals": snapshot.get("goals", {}),
+            "goals": {"automatic_refresh_limit": DEFAULT_AUTOMATIC_REFRESH_LIMIT, **snapshot.get("goals", {})},
+            "automatic_refresh_count": self._automatic_refresh_count(segments),
             "failure": WorkRunStore.failure_details(run.get("failure")),
             "message_link": WorkRunStore.message_link(run, messages or []),
         }
@@ -2461,6 +2490,7 @@ class WorkRunStore:
                 "finished_at", "reason", "source_segment_id",
             )},
             "state": segment.get("state", "committed"),
+            **({"automatic": segment.get("automatic", False)} if segment.get("kind") == "refresh" else {}),
             "model_calls": calls.get(segment["id"], 0),
             "profile": {key: segment.get("profile", {}).get(key) for key in (
                 "id", "name", "deployment",

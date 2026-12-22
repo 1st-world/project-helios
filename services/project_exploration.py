@@ -31,7 +31,9 @@ from services.project_tools import (
 from services.work_approval import WorkActionIntent, approval_rule, project_reads_require_approval
 from services.work_run_store import ACTIVE_STATES, WorkContextUnavailableError, WorkRunStore
 from services.work_resume import WorkspaceCheckpoint, selected_files_fingerprint
-from services.work_resume_evidence import WorkspaceEvidenceChanged, WorkspaceEvidenceStale, require_workspace_authority
+from services.work_resume_evidence import (
+    DEFAULT_AUTOMATIC_REFRESH_LIMIT, WorkspaceEvidenceChanged, WorkspaceEvidenceStale, require_workspace_authority,
+)
 
 logger = logging.getLogger(__name__)
 EXPLORATION_INSTRUCTIONS = (
@@ -65,6 +67,7 @@ class ExplorationLimits(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
     max_model_calls: int | None = Field(default=None, ge=1, strict=True)
+    automatic_refresh_limit: int = Field(default=DEFAULT_AUTOMATIC_REFRESH_LIMIT, ge=1, strict=True)
     elapsed_time_target_seconds: float | None = Field(default=None, gt=0, strict=True)
     cost_goal_usd: float | None = Field(default=None, gt=0, strict=True)
 
@@ -206,7 +209,6 @@ class ProjectExplorer:
         self.on_assessment = on_assessment
         self.recheck_evidence, self.refresh_evidence = recheck_evidence, refresh_evidence
         self.refreshed_context = None
-        self.automatic_refresh_used = any(segment.get("automatic") for segment in store.execution_segments(run_id))
         self.tools, self.tool_instructions = tools, instructions
         local_functions = {FUNCTION_PREFIX + name: name for name in TOOL_NAMES}
         local_functions.update({name: name.removeprefix(FUNCTION_PREFIX) for name in PROJECT_CHANGE_FUNCTIONS})
@@ -322,12 +324,10 @@ class ProjectExplorer:
     ) -> dict:
         """Claim one new segment under the same run, provider policy, and cumulative limits."""
         self._guard()
-        if self.refresh_evidence is None or self.store.get(self.run_id).get("pending_handoff"):
+        run = self.store.get(self.run_id)
+        if self.refresh_evidence is None or run.get("pending_handoff"):
             raise stale
-        if self.automatic_refresh_used:
-            raise WorkspaceEvidenceChanged(
-                "Workspace evidence changed again. The automatic refresh limit was reached.", issue="refresh_limit",
-            ) from None
+        self.store.require_automatic_refresh(run)
         self._check_limits()
         context = await self.refresh_evidence()
         await stack.aclose()
@@ -344,11 +344,11 @@ class ProjectExplorer:
         self.segment_id = run["execution_segment_id"]
         self.execution_revision = run["execution_revision"]
         self.refreshed_context = context
-        self.automatic_refresh_used = True
         self.current_cursors.clear()
         current = self.store.public_metadata(run)
         return {"type": "work_progress", "run_id": self.run_id, "phase": "workspace_refreshed",
                 "execution_revision": current["execution_revision"],
+                "automatic_refresh_count": current["automatic_refresh_count"],
                 "execution_segments": current["execution_segments"]}
 
     def _finish(self, status: str, reason: str) -> None:

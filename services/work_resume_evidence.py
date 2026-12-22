@@ -22,6 +22,7 @@ from services.work_resume import WorkspaceCheckpoint, workspace_checkpoint
 
 MAX_RECHECK_PAGES = 32
 RECHECK_SECONDS = 5
+DEFAULT_AUTOMATIC_REFRESH_LIMIT = 1
 _NON_EVIDENCE_ERRORS = {
     "cursor_expired", "invalid_cursor", "cursor_capacity", "invalid_arguments", "mcp_argument_limit",
     APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, SKIPPED_AFTER_GROUP_PAUSE,
@@ -181,7 +182,9 @@ def _replay_pages(observations: list[dict]) -> list[tuple[str, dict, dict, bool]
     return pages
 
 
-def recheck_project_evidence(reader: ProjectReader, observations: list[dict]) -> None:
+def recheck_project_evidence(
+    reader: ProjectReader, observations: list[dict], *, strict_reads: bool = False,
+) -> None:
     """Compare bounded read-only pages and replay only their recorded continuations."""
     if len(observations) > MAX_RECHECK_PAGES:
         raise _evidence_unverified()
@@ -190,6 +193,9 @@ def recheck_project_evidence(reader: ProjectReader, observations: list[dict]) ->
     cursors: dict[str, str] = {}
     try:
         pages = _replay_pages(observations)
+        if strict_reads and pages:
+            # A changed manifest invalidates consent to replay prior scopes, even for comparison.
+            raise WorkspaceEvidenceStale("Workspace changes require fresh read approval.")
         referenced_cursors = {arguments["cursor"] for _, arguments, _, _ in pages if arguments.get("cursor")}
         for name, arguments, previous, seed in pages:
             remaining = deadline - monotonic()
@@ -276,7 +282,7 @@ def _evidence_checkpoint(workspace, protected, saved: dict) -> WorkspaceCheckpoi
 
 
 def require_workspace_evidence(
-    workspace, protected, saved: dict, observations: list[dict],
+    workspace, protected, saved: dict, observations: list[dict], *, strict_reads: bool = False,
 ) -> WorkspaceCheckpoint:
     """Permit changed entries only after confirming the pinned authority and saved observations."""
     current = _evidence_checkpoint(workspace, protected, saved)
@@ -293,7 +299,7 @@ def require_workspace_evidence(
         if sha256(overview.encode("utf-8")).hexdigest() != overview_digest:
             raise WorkspaceEvidenceStale("The saved Workspace overview changed.")
         with closing(ProjectReader(workspace.root, protected, options=workspace.read_options)) as reader:
-            recheck_project_evidence(reader, observations)
+            recheck_project_evidence(reader, observations, strict_reads=strict_reads)
     except WorkspaceEvidenceStale:
         if _evidence_checkpoint(workspace, protected, saved) != current:
             raise _evidence_unverified() from None
