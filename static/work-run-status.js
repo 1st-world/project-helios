@@ -31,6 +31,12 @@ const workspaceEvidenceMessages = new Map([
   ['saved_input_unavailable', 'The saved Workspace input could not be used to refresh this run. Prepare a new request to continue.'],
   ['workspace_changed_after_write', 'The file change was applied. Helios could not confirm the Workspace evidence afterward. Review the Workspace before preparing a new request.']
 ]);
+const workspacePauseMessages = new Map([
+  ['workspace_changed', 'The Workspace changed. Resume to refresh the information used for this run.'],
+  ['workspace_changed_before_write', 'The Workspace changed before the approved changes could start. Helios skipped them. Resume to reassess the work. New changes need your approval.'],
+  ['workspace_changed_after_write', 'The Workspace changed during a group of file changes. Helios kept the completed changes and skipped the rest. Resume to reassess the remaining work. New changes need your approval.'],
+  ['refresh_limit', 'The Workspace changed again after the automatic refresh limit was reached. Resume to refresh once and continue.']
+]);
 
 export const WORK_ACTION_LABELS = {
   'work-settings': 'Review limits & targets', 'prepare-request': 'Prepare new request',
@@ -75,9 +81,12 @@ export function describeWorkRun(run = {}) {
       details.unshift(`The ${action} was not completed${failure.title === 'Request failed' ? '' : ` (${failure.title})`}. The previous checkpoint is preserved. Review usage before retrying or choosing another model.`);
     }
     if (Number.isFinite(Date.parse(run.pause_expires_at))) details.push(`Resume is available until ${formatTimestamp(run.pause_expires_at)}. Work never resumes automatically.`);
-    const message = run.pause_reason === 'workspace_changed_after_write'
-      ? 'The Workspace changed during a group of file changes. Helios kept the completed changes and skipped the rest. Resume to reassess the remaining work. New changes need your approval.'
-      : `Work paused between complete steps${run.profile?.name ? ` on ${nameInText(run.profile.name)}` : ''}. No model call or tool is running. Choose a model in the composer to continue, or discard this run before sending another message. Resume checks the saved question, connection, Workspace and files.`;
+    const limit = run.goals?.automatic_refresh_limit;
+    if (run.pause_reason === 'refresh_limit' && Number.isSafeInteger(limit) && Number.isSafeInteger(run.automatic_refresh_count)) {
+      details.unshift(`Automatic refreshes used: ${run.automatic_refresh_count} of ${limit}. Resume does not reset this limit.`);
+    }
+    const message = workspacePauseMessages.get(run.pause_reason)
+      ?? `Work paused between complete steps${run.profile?.name ? ` on ${nameInText(run.profile.name)}` : ''}. No model call or tool is running. Choose a model in the composer to continue, or discard this run before sending another message. Resume checks the saved question, connection, Workspace and files.`;
     return neutral('Paused', 'pause', message,
       run.resume_available === false ? ['stop-run'] : ['resume-run', 'stop-run'], details);
   }
@@ -141,6 +150,7 @@ export function describeWorkRun(run = {}) {
 
 export function workStepStatus(status) {
   const labels = { completed: 'Completed', failed: 'Failed', stopped: 'Stopped', cancelled: 'Cancelled', interrupted: 'Interrupted',
-    in_progress: 'In progress', pending: 'Pending', superseded: 'Not executed', approval_denied: 'Denied', skipped_after_denial: 'Skipped after denial' };
+    in_progress: 'In progress', pending: 'Pending', superseded: 'Not executed', approval_denied: 'Denied',
+    skipped_after_denial: 'Skipped after denial', skipped_after_group_pause: 'Skipped on pause', skipped_after_workspace_change: 'Skipped after Workspace change' };
   return Object.hasOwn(labels, status) ? labels[status] : 'Status unavailable';
 }

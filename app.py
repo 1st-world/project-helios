@@ -68,7 +68,7 @@ from services.conversation_service import (
     ConversationUnavailableError,
 )
 from services.context_policy import ContextPolicy
-from services.work_approval import project_reads_require_approval
+from services.work_approval import SKIPPED_AFTER_WORKSPACE_CHANGE, project_reads_require_approval
 from services.work_run_store import (
     ACTIVE_STATES, DORMANT_STATES, WorkContextUnavailableError, WorkRunStore,
 )
@@ -77,7 +77,8 @@ from services.work_resume import (
     selected_files_fingerprint, workspace_checkpoint,
 )
 from services.work_resume_evidence import (
-    MAX_RECHECK_PAGES, WorkspaceEvidenceChanged, WorkspaceEvidenceStale, WorkspaceRefresh,
+    DEFAULT_WORKSPACE_CHANGE_POLICY, MAX_RECHECK_PAGES, REFRESH_PAUSE_REASONS, WorkspaceChangePolicy,
+    WorkspaceEvidenceChanged, WorkspaceEvidenceStale, WorkspaceRefresh,
     observation_depends_on_write, prepare_workspace_refresh, require_workspace_authority, require_workspace_evidence,
     workspace_write_boundaries,
 )
@@ -121,6 +122,7 @@ from services.project_proposal import (
     project_operation_kind, proposal_freshness, verify_project_edit,
 )
 from services.project_reader import ProjectReadLimits
+from services.project_target import ProjectTargetConflict
 from services.project_tools import PROJECT_CHANGE_FUNCTIONS, PROJECT_EDIT_FUNCTION
 from services.profile_service import (
     ProfileNotFoundError, ProfileStorageError,
@@ -634,6 +636,7 @@ class ChatRequest(ContextRequestOptions):
     explore_project: bool = Field(default=False, strict=True)
     work_tools: WorkToolChoices | None = None
     project_read_approval: Literal["automatic", "ask"] = "automatic"
+    workspace_change_policy: WorkspaceChangePolicy = DEFAULT_WORKSPACE_CHANGE_POLICY
     expected_work_tools_revision: int | None = Field(default=None, ge=0, strict=True)
     exploration_limits: ExplorationLimits | None = None
     profile_id: str | None = Field(default=None, min_length=1, strict=True)
@@ -667,6 +670,8 @@ class ChatRequest(ContextRequestOptions):
             raise ValueError("Exploration limits require explicit project exploration.")
         if self.project_read_approval == "ask" and EXPLORE_PROJECT not in self.requested_work_tools:
             raise ValueError("Read approval requires explicit project exploration.")
+        if "workspace_change_policy" in self.model_fields_set and EXPLORE_PROJECT not in self.requested_work_tools:
+            raise ValueError("Workspace change handling requires project exploration.")
         if self.expected_work_tools_revision is not None and (
             self.workspace_revision is None or self.workspace_session_id is None
             or self.recovery_id is not None
@@ -1587,7 +1592,7 @@ def require_fixed_workspace_inputs(workspace: WorkspaceService, saved: dict, pro
 
 def require_resume_local_inputs(
     workspace: WorkspaceService, saved: dict, observations: list[dict], *, strict_reads: bool,
-    purpose: Literal["verify", "resume", "resume_group", "reassess"] = "verify",
+    purpose: Literal["verify", "resume", "refresh", "reassess"] = "verify",
 ) -> WorkspaceCheckpoint | WorkspaceRefresh:
     """Only an explicit continuation can replace stale evidence during preflight."""
     protected = project_protected_paths()
@@ -1598,7 +1603,7 @@ def require_resume_local_inputs(
         except WorkspaceEvidenceStale:
             if purpose == "verify":
                 raise
-    # Reassessment retires a pending review. A paused group already retired its unused approvals.
+    # A stale checkpoint always requires fresh input, even if the original files reappeared.
     if not saved.get("workspace_authority") or not saved.get("workspace_fingerprint"):
         raise ContextChangedError("The saved Workspace cannot be reassessed.")
     refresh = prepare_workspace_refresh(workspace, protected, saved, [] if strict_reads else observations)
@@ -1609,9 +1614,9 @@ def require_resume_local_inputs(
     return refresh
 
 
-def resume_workspace_action(run: dict) -> Literal["resume", "resume_group"]:
+def resume_workspace_action(run: dict) -> Literal["resume", "refresh"]:
     """Use the same refresh boundary for an estimate, Resume, and model handoff."""
-    return "resume_group" if run.get("pause_reason") == "workspace_changed_after_write" else "resume"
+    return "refresh" if run.get("pause_reason") in REFRESH_PAUSE_REASONS else "resume"
 
 
 def resume_observations(store: WorkRunStore, run_id: str, saved: dict) -> list[dict]:
@@ -2142,6 +2147,7 @@ async def continue_work_run(
                     start['workspace_refreshed'] = True
                 yield f"data: {json.dumps(start)}\n\n"
                 checkpoint = verified_workspace
+                interrupted = None
                 if denying:
                     try:
                         checkpoint = await run_local(
@@ -2159,6 +2165,28 @@ async def continue_work_run(
 
                     protected = project_protected_paths()
                     selected_files = active_saved.get("selected_files", [])
+
+                    async def retire_interrupted(index: int, conflict: Exception) -> str:
+                        """Retire the unused batch only for verified drift before a write reservation."""
+                        if isinstance(conflict, ProjectTargetConflict) and conflict.reason not in {
+                            "target_exists", "path_changed", "file_changed",
+                        }:
+                            raise ContextChangedError("The approved file is no longer accessible.") from conflict
+                        current = await run_local(require_workspace_authority, workspace, protected, active_saved)
+                        if current.matches_manifest(checkpoint.manifest):
+                            raise WorkspaceEvidenceChanged("The file change could not be verified.") from conflict
+                        try:
+                            await run_local(require_fixed_workspace_inputs, workspace, active_saved, protected)
+                        except AttachmentError as exc:
+                            raise ContextChangedError(str(exc)) from exc
+                        check_write_claim()
+                        call = approved_changes[index][0]
+                        try:
+                            store.retire_unpublished_changes(claimed_run, call["response_id"], call["call_id"])
+                        except ProjectProposalError as exc:
+                            raise ContextChangedError("The interrupted approval could not be verified.") from exc
+                        return "workspace_changed_after_write" if index else "workspace_changed_before_write"
+
                     check_write_claim()
                     try:
                         if group_changes is not None:
@@ -2168,11 +2196,15 @@ async def continue_work_run(
                         check_write_claim()
                         for _, review in approved_changes:
                             store.write_journal.require_available(review.proposal)
+                    except ProjectTargetConflict as exc:
+                        interrupted = await retire_interrupted(0, exc)
                     except (ProjectProposalError, ProjectReadError) as exc:
                         action = "change group" if group_changes is not None else "file change"
                         raise ExplorationError(exc.code, f"The approved {action} could not start. Check the Workspace and work activity.",
                                                stopped=True) from None
                     for index, (change_call, review) in enumerate(approved_changes):
+                        if interrupted:
+                            break
                         check_write_claim()
                         if index and store.pause_requested(run_id):
                             break
@@ -2181,18 +2213,9 @@ async def continue_work_run(
                             before = await run_local(
                                 prepare_project_write_baseline, copy(workspace), protected, checkpoint, review.proposal,
                             )
-                        except WorkspaceEvidenceStale:
-                            if index:
-                                await run_local(require_workspace_authority, workspace, protected, active_saved)
-                                await run_local(require_fixed_workspace_inputs, workspace, active_saved, protected)
-                                check_write_claim()
-                                if store.pause(run_id, reason="workspace_changed_after_write"):
-                                    event = {"type": "paused", "run_id": run_id, "segment_id": claimed_run["execution_segment_id"],
-                                             "usage": store.usage(run_id, runtime.call_usage_store)}
-                                    close_work_boundary(operation, conversation, event)
-                                    yield f"data: {json.dumps(event)}\n\n"
-                                    return
-                            raise
+                        except WorkspaceEvidenceStale as exc:
+                            interrupted = await retire_interrupted(index, exc)
+                            break
                         check_write_claim()
                         claim = {
                             "run_id": run_id, "conversation_id": conversation.id, "response_id": change_call["response_id"],
@@ -2228,6 +2251,12 @@ async def continue_work_run(
                                 attempt = await publish_claimed_project_edit(store, workspace, protected, **options)
                             else:
                                 attempt = await publish_approved_project_change(store, workspace, protected, review.proposal, **options)
+                        except ProjectTargetConflict as exc:
+                            interrupted = await retire_interrupted(index, exc)
+                            skipped = {**tool_event, "phase": "tool_completed", "failed": True,
+                                       "approval_outcome": SKIPPED_AFTER_WORKSPACE_CHANGE, "edit_review_available": True}
+                            yield f"data: {json.dumps(skipped)}\n\n"
+                            break
                         except (ProjectProposalError, ProjectReadError) as exc:
                             raise ExplorationError(exc.code, "The approved file change could not finish. Check the Workspace and work activity.",
                                                    stopped=True) from None
@@ -2265,9 +2294,9 @@ async def continue_work_run(
                     visual_tokens=active_saved.get("visual_tokens", 0), limits=limits,
                     protected=project_protected_paths(), resumed=True,
                     on_assessment=assess_input,
-                    recheck_evidence=recheck, refresh_evidence=None if strict_reads else refresh_live,
+                    recheck_evidence=recheck, refresh_evidence=refresh_live,
                 )
-                async with aclosing(explorer.stream(profile_id, approved_read=approved_read)) as source:
+                async with aclosing(explorer.stream(profile_id, approved_read=approved_read, interrupted=interrupted)) as source:
                     async for event in source:
                         if event["type"] == "done":
                             completed = True
@@ -4841,6 +4870,10 @@ async def chat(payload: ChatRequest, request: Request = None):
                 payload.conversation_id, payload.workspace_session_id,
             )
             active_tools = resolve_requested_work_tools(payload.requested_work_tools)
+            if payload.workspace_change_policy == "refresh_and_replan" and not any(
+                tool["name"] in PROJECT_CHANGE_FUNCTIONS for tool in active_tools.functions
+            ):
+                raise HTTPException(status_code=422, detail="Automatic replanning requires file changes to be enabled.")
             if (
                 payload.conversation_id is not None
                 or payload.workspace_session_id is not None
@@ -5464,6 +5497,7 @@ async def prepare_chat(
                         "tools": exploration_tools,
                         "work_tool_scope": active_tools.metadata(),
                         "project_read_approval": payload.project_read_approval,
+                        "workspace_change_policy": payload.workspace_change_policy,
                         "resource_limits": asdict(ProjectReadLimits()),
                         "goals": (payload.exploration_limits or ExplorationLimits()).model_dump(),
                         **({"resume_context": {
@@ -5536,7 +5570,7 @@ async def prepare_chat(
                     protected=project_protected_paths(),
                     on_assessment=exploration_assessment,
                     recheck_evidence=recheck,
-                    refresh_evidence=None if payload.project_read_approval == "ask" else refresh_live,
+                    refresh_evidence=refresh_live,
                 )
                 source = explorer.stream(profile_id)
             else:

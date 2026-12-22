@@ -1241,7 +1241,8 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
         card.hasTools = true;
         const step = { kind: 'tool', segment_id: segmentId, call_id: event.call_id, response_id: event.response_id,
           name: event.name, status: event.phase === 'tool' ? 'in_progress' : event.failed ? 'failed' : 'completed',
-          result_available: event.phase === 'tool_completed',
+          result_available: event.phase === 'tool_completed' && !event.approval_outcome,
+          ...(event.approval_outcome ? { approval_outcome: event.approval_outcome } : {}),
           ...(event.edit_review_available ? { edit_review_available: true } : {}),
           ...(event.write_result ? { write_result: event.write_result } : {}) };
         if (event.phase === 'tool') card.activeTool = { key: stepKey(step), name: event.name, processed: 0 };
@@ -1288,6 +1289,7 @@ export function createWorkRuns({ getWorkspace, chooseWorkspace, getLimits = () =
       card.phase = null;
     }
     if (event.type === 'paused') {
+      card.activeTool = null;
       Object.assign(card.run, event.run, approvalFields(), { status: 'paused', adopted: false,
         usage: event.usage || event.run?.usage || card.run.usage,
         resume_available: event.run?.resume_available ?? event.resume_available ?? true,

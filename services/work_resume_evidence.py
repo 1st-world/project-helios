@@ -10,22 +10,31 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import PurePosixPath
 from time import monotonic
+from typing import Literal, get_args
 
 from services.context_budget import ContextChangedError
 from services.project_access import ProjectReadError
 from services.project_overview import build_project_overview
 from services.project_reader import SCAN_WORK_WINDOWS, ProjectReader, has_inaccessible_omissions, uses_scan_budget
 from services.project_tools import FUNCTION_PREFIX, TOOL_NAMES, validate_arguments
-from services.work_approval import APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, SKIPPED_AFTER_GROUP_PAUSE
+from services.work_approval import (
+    APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, SKIPPED_AFTER_GROUP_PAUSE, SKIPPED_AFTER_WORKSPACE_CHANGE,
+)
 from services.work_resume import WorkspaceCheckpoint, workspace_checkpoint
 
 
 MAX_RECHECK_PAGES = 32
 RECHECK_SECONDS = 5
 DEFAULT_AUTOMATIC_REFRESH_LIMIT = 1
+WorkspaceChangePolicy = Literal["pause_for_review", "refresh_evidence", "refresh_and_replan"]
+WORKSPACE_CHANGE_POLICIES = get_args(WorkspaceChangePolicy)
+DEFAULT_WORKSPACE_CHANGE_POLICY = "refresh_evidence"
+REFRESH_PAUSE_REASONS = frozenset({
+    "workspace_changed", "workspace_changed_before_write", "workspace_changed_after_write", "refresh_limit",
+})
 _NON_EVIDENCE_ERRORS = {
     "cursor_expired", "invalid_cursor", "cursor_capacity", "invalid_arguments", "mcp_argument_limit",
-    APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, SKIPPED_AFTER_GROUP_PAUSE,
+    APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, SKIPPED_AFTER_GROUP_PAUSE, SKIPPED_AFTER_WORKSPACE_CHANGE,
 }
 _INCONCLUSIVE_READ_ERRORS = _NON_EVIDENCE_ERRORS | {
     "workspace_changed", "workspace_required", "ignore_policy_unavailable",

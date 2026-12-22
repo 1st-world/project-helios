@@ -321,17 +321,32 @@ class ProjectExplorer:
 
     async def _refresh_workspace(
         self, stack: AsyncExitStack, stale: WorkspaceEvidenceStale, *, retire_pending: bool = False,
-    ) -> dict:
-        """Claim one new segment under the same run, provider policy, and cumulative limits."""
+        interrupted: str | None = None,
+    ) -> dict | None:
+        """Refresh once or save a boundary which can only resume with rebuilt evidence."""
         self._guard()
         run = self.store.get(self.run_id)
-        if self.refresh_evidence is None or run.get("pending_handoff"):
+        if run.get("pending_handoff"):
             raise stale
-        self.store.require_automatic_refresh(run)
-        self._check_limits()
-        context = await self.refresh_evidence()
+        policy = run["snapshot"].get("workspace_change_policy")
+        reason = interrupted or "workspace_changed"
+        pause = (run.get("pause_requested") or self.refresh_evidence is None
+                 or ((interrupted or self.ask_reads) and policy != "refresh_and_replan"))
+        if not pause:
+            try:
+                self.store.require_automatic_refresh(run)
+            except WorkspaceEvidenceChanged as exc:
+                reason = exc.issue or reason
+                pause = True
+        if not pause:
+            self._check_limits()
+            context = await self.refresh_evidence()
         await stack.aclose()
         self._guard()
+        if pause or self.store.pause_requested(self.run_id):
+            if not self.store.pause(self.run_id, reason=reason):
+                raise stale
+            return None
         self._check_limits()
         try:
             run = self.store.claim_active_refresh(
@@ -512,6 +527,7 @@ class ProjectExplorer:
 
     async def stream(
         self, profile_id: str | None = None, *, approved_read: tuple[dict, WorkActionIntent] | None = None,
+        interrupted: str | None = None,
     ):
         """Run until a final response, explicit goal, cancellation, or unrecoverable failure."""
         ready = False
@@ -522,6 +538,17 @@ class ProjectExplorer:
                 client = None
                 while True:
                     self._guard()
+                    if interrupted:
+                        event = await self._refresh_workspace(
+                            stack, WorkspaceEvidenceStale("The approved changes were interrupted."),
+                            interrupted=interrupted,
+                        )
+                        if event is None:
+                            boundary = "paused"
+                            break
+                        interrupted = None
+                        yield event
+                        continue
                     status = self.store.get(self.run_id)["status"]
                     if status != "ready" and await self._pause():
                         boundary = "paused"
@@ -565,7 +592,11 @@ class ProjectExplorer:
                                     boundary = "approval_required"
                                     break
                             except WorkspaceEvidenceStale as exc:
-                                yield await self._refresh_workspace(stack, exc, retire_pending=True)
+                                event = await self._refresh_workspace(stack, exc, retire_pending=True)
+                                if event is None:
+                                    boundary = "paused"
+                                    break
+                                yield event
                                 client = None
                                 break
                             except (ProjectReadError, ProjectProposalError) as exc:
@@ -647,7 +678,11 @@ class ProjectExplorer:
                         try:
                             await self._verify_workspace()
                         except WorkspaceEvidenceStale as exc:
-                            yield await self._refresh_workspace(stack, exc)
+                            event = await self._refresh_workspace(stack, exc)
+                            if event is None:
+                                boundary = "paused"
+                                break
+                            yield event
                             client = None
                             continue
                         answer = self.store.answer(self.run_id)
@@ -694,7 +729,11 @@ class ProjectExplorer:
                         boundary = "paused"
                         break
                     except WorkspaceEvidenceStale as exc:
-                        yield await self._refresh_workspace(stack, exc)
+                        event = await self._refresh_workspace(stack, exc)
+                        if event is None:
+                            boundary = "paused"
+                            break
+                        yield event
                         client = None
                         continue
                     self._guard()

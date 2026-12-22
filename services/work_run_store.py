@@ -37,14 +37,16 @@ from services.project_write_journal import JOURNAL_COLUMNS, JOURNAL_SCHEMA, JOUR
 from services.response_outcome import ResponseOutcome
 from services.usage_store_calls import CallUsageStore
 from services.work_approval import (
-    APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, SKIPPED_AFTER_GROUP_PAUSE, ApprovalRule, WorkActionIntent, approval_rule,
+    APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, SKIPPED_AFTER_GROUP_PAUSE, SKIPPED_AFTER_WORKSPACE_CHANGE,
+    ApprovalRule, WorkActionIntent, approval_rule,
 )
 from services.work_handoff import (
     WorkHandoffError, build_handoff_material, build_work_history, render_handoff_history,
 )
 from services.work_resume import WorkspaceCheckpoint
 from services.work_resume_evidence import (
-    DEFAULT_AUTOMATIC_REFRESH_LIMIT, WorkspaceEvidenceChanged, observation_depends_on_write, workspace_write_boundaries,
+    DEFAULT_AUTOMATIC_REFRESH_LIMIT, DEFAULT_WORKSPACE_CHANGE_POLICY, REFRESH_PAUSE_REASONS,
+    WORKSPACE_CHANGE_POLICIES, WorkspaceEvidenceChanged, observation_depends_on_write, workspace_write_boundaries,
 )
 
 WORK_RUN_SCHEMA_VERSION = "0.12"
@@ -609,6 +611,8 @@ class WorkRunStore:
             refresh_limit = goals.get("automatic_refresh_limit", DEFAULT_AUTOMATIC_REFRESH_LIMIT)
             if type(refresh_limit) is not int or refresh_limit < 1:
                 raise ValueError
+            if snapshot.get("workspace_change_policy", DEFAULT_WORKSPACE_CHANGE_POLICY) not in WORKSPACE_CHANGE_POLICIES:
+                raise ValueError
             sources = snapshot.get("resume_attachment_sources")
             if sources is not None and not isinstance(sources, list):
                 raise ValueError
@@ -925,13 +929,13 @@ class WorkRunStore:
 
     def _checkpoint_valid(self, run_id: str, phase: str) -> bool:
         """Require complete model output and no claimed tool with an uncertain result."""
-        if not isinstance(phase, str) or phase not in {"preparing", "tools"}:
+        if not isinstance(phase, str) or phase not in {"preparing", "tools", "ready"}:
             return False
         segment_id = self._segment_id(self.get(run_id))
         steps = self.steps(run_id, segment_id=segment_id)
         if not steps:
             return phase == "preparing"
-        if phase != "tools":
+        if phase == "preparing":
             return False
         expected = set()
         for step in steps:
@@ -947,6 +951,9 @@ class WorkRunStore:
             "WHERE run_id=? AND segment_id=?", (run_id, segment_id),
         ).fetchall()
         if expected != {(response_id, call_id) for response_id, call_id, _, _ in rows}:
+            return False
+        if phase == "ready" and (steps[-1]["outcome"].get("function_calls")
+                                 or any(row[2] == "pending" for row in rows)):
             return False
         for _, _, status, raw in rows:
             data = json.loads(raw)
@@ -966,7 +973,8 @@ class WorkRunStore:
         if not isinstance(checkpoint, dict):
             return False
         phase = checkpoint.get("phase")
-        if (not isinstance(phase, str) or phase not in {"preparing", "tools"}
+        if (not isinstance(phase, str) or phase not in {"preparing", "tools", "ready"}
+                or (phase == "ready" and run.get("pause_reason") not in REFRESH_PAUSE_REASONS)
                 or type(run.get("execution_revision")) is not int
                 or run["execution_revision"] < 0):
             return False
@@ -995,6 +1003,8 @@ class WorkRunStore:
             run = self.get(run_id)
             if run["status"] == "paused":
                 return True
+            if run["status"] == "ready" and reason not in REFRESH_PAUSE_REASONS:
+                return False
             if not self._checkpoint_valid(run_id, run["status"]):
                 return False
             if run["status"] == "tools":
@@ -1044,6 +1054,50 @@ class WorkRunStore:
                 "contract_version": RESULT_CONTRACT_VERSION, "error": {"code": SKIPPED_AFTER_GROUP_PAUSE},
             })})
 
+    def retire_unpublished_changes(self, expected: dict, response_id: str, call_id: str) -> None:
+        """Close an interrupted approval only while no remaining call has a write reservation."""
+        run_id = expected["id"]
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            run, _ = self._read_run(run_id, expected["conversation_id"])
+            segment = self._segment_id(run)
+            if (run["status"] != "tools" or run.get("pending_handoff")
+                    or segment != self._segment_id(expected)
+                    or run["execution_revision"] != expected["execution_revision"]):
+                raise WorkContextUnavailableError("The interrupted approval is no longer current.")
+            rows = self.connection.execute(
+                "SELECT call_id, status, data FROM tool_steps WHERE run_id=? AND segment_id=? "
+                "AND response_id=? AND status IN ('pending','in_progress') ORDER BY position",
+                (run_id, segment, response_id),
+            ).fetchall()
+            if not rows or rows[0][0] != call_id or self.connection.execute(
+                "SELECT 1 FROM tool_steps t JOIN work_project_writes w "
+                "ON w.run_id=t.run_id AND w.segment_id=t.segment_id AND w.response_id=t.response_id AND w.call_id=t.call_id "
+                "WHERE t.run_id=? AND t.segment_id=? AND t.status IN ('pending','in_progress') LIMIT 1",
+                (run_id, segment),
+            ).fetchone():
+                raise WorkContextUnavailableError("A file change may already have started.")
+            if rows[0][1] == "in_progress":
+                self._claimed_project_change(run, response_id, call_id, run["base_version"], run["execution_revision"])
+            else:
+                self._group_member_review(run, {**decode_storage_json(rows[0][2]), "response_id": response_id}, pending=True)
+            for index, (identity, status, raw) in enumerate(rows):
+                step = decode_storage_json(raw)
+                if (step.get("call_id") != identity or step.get("output") is not None
+                        or (index and status != "pending") or bool(step.get("started")) != (status == "in_progress")):
+                    raise WorkContextUnavailableError("The remaining tool requests cannot be retired safely.")
+                if step.get("approval"):
+                    self._saved_edit_review(run, segment, response_id, identity, step)
+                step.update(started=False, output=_json({
+                    "contract_version": RESULT_CONTRACT_VERSION, "error": {"code": SKIPPED_AFTER_WORKSPACE_CHANGE},
+                }))
+                self.connection.execute(
+                    "UPDATE tool_steps SET status='failed', data=? WHERE run_id=? AND segment_id=? "
+                    "AND response_id=? AND call_id=?", (_json(step), run_id, segment, response_id, identity),
+                )
+            if self._pending_tools_for_run(run) or not self._checkpoint_valid(run_id, "tools"):
+                raise WorkContextUnavailableError("The interrupted response batch is incomplete.")
+
     def claim_resume(self, run_id: str, *, expected_run: dict | None = None) -> dict:
         """Atomically claim one paused boundary before any external work is restarted."""
         with self.connection:
@@ -1057,7 +1111,8 @@ class WorkRunStore:
                 )
             ):
                 raise ValueError("The paused checkpoint changed before continuation.")
-            if (run["status"] != "paused" or not self._checkpoint_matches(run)
+            if (run["status"] != "paused" or run.get("pause_reason") in REFRESH_PAUSE_REASONS
+                    or not self._checkpoint_matches(run)
                     or not self._checkpoint_valid(run_id, phase)):
                 raise ValueError("This work run has no resumable checkpoint.")
             resumed = {
@@ -1089,6 +1144,7 @@ class WorkRunStore:
         """Claim a model switch or evidence refresh while retaining the source boundary."""
         original = self.get(run_id)
         if (original["status"] != "paused" or not self._checkpoint_matches(original)
+                or (original.get("pause_reason") in REFRESH_PAUSE_REASONS and kind != "refresh")
                 or material != self.handoff_material(run_id, original["conversation_id"])):
             raise ValueError("The saved handoff boundary changed. Reload before resuming.")
         if (kind not in {"handoff", "refresh"} or not isinstance(snapshot, dict) or not isinstance(resume_context, dict)
@@ -1163,6 +1219,8 @@ class WorkRunStore:
 
     def require_automatic_refresh(self, run: dict) -> None:
         """Check the original run allowance before preparation and again in the claim transaction."""
+        if run["snapshot"].get("workspace_change_policy") == "pause_for_review":
+            raise WorkspaceEvidenceChanged("Workspace changes require review.", issue="workspace_changed")
         goals = run["snapshot"].get("goals", {})
         limit = goals.get("automatic_refresh_limit", DEFAULT_AUTOMATIC_REFRESH_LIMIT)
         if self._automatic_refresh_count(self._read_execution_segments(run["id"])) >= limit:
@@ -2175,20 +2233,22 @@ class WorkRunStore:
             raise WorkContextUnavailableError("The previous Workspace changes no longer match the prepared input.")
 
     def skipped_group_changes(self, run: dict, from_position: int) -> list[dict]:
-        """Expose only the operation and paths of unstarted reviewed members closed by Pause."""
+        """Expose only the operation and paths of reviewed changes known to have been skipped."""
         rows = self.connection.execute(
             "SELECT t.segment_id, t.response_id, t.call_id, t.data FROM tool_steps t "
             "JOIN work_execution_segments s ON s.run_id=t.run_id AND s.id=t.segment_id "
             "WHERE t.run_id=? AND s.position>=? AND t.status='failed' AND json_type(t.data, '$.edit_review')='object' "
             "AND CASE WHEN json_valid(json_extract(t.data, '$.output')) THEN "
-            "json_extract(json_extract(t.data, '$.output'), '$.error.code')=? END ORDER BY t.rowid",
-            (run["id"], from_position, SKIPPED_AFTER_GROUP_PAUSE),
+            "json_extract(json_extract(t.data, '$.output'), '$.error.code') IN (?, ?) END ORDER BY t.rowid",
+            (run["id"], from_position, SKIPPED_AFTER_GROUP_PAUSE, SKIPPED_AFTER_WORKSPACE_CHANGE),
         )
         skipped = []
         for segment, response, call, raw in rows:
             step = decode_storage_json(raw)
             review = self._saved_edit_review(run, segment, response, call, step)
-            if step.get("started") or review["decision"] != "approve" or "approval_group" not in review:
+            if (step.get("started") or review["decision"] != "approve"
+                    or ("approval_group" not in review and
+                        decode_storage_json(step["output"])["error"]["code"] != SKIPPED_AFTER_WORKSPACE_CHANGE)):
                 raise WorkContextUnavailableError("The skipped change group could not be verified.")
             skipped.append({"operation": review.get("operation", "edit"), "path": review["path"],
                             **({"destination": review["destination"]} if "destination" in review else {})})
@@ -2274,10 +2334,10 @@ class WorkRunStore:
             "SELECT 1 FROM work_project_writes w WHERE w.run_id=t.run_id AND w.segment_id=t.segment_id "
             "AND w.response_id=t.response_id AND w.call_id=t.call_id AND w.undo_of IS NULL)) "
             "AND COALESCE(CASE WHEN json_valid(json_extract(t.data, '$.output')) "
-            "THEN json_extract(json_extract(t.data, '$.output'), '$.error.code') END, '') NOT IN (?, ?, ?) "
+            "THEN json_extract(json_extract(t.data, '$.output'), '$.error.code') END, '') NOT IN (?, ?, ?, ?) "
             "ORDER BY t.rowid LIMIT ?",
             (run_id, from_position, *PROJECT_CHANGE_FUNCTIONS, *reads, APPROVAL_DENIED, SKIPPED_AFTER_DENIAL,
-             SKIPPED_AFTER_GROUP_PAUSE, -1 if boundaries else limit),
+             SKIPPED_AFTER_GROUP_PAUSE, SKIPPED_AFTER_WORKSPACE_CHANGE, -1 if boundaries else limit),
         )
         for raw, model_position, tool_position in rows:
             tool = json.loads(raw)
@@ -2474,6 +2534,7 @@ class WorkRunStore:
             **({"proposal_revision": proposal_revision} if proposal_revision is not None else {}),
             "goals": {"automatic_refresh_limit": DEFAULT_AUTOMATIC_REFRESH_LIMIT, **snapshot.get("goals", {})},
             "automatic_refresh_count": self._automatic_refresh_count(segments),
+            "workspace_change_policy": snapshot.get("workspace_change_policy", DEFAULT_WORKSPACE_CHANGE_POLICY),
             "failure": WorkRunStore.failure_details(run.get("failure")),
             "message_link": WorkRunStore.message_link(run, messages or []),
         }
@@ -3148,7 +3209,7 @@ class WorkRunStore:
                     "WHERE run_id=? AND segment_id=? AND response_id=? AND call_id=?",
                     (run_id, segment_id, response_id, call_id),
                 ).fetchone()
-                if code in {APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, SKIPPED_AFTER_GROUP_PAUSE}:
+                if code in {APPROVAL_DENIED, SKIPPED_AFTER_DENIAL, SKIPPED_AFTER_GROUP_PAUSE, SKIPPED_AFTER_WORKSPACE_CHANGE}:
                     approval_outcome = code
                 if group_approval is not None:
                     try:
@@ -3471,7 +3532,8 @@ class WorkRunStore:
     def paused_context(self, run_id: str, conversation_id: str) -> list[dict]:
         """Read the saved portion of a continuation before pending tools produce results."""
         run = self.get(run_id, conversation_id)
-        if (run["status"] != "paused" or not self._checkpoint_matches(run)
+        if (run["status"] != "paused" or run.get("pause_reason") in REFRESH_PAUSE_REASONS
+                or not self._checkpoint_matches(run)
                 or not self._checkpoint_valid(run_id, run["checkpoint"]["phase"])):
             raise WorkContextUnavailableError("The paused checkpoint is unavailable.")
         return self._segment_context_items(run_id, self._segment_id(run), allow_pending=True)

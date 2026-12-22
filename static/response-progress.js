@@ -35,6 +35,7 @@ export function workProgressLabel(event = {}) {
   if (event.type === 'delta') return phaseLabels.finalizing;
   if (event.phase === 'model') return phaseLabels.waiting;
   if (event.phase === 'workspace_refreshed') return 'Using updated Workspace evidence';
+  if (event.phase === 'tool_completed' && event.approval_outcome === 'skipped_after_workspace_change') return 'Workspace changed';
   if (event.phase === 'tool_completed') return event.failed ? 'Tool reported a problem' : 'Preparing next step';
   if (event.phase === 'tool' || event.phase === 'tool_progress') {
     const label = Object.hasOwn(toolProgress, event.name) ? toolProgress[event.name] : 'Running tool';
