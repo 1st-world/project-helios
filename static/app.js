@@ -37,7 +37,7 @@ const exploration = createWorkRuns({
   writeRecovery,
   onSelectionChange: () => contextUsage.refresh({ force: true }),
   onAction(action, context) {
-    if (action === 'work-settings') return workToolSettings.open({ focusLimits: true });
+    if (action === 'work-settings') return workToolSettings.open({ focusLimits: true, returnFocus: context.returnFocus });
     if (action === 'prepare-request') return chat.prepareExploration(context);
     if (action === 'resume-run') return chat.resumeWorkRun(context);
     if (action === 'stop-run') return chat.stopWorkRun(context);

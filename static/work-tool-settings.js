@@ -24,6 +24,7 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
   let changePolicy = 'refresh_evidence';
   let draftPolicy = changePolicy;
   let automaticLimit = 1;
+  let opener = null;
 
   function refreshEnabled() {
     return approval.value !== 'ask' && draftPolicy === 'refresh_evidence';
@@ -109,14 +110,18 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
       confirmLabel: 'Discard changes', cancelLabel: 'Keep editing', danger: true });
   }
 
-  function open({ focusLimits = false } = {}) {
-    $('#work-tools').open = false;
+  function open({ focusLimits = false, returnFocus = null } = {}) {
+    if (dialog.open) return;
+    const popover = $('#work-tools');
+    const active = document.activeElement;
+    opener = returnFocus || (active && active !== document.body && !popover?.contains?.(active) ? active : null);
+    popover.open = false;
     restoreDraft();
     dialog.showModal();
     if (focusLimits && !isGenerating()) $('#work-tools-call-limit').focus();
   }
 
-  $('#work-tools-settings').onclick = open;
+  $('#work-tools-settings').onclick = () => open({ returnFocus: $('#work-tools-trigger') });
   form.addEventListener('input', updateApplyButton);
   form.addEventListener('change', ({ target }) => {
     if (target === policy && !policy.disabled) draftPolicy = policy.value;
@@ -138,7 +143,9 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
   dialog.addEventListener('close', () => {
     if (dialog.open) return;
     restoreDraft();
-    $('#work-tools-trigger').focus({ preventScroll: true });
+    const target = opener && opener.isConnected !== false ? opener : $('#work-tools-trigger');
+    opener = null;
+    target?.focus({ preventScroll: true });
   });
   restoreDraft();
 

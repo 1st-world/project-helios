@@ -165,7 +165,9 @@ export function createWorkRuns({
   }
 
   async function selection() {
-    if (pendingChoice && !await pendingChoice.task) throw new Error('Could not confirm the Work tools selection. Review it before sending.');
+    while (pendingChoice) {
+      if (!await pendingChoice.task) throw new Error('Could not confirm the Work tools selection. Review it before sending.');
+    }
     const selected = { work_tools: [...savedChoice.enabled], expected_work_tools_revision: savedChoice.revision };
     if (!savedChoice.enabled.includes('explore_project')) {
       return selected;
@@ -179,14 +181,20 @@ export function createWorkRuns({
     return selected;
   }
 
-  function saveSelection(id, checked) {
-    if (pendingChoice) return pendingChoice.task;
-    if (checked === savedChoice.enabled.includes(id)) return Promise.resolve(true);
+  async function saveSelection(id, checked, isCurrent = () => true) {
+    const initialScope = workScope();
+    while (pendingChoice) {
+      if (pendingChoice.id === id && pendingChoice.checked === checked) return pendingChoice.task;
+      const previous = pendingChoice;
+      const ok = await previous.task;
+      if (!ok || workScope() !== initialScope || !isCurrent()) return false;
+    }
+    if (checked === savedChoice.enabled.includes(id)) return true;
     const enabled = checked ? [...savedChoice.enabled, id] : savedChoice.enabled.filter(tool => tool !== id);
     const workspace = getWorkspace();
     const scope = workScope();
     const expectedRevision = savedChoice.revision;
-    const pending = { task: null };
+    const pending = { id, checked, task: null };
     pendingChoice = pending;
     pending.task = Promise.resolve().then(async () => {
       try {
@@ -222,6 +230,19 @@ export function createWorkRuns({
     });
     updateChoice();
     return pending.task;
+  }
+
+  function describeSelection() {
+    if (pendingChoice) return 'Work tools are being saved. This response will use the confirmed selection.';
+    const selected = [...switches.values()]
+      .filter(({ input }) => input.checked)
+      .map(({ input, label }) => label?.trim() || input.dataset.workTool);
+    if (!selected.length) return 'Work tools are off for this response.';
+    if (selected.length === 1) return `${selected[0]} is selected for this response.`;
+    const summary = selected.length === 2
+      ? `${selected[0]} and ${selected[1]}`
+      : `${selected.slice(0, -1).join(', ')}, and ${selected.at(-1)}`;
+    return `${summary} are selected for this response.`;
   }
 
   async function json(url, signal, label = 'Saved work') {
@@ -499,6 +520,8 @@ export function createWorkRuns({
           if (action === 'review-edit') {
             await proposalReview.openPending(context, control, (decision, onStart) =>
               onAction('decide-edit', { ...context, decision, onStart }), () => loadPage());
+          } else if (action === 'work-settings') {
+            await onAction(action, { ...context, returnFocus: control });
           } else await onAction(action, context);
         }
         catch { if (cards.get(card.run.id) === card) toast('Unable to open this action. Please try again.', 'error'); }
@@ -1351,7 +1374,7 @@ export function createWorkRuns({
       if (!accepted || busy || !isCurrent() || !await chooseWorkspace() || busy || !isCurrent()) return false;
     }
     tools.open = false;
-    return saveSelection('explore_project', true);
+    return saveSelection('explore_project', true, () => !busy && isCurrent());
   }
 
   tools.addEventListener('change', async event => {
@@ -1397,7 +1420,7 @@ export function createWorkRuns({
       approve.focus();
       return true;
     },
-    describeSelection: () => choice.checked ? 'Explore project is selected for this response.' : 'Work tools are off for this response.',
+    describeSelection,
     setGenerating(value) { busy = value; updateChoice(); },
     setComposerLocked(value) {
       if (composerLocked === value) return;
