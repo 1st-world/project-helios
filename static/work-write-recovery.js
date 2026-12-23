@@ -1,7 +1,7 @@
 /* Review and resolve the exact saved Workspace write from Work process. */
 
 import { $, formatSize, setRefreshBusy, setStatusMessage, setText } from './ui.js';
-import { bindDialogBackdrop, showActionDialog } from './dialogs.js';
+import { showActionDialog } from './dialogs.js';
 import { formatMessageTimestamp, formatTimestamp } from './timezone.js';
 import { writeRecoveryNeeded, writeResultLabel } from './work-run-status.js';
 
@@ -37,7 +37,7 @@ const confirmations = {
   acknowledge: {
     title: 'Lift write restriction?',
     confirmLabel: 'Lift restriction',
-    description: 'Review the current file in the Workspace before confirming. Helios will keep its contents and allow future writes to this path.'
+    description: 'Check the affected paths in the Workspace before confirming. Helios will keep their current state and allow future writes.'
   }
 };
 
@@ -101,7 +101,19 @@ export function createWorkWriteRecovery() {
     let reason = reasons.get(reasonCode);
     if (actions.includes('acknowledge')) {
       const context = reasonCode === 'write_interrupted' ? reason : 'Helios could not verify the recorded write.';
-      reason = `${context} The current file is readable.`;
+      if (review.entries?.length) {
+        const entries = review.entries.map(entry => `${entry.path} (${entry.kind})`);
+        reason = `${context} Check ${entries.join(', ')} before lifting the restriction.`;
+        if (review.original_custody === 'present' && result.operation === 'create') {
+          reason += ' Lifting the restriction removes the verified temporary file.';
+        } else if (review.original_custody === 'present') {
+          reason += ' Recovery data is still present and will be kept.';
+        } else if (review.original_custody === 'missing') {
+          reason += ' No recovery file was found.';
+        }
+      } else {
+        reason = `${context} The current file is readable.`;
+      }
     } else if (result.status === 'needs_recovery' && !writeRecoveryNeeded(result)) {
       reason = '';
     } else if (actions.includes('recheck') && ['base_verified', 'replacement_verified'].includes(observedReason)) {
@@ -221,8 +233,12 @@ export function createWorkWriteRecovery() {
     close.focus({ preventScroll: true });
   }
 
+  function beforeDialogClose() {
+    return active?.phase !== 'submitting' && active?.phase !== 'confirming';
+  }
+
   function dismiss() {
-    if (active?.phase !== 'submitting') dialog.close();
+    if (beforeDialogClose()) dialog.close();
   }
 
   function selectConversation(conversationId) {
@@ -233,7 +249,6 @@ export function createWorkWriteRecovery() {
     }
   }
 
-  bindDialogBackdrop(dialog, dismiss);
   close.onclick = dismiss;
   reload.onclick = async () => {
     const view = active;
@@ -244,10 +259,6 @@ export function createWorkWriteRecovery() {
   };
   for (const [action, button] of buttons) button.onclick = () => decide(action);
   document.addEventListener('timezone-change', refreshTime);
-  dialog.addEventListener('cancel', event => {
-    event.preventDefault();
-    dismiss();
-  });
   dialog.addEventListener('close', () => {
     if (dialog.open || !active) return;
     const view = active;
@@ -256,5 +267,5 @@ export function createWorkWriteRecovery() {
     const focus = view.opener.isConnected ? view.opener : view.fallbackFocus();
     if (focus?.isConnected) focus.focus({ preventScroll: true });
   });
-  return { open, selectConversation };
+  return { open, selectConversation, beforeDialogClose };
 }

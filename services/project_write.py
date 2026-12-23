@@ -414,23 +414,40 @@ def _recovery_acceptance(
     """Verify all affected names and private custody under the same saved Workspace authority."""
     if not attempt.base.matches_saved_scope(workspace.root, workspace.read_options):
         raise ProjectTargetConflict("workspace_changed")
-    if attempt.kind not in {"rename", "restore"}:
-        raise ProjectProposalError("project_write_recovery_required")
     bases = (attempt.base, attempt.destination) if attempt.kind == "rename" else (attempt.base,)
 
     def observe() -> ProjectRecoveryAcceptance:
-        """Capture both ends of a rename or the approved entry and private name of a restoration."""
+        """Capture every affected directory entry and any private artifact custody."""
         entries = tuple(ProjectTargetReader(workspace, base.path, protected).recovery_entry(base) for base in bases)
-        if attempt.kind == "rename":
+        if attempt.artifact_id is None:
             return ProjectRecoveryAcceptance(entries)
         with _write_from_evidence(workspace, attempt, protected) as writer:
-            stamp = writer.recovery_original_stamp()
+            stamp = writer.recovery_artifact_stamp(attempt.kind)
         return ProjectRecoveryAcceptance(entries, "missing" if stamp is None else "present", stamp)
 
     observed = observe()
     if observe() != observed:
         raise ProjectTargetConflict("file_changed")
     return observed
+
+
+def _verify_creation_stage_for_acceptance(
+    attempt: ProjectWriteAttempt, workspace: WorkspaceService, protected: list[Path],
+) -> None:
+    """Confirm a creation stage is intact or absent before offering non-text acceptance."""
+    with _write_from_evidence(workspace, attempt, protected) as writer:
+        writer.pin_parent()
+        writer.verify_creation_stage(attempt)
+
+
+def _clean_creation_stage_for_acceptance(
+    attempt: ProjectWriteAttempt, workspace: WorkspaceService, protected: list[Path],
+) -> None:
+    """Remove only a verified creation stage before committing non-text recovery acceptance."""
+    with _write_from_evidence(workspace, attempt, protected) as writer:
+        writer.pin_parent()
+        if not writer.clean_creation_stage(attempt):
+            raise ProjectProposalError("project_write_recovery_changed")
 
 
 async def review_project_write_recovery(
@@ -482,10 +499,29 @@ async def review_project_write_recovery(
                             current = await run_local(read_artifact_target)
                             journal.require_recovery_acknowledgement(attempt, current.revision)
                         except (OSError, ProjectReadError, ProjectProposalError):
-                            pass
+                            try:
+                                if attempt.kind == "create":
+                                    await run_local(_verify_creation_stage_for_acceptance, attempt, snapshot, protected)
+                                candidate = await run_local(_recovery_acceptance, attempt, snapshot, protected)
+                                journal.require_recovery_acceptance(attempt, candidate)
+                            except (OSError, ProjectReadError, ProjectProposalError):
+                                pass
+                            else:
+                                acceptance = candidate
+                                actions.append("acknowledge")
                         else:
                             actions.append("acknowledge")
                             target, target_bytes = current.revision, len(current.data)
+                    elif (attempt.kind == "edit" and observed[0] == "needs_recovery"
+                          and observed[1] != "publication_target_occupied"):
+                        try:
+                            candidate = await run_local(_recovery_acceptance, attempt, snapshot, protected)
+                            journal.require_recovery_acceptance(attempt, candidate)
+                        except (OSError, ProjectReadError, ProjectProposalError):
+                            pass
+                        else:
+                            acceptance = candidate
+                            actions.append("acknowledge")
                 else:
                     def read_target():
                         """Read the current entry under the selected Workspace policy."""
@@ -495,7 +531,17 @@ async def review_project_write_recovery(
                         current = await run_local(read_target)
                         journal.require_recovery_acknowledgement(attempt, current.revision)
                     except (OSError, ProjectReadError, ProjectProposalError):
-                        pass
+                        observed = await run_local(inspect_project_write, attempt, snapshot, protected)
+                        observed_reason = observed[1]
+                        if observed[0] == "needs_recovery":
+                            try:
+                                candidate = await run_local(_recovery_acceptance, attempt, snapshot, protected)
+                                journal.require_recovery_acceptance(attempt, candidate)
+                            except (OSError, ProjectReadError, ProjectProposalError):
+                                pass
+                            else:
+                                acceptance = candidate
+                                actions.append("acknowledge")
                     else:
                         actions.append("acknowledge")
                         target, target_bytes = current.revision, len(current.data)
@@ -519,18 +565,33 @@ async def list_workspace_write_recoveries(
     """Discover interrupted writes solely within the currently selected physical Workspace."""
     with _checked_workspace_snapshot(workspace_for) as workspace:
         identity = await run_local(selected_workspace_identity, workspace, protected)
-        ids, next_offset = journal.workspace_recovery_ids(str(workspace.root), offset=offset, limit=limit, include_resolved=include_resolved)
         attempts = []
         unverifiable = 0
-        for attempt_id in ids:
-            try:
-                attempt = journal.get(attempt_id)
-            except ProjectProposalError:
-                unverifiable += 1
-                continue
-            if (attempt.base.workspace[0] == str(workspace.root) and attempt.base.workspace[5] == identity
-                    and not journal.has_live_run(attempt)):
-                attempts.append(attempt)
+        cursor = offset
+        next_offset = None
+        batch_size = max(limit, 20)
+        while True:
+            ids, more_offset = journal.workspace_recovery_ids(
+                str(workspace.root), offset=cursor, limit=batch_size, include_resolved=include_resolved,
+            )
+            if not ids:
+                break
+            for index, attempt_id in enumerate(ids):
+                try:
+                    attempt = journal.get(attempt_id)
+                except ProjectProposalError:
+                    unverifiable += 1
+                    continue
+                if (attempt.base.workspace[0] == str(workspace.root) and attempt.base.workspace[5] == identity
+                        and not journal.has_live_run(attempt)):
+                    if len(attempts) < limit:
+                        attempts.append(attempt)
+                    else:
+                        next_offset = cursor + index
+                        break
+            if next_offset is not None or more_offset is None:
+                break
+            cursor = more_offset
         if await run_local(selected_workspace_identity, workspace, protected) != identity:
             raise ProjectTargetConflict("workspace_changed")
     return attempts, next_offset, unverifiable
@@ -661,8 +722,13 @@ async def decide_project_write_recovery(
                     if observed[0] != "needs_recovery" or observed[1] != review.observed_reason:
                         raise ProjectProposalError("project_write_recovery_changed")
                     verified = await run_local(_recovery_acceptance, attempt, snapshot, protected)
-                if verified != review.acceptance:
-                    raise ProjectProposalError("project_write_recovery_changed")
+                    if verified != review.acceptance:
+                        raise ProjectProposalError("project_write_recovery_changed")
+                    if attempt.kind == "create":
+                        await run_local(_clean_creation_stage_for_acceptance, attempt, snapshot, protected)
+                        verified = await run_local(_recovery_acceptance, attempt, snapshot, protected)
+                        if verified.entries != review.acceptance.entries or verified.custody != "missing":
+                            raise ProjectProposalError("project_write_recovery_changed")
                 return journal.accept_recovery(attempt, verified)
             if review.target is None:
                 raise ProjectProposalError("project_write_recovery_changed")

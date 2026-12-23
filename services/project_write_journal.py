@@ -337,6 +337,7 @@ class ProjectWriteAttempt:
             if undo_of is None:
                 edit_fields += (_EVIDENCE_FIELDS, _PARKED_EVIDENCE_FIELDS)
             retained_deletion = kind == "delete" and (status == "applied" or (status == "needs_recovery" and acknowledged is not None))
+            has_artifact = "artifact_id" in evidence
             if (not ((kind == "edit" and fields in edit_fields)
                      or (kind in {"create", "restore"} and fields == _CREATE_EVIDENCE_FIELDS)
                      or (kind == "delete" and fields == _DELETE_EVIDENCE_FIELDS)
@@ -353,14 +354,16 @@ class ProjectWriteAttempt:
                     or (acknowledged is None and acknowledged_ref is not None)
                     or (acknowledged is not None and (status != "needs_recovery" or not _timestamp(acknowledged)
                                                     or not _digest(acknowledged_ref)))
-                    or (custody is not None and (kind != "restore" or acknowledged is None or custody not in {"present", "missing"}))
-                    or (kind == "restore" and acknowledged is not None and custody is None)
-                    or (observation_ref is not None and (acknowledged is None or kind not in {"rename", "restore"}
-                        or not _digest(observation_ref) or acknowledged_ref != _acceptance_ref(binding["id"], custody, observation_ref)))
+                    or (custody is not None and (not has_artifact or acknowledged is None or observation_ref is None
+                        or custody not in {"present", "missing"}))
+                    or (observation_ref is not None and (acknowledged is None or not _digest(observation_ref)
+                        or (has_artifact and custody is None)
+                        or (not has_artifact and custody is not None)
+                        or acknowledged_ref != _acceptance_ref(binding["id"], custody, observation_ref)))
                     or (kind in {"rename", "restore"} and acknowledged is not None and observation_ref is None)
                     or (kind != "rename" and destination_key is not None)
                     or (discard is not None and (not retained_deletion or not _timestamp(discard)))
-                    or (cleaned is not None and (kind == "restore" or "artifact_id" not in evidence or not _timestamp(cleaned)
+                    or (cleaned is not None and (kind == "restore" or not has_artifact or not _timestamp(cleaned)
                         or (retained_deletion and discard is None)
                         or (not retained_deletion and status not in {"applied", "unchanged"})))):
                 raise ValueError
@@ -409,7 +412,7 @@ class ProjectWriteAttempt:
 
 @dataclass(frozen=True)
 class ProjectRecoveryAcceptance:
-    """Bind acceptance of both rename entries or restoration custody to a reviewed observation."""
+    """Bind the affected entries and any private artifacts to a reviewed observation."""
 
     entries: tuple[ProjectRecoveryEntry, ...] = field(repr=False)
     custody: str | None = None
@@ -425,7 +428,8 @@ def require_undo_source_eligibility(attempt: ProjectWriteAttempt) -> None:
     """Require a settled model write or a deletion with intact retained custody."""
     if attempt.kind == "delete":
         if (_retained_deletion(attempt) and attempt.artifact_id is not None
-                and attempt.discard_requested_at is None and attempt.artifacts_cleaned_at is None):
+                and attempt.discard_requested_at is None and attempt.artifacts_cleaned_at is None
+                and attempt.acknowledged_custody != "missing"):
             return
     elif (attempt.undo_of is None and attempt.status == "applied" and attempt.kind in {"edit", "create", "rename"}
           and (attempt.artifact_id is None or attempt.artifacts_cleaned_at is not None)):
@@ -919,7 +923,7 @@ class ProjectWriteJournal:
         inverse = self.find_undo(attempt.id)
         if inverse is not None and inverse.status == "applied":
             return "restored"
-        if inverse is not None and inverse.acknowledged_custody == "missing":
+        if attempt.acknowledged_custody == "missing" or (inverse is not None and inverse.acknowledged_custody == "missing"):
             return "original_missing"
         if self.has_live_run(attempt) or (inverse is not None and self.has_live_run(inverse)):
             return "busy"
@@ -970,8 +974,8 @@ class ProjectWriteJournal:
                 return False
             if not allow_retained and _retained_deletion(parent):
                 return False
-            accepted = parent.kind in {"rename", "restore"} and parent.acknowledged_at is not None
-            if parent.status not in {"applied", "unchanged"} and not _retained_deletion(parent) and not accepted:
+            accepted = parent.status == "needs_recovery" and parent.acknowledged_at is not None
+            if parent.status not in {"applied", "unchanged", "conflicted"} and not accepted:
                 return False
             identities.append(parent.id)
             children = [self.get(identity) for (identity,) in self.connection.execute(
@@ -985,10 +989,17 @@ class ProjectWriteJournal:
                             and child.acknowledged_custody != "present" for child in children)):
                 return False
             if parent.artifact_id is not None and parent.kind != "restore" and parent.artifacts_cleaned_at is None:
-                consumed = _retained_deletion(parent) and any(
-                    child.kind == "restore" and (child.status == "applied" or child.acknowledged_custody == "missing")
-                    for child in children
-                )
+                if _retained_deletion(parent):
+                    consumed = parent.acknowledged_custody == "missing" or any(
+                        child.kind == "restore" and (child.status == "applied" or child.acknowledged_custody == "missing")
+                        for child in children
+                    )
+                else:
+                    # Legacy creation acknowledgements already required a cleared stage.
+                    consumed = accepted and (
+                        parent.acknowledged_custody == "missing"
+                        or (parent.kind == "create" and parent.acknowledged_observation_ref is None)
+                    )
                 if not consumed:
                     return False
             return all(collect(child) for child in children)
@@ -1017,6 +1028,8 @@ class ProjectWriteJournal:
 
     def forget_resolved(self, owner_id: str, *, conversation: bool = False) -> None:
         """Remove settled history while keeping retained-original decisions independently replayable."""
+        if not self.connection.in_transaction:
+            raise ProjectProposalError("project_write_journal_unavailable")
         owner_column = "conversation_id" if conversation else "run_id"
         rows = self.connection.execute(
             f"SELECT id FROM work_project_writes WHERE {owner_column}=? AND undo_of IS NULL", (owner_id,),
@@ -1090,14 +1103,12 @@ class ProjectWriteJournal:
 
     def require_recovery_acceptance(self, attempt: ProjectWriteAttempt, acceptance: ProjectRecoveryAcceptance) -> None:
         """Require the exact unsettled receipt and every reviewed directory entry before releasing restrictions."""
-        if attempt.kind not in {"rename", "restore"}:
-            raise ProjectProposalError("project_write_recovery_required")
         current = self.get(attempt.id)
         if (current != attempt or current.status != "needs_recovery" or current.acknowledged_at is not None
                 or self.has_live_run(current)):
             raise ProjectProposalError("project_write_recovery_changed")
         bases = (attempt.base, attempt.destination) if attempt.kind == "rename" else (attempt.base,)
-        if attempt.kind == "rename":
+        if attempt.artifact_id is None:
             valid_custody = acceptance.custody is None and acceptance.private_stamp is None
         else:
             valid_custody = (acceptance.custody in {"missing", "present"}
@@ -1106,6 +1117,7 @@ class ProjectWriteJournal:
             raise ProjectProposalError("project_write_recovery_changed")
         for entry, base in zip(acceptance.entries, bases, strict=True):
             if (_target_key(entry) != _target_key(base)
+                    or (attempt.kind in {"edit", "create", "delete"} and entry.path != base.path)
                     or PurePosixPath(entry.path).parent != PurePosixPath(base.path).parent
                     or entry.workspace[0] != base.workspace[0] or entry.workspace[3:] != base.workspace[3:]
                     or entry.parents != base.parents or entry.policy != base.policy

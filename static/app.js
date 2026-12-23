@@ -26,6 +26,7 @@ const profiles = createProfiles({ isGenerating: () => chat.isGenerating(), onMod
 const contextUsage = createContextUsage({ getWorkspace: workspace.getWorkspaceInfo,
   getModelSelection: profiles.getModelSelection, getAttachments: workspace.getAttachmentReferences,
   getPausedRun: () => chat.getPausedRun(), getActiveRequest: () => chat.getActiveRequest() });
+const writeRecovery = createWorkWriteRecovery();
 const exploration = createWorkRuns({
   getWorkspace: workspace.getWorkspaceInfo,
   chooseWorkspace: workspace.chooseWorkspace,
@@ -33,7 +34,7 @@ const exploration = createWorkRuns({
   getReadApproval: () => workToolSettings.readApproval(),
   getWorkspaceChangePolicy: () => workToolSettings.workspaceChangePolicy(),
   proposalReview: createWorkProposalReview(),
-  writeRecovery: createWorkWriteRecovery(),
+  writeRecovery,
   onSelectionChange: () => contextUsage.refresh({ force: true }),
   onAction(action, context) {
     if (action === 'work-settings') return workToolSettings.open({ focusLimits: true });
@@ -108,6 +109,7 @@ initializeUI({
     if (dialog.id === 'settings-dialog') return settings.beforeDialogClose();
     if (dialog.id === 'storage-cleanup-dialog') return settings.canCloseStorageCleanup();
     if (dialog.id === 'work-tools-settings-dialog') return workToolSettings.beforeDialogClose();
+    if (dialog.id === 'work-write-recovery-dialog') return writeRecovery.beforeDialogClose();
     return true;
   }
 });

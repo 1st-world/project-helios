@@ -821,6 +821,33 @@ class WindowsProjectWrite:
             raise ProjectTargetConflict("file_changed")
         return before
 
+    def recovery_artifact_stamp(self, kind: str) -> tuple | None:
+        """Observe private artifact names for recovery acceptance without modifying any entry."""
+        if kind in {"restore", "delete"}:
+            return self.recovery_original_stamp()
+        self.pin_parent()
+        paths = (self.stage_path,) if kind == "create" else (self.stage_path, self.parked)
+
+        def observe() -> tuple | None:
+            """Capture stable stamps for every private artifact name belonging to this attempt."""
+            stamps = []
+            for path in paths:
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    stamps.append(None)
+                else:
+                    stamps.append((file_identity(info), signature(info)))
+            if all(stamp is None for stamp in stamps):
+                return None
+            return stamps[0] if len(stamps) == 1 else tuple(stamps)
+
+        before = observe()
+        self.check_scope()
+        if observe() != before:
+            raise ProjectTargetConflict("file_changed")
+        return before
+
     def inspect_deletion(self, attempt) -> tuple[str, str]:
         """Reconcile the original's custody and the approved name without writing either."""
         self.pin_parent()

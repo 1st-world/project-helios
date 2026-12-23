@@ -118,26 +118,39 @@ async def list_retained_originals(
     """Page retained originals by selected physical root, including those whose owner was removed."""
     with _checked_workspace_snapshot(workspace_for) as workspace:
         root_identity = await run_local(selected_workspace_identity, workspace, protected)
-        identities, next_offset = journal.retained_deletion_ids(
-            str(workspace.root), offset=offset, limit=limit, include_resolved=include_resolved,
-        )
         results = []
         unverifiable_records = 0
-        for identity in identities:
-            try:
-                attempt = journal.get(identity)
-            except ProjectProposalError:
-                unverifiable_records += 1
-                continue
-            try:
-                review = await _review_receipt(journal, attempt, workspace, protected, root_identity)
-            except ProjectProposalError as exc:
-                if exc.code != "project_write_journal_unavailable":
-                    raise
-                unverifiable_records += 1
-                continue
-            if review is not None and (include_resolved or review.state not in {"discarded", "restored", "original_missing"}):
-                results.append(review)
+        cursor = offset
+        next_offset = None
+        batch_size = max(limit, 20)
+        while True:
+            identities, more_offset = journal.retained_deletion_ids(
+                str(workspace.root), offset=cursor, limit=batch_size, include_resolved=include_resolved,
+            )
+            if not identities:
+                break
+            for index, identity in enumerate(identities):
+                try:
+                    attempt = journal.get(identity)
+                except ProjectProposalError:
+                    unverifiable_records += 1
+                    continue
+                try:
+                    review = await _review_receipt(journal, attempt, workspace, protected, root_identity)
+                except ProjectProposalError as exc:
+                    if exc.code != "project_write_journal_unavailable":
+                        raise
+                    unverifiable_records += 1
+                    continue
+                if review is not None and (include_resolved or review.state not in {"discarded", "restored", "original_missing"}):
+                    if len(results) < limit:
+                        results.append(review)
+                    else:
+                        next_offset = cursor + index
+                        break
+            if next_offset is not None or more_offset is None:
+                break
+            cursor = more_offset
         if await run_local(selected_workspace_identity, workspace, protected) != root_identity:
             raise ProjectTargetConflict("workspace_changed")
     return results, next_offset, unverifiable_records
