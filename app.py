@@ -144,8 +144,8 @@ from services.storage_conversation_cleanup import (
 from services.storage_diagnostics_live import inspect_live_storage
 from services.storage_maintenance import (
     RECOVERY_APPLY, RECOVERY_PREVIEW, CheckScope, MaintenanceBusy, MaintenanceSession, RecoveryOperation,
-    load_check_result, load_recovery_result, own_storage, ownership_path,
-    prepare_recovery_copy, reconcile_recovery_records, recovery_record_dir, remove_check_result,
+    load_check_result, load_recovery_result, own_storage,
+    prepare_recovery_copy, reconcile_recovery_records, remove_check_result,
     resolve_preview_backup, result_path, save_basic_check,
 )
 from services.storage_recovery import RecoveryError as StorageRecoveryError, resolve_recovery_backup
@@ -1576,6 +1576,7 @@ def require_fixed_workspace_inputs(workspace: WorkspaceService, saved: dict, pro
     try:
         selected = selected_files_fingerprint(
             workspace, saved.get("selected_files", []),
+            protected=protected,
             max_total_bytes=saved.get("selected_files_max_bytes", runtime.attachment_service.MAX_TOTAL_BYTES),
         )
     except ContextChangedError:
@@ -3206,17 +3207,7 @@ def build_workspace_structure(
 
 def project_protected_paths() -> list[Path]:
     """Use the same host runtime exclusions for automatic overview and explicit exploration."""
-    runtime = current_runtime()
-    paths = [
-        runtime.profile_service.storage_path, runtime.settings_service.storage_path,
-        runtime.settings.conversations_root, runtime.settings.logs_root,
-        ownership_path(runtime.storage_root), result_path(runtime.storage_root).parent,
-        recovery_record_dir(runtime.storage_root),
-        runtime.attachment_store.root, runtime.databases[WORK_RUNS],
-    ]
-    if runtime.maintenance is not None:
-        paths.append(runtime.maintenance.channel)
-    return paths
+    return current_runtime().protected_paths()
 
 
 def chat_uses_workspace(payload: ChatRequest, tools: ResolvedWorkTools) -> bool:
@@ -4390,6 +4381,7 @@ async def update_application_settings(payload: UpdateSettingsRequest):
         )
         new_attachments = AttachmentService(
             runtime.workspace_service, limits=candidate.attachment_limits(), store=runtime.attachment_store,
+            protected=runtime.protected_paths,
         )
         new_ai = runtime.ai_service.with_output_limit(candidate.context_output_reserve)
         new_memory = runtime.memory_service.with_settings(
@@ -5108,6 +5100,7 @@ async def prepare_chat(
             )
             resume_selected_fingerprint = await run_local(
                 selected_files_fingerprint, request_workspace, resume_selected_files,
+                protected=project_protected_paths(),
                 max_total_bytes=request_attachments.MAX_TOTAL_BYTES,
             )
         except ContextChangedError:
@@ -5197,6 +5190,7 @@ async def prepare_chat(
             }
             workspace_context += request_workspace.selected_context(
                 selected_files, exclude_paths=attached_paths,
+                protected=project_protected_paths(),
                 max_file_bytes=min(
                     request_attachments.MAX_FILE_BYTES,
                     request_attachments.MAX_TEXT_BYTES,

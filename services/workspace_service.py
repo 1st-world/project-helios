@@ -1,6 +1,7 @@
 """List and read workspace files while enforcing the configured root boundary."""
 
 import os
+import stat
 from pathlib import Path
 from uuid import uuid4
 
@@ -8,7 +9,9 @@ from models.app_settings import DEFAULT_APP_SETTINGS
 from models.workspace import WorkspaceReadOptions
 from services.bounded_io import read_bounded
 from services.local_work import check_local_cancelled
-from services.project_access import ProjectAccess, ProjectReadError
+from services.project_access import (
+    ProjectAccess, ProjectReadError, is_link, normalize_host_path,
+)
 
 
 class WorkspaceAccessError(Exception):
@@ -20,7 +23,15 @@ class WorkspaceService:
 
     def __init__(self, root: Path | None = None) -> None:
         """Keep an unselected root or initialize an explicitly supplied workspace."""
-        self.root = root.resolve() if root is not None else None
+        if root is not None:
+            try:
+                self.root = normalize_host_path(normalize_host_path(root).resolve())
+            except ValueError as exc:
+                raise WorkspaceAccessError(
+                    "Workspace folder does not exist or cannot be resolved."
+                ) from exc
+        else:
+            self.root = None
         self.revision = 0
         self.session_id = str(uuid4())
         self.read_options = WorkspaceReadOptions()
@@ -47,13 +58,13 @@ class WorkspaceService:
         if "\x00" in root_path:
             raise WorkspaceAccessError("Workspace path must not contain null characters.")
         try:
-            candidate = Path(root_path).expanduser()
-        except RuntimeError as exc:
+            candidate = normalize_host_path(Path(root_path).expanduser())
+        except (RuntimeError, ValueError) as exc:
             raise WorkspaceAccessError("Workspace folder does not exist or cannot be resolved.") from exc
         if not candidate.is_absolute():
             raise WorkspaceAccessError("Workspace path must be absolute.")
         try:
-            resolved = candidate.resolve(strict=True)
+            resolved = normalize_host_path(candidate.resolve(strict=True))
         except (OSError, RuntimeError, ValueError) as exc:
             raise WorkspaceAccessError(
                 "Workspace folder does not exist or cannot be resolved."
@@ -67,7 +78,8 @@ class WorkspaceService:
         if self.root is None:
             return False
         try:
-            return self.root.is_dir() and self.root.resolve(strict=True) == self.root
+            root = normalize_host_path(self.root)
+            return root.is_dir() and normalize_host_path(root.resolve(strict=True)) == self.root
         except (OSError, RuntimeError, ValueError):
             return False
 
@@ -89,7 +101,7 @@ class WorkspaceService:
         if boundary is None:
             raise WorkspaceAccessError("No workspace is selected. Select a workspace before accessing project files.")
         try:
-            resolved = (boundary / candidate).resolve()
+            resolved = normalize_host_path((boundary / candidate).resolve())
         except (OSError, RuntimeError, ValueError) as exc:
             raise WorkspaceAccessError("The project path could not be resolved.") from exc
         try:
@@ -167,30 +179,32 @@ class WorkspaceService:
         *,
         max_bytes: int | None = None,
         protected: list[Path] | None = None,
+        policy: bool = False,
     ) -> str:
-        """Read bounded UTF-8 text with project policy checks when protected paths are supplied."""
+        """Read bounded UTF-8 text using ProjectAccess boundaries and handle verification."""
         limit = (
             DEFAULT_APP_SETTINGS.attachment_max_text_bytes
             if max_bytes is None else max_bytes
         )
+        root = self.root
+        if root is None:
+            raise WorkspaceAccessError(
+                "No workspace is selected. Select a workspace before accessing project files."
+            )
+        skip_exclusions = policy or protected is None
         try:
-            access = None
-            if protected is None:
-                path = self._resolve(relative_path)
-            else:
-                root = self.root
-                if root is None:
-                    raise WorkspaceAccessError(
-                        "No workspace is selected. Select a workspace before accessing project files."
-                    )
-                access = ProjectAccess(root, protected, options=self.read_options)
-                if access.root != root:
-                    raise ProjectReadError("workspace_changed")
-                path = access.resolve(relative_path)
-            if not path.is_file():
+            access = ProjectAccess(root, protected or [], options=self.read_options)
+            if access.root != root:
+                raise ProjectReadError("workspace_changed")
+            path = access.resolve(relative_path, policy=skip_exclusions)
+            info = path.lstat()
+            if is_link(info) or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+                raise ProjectReadError("linked_path")
+            if not stat.S_ISREG(info.st_mode):
                 raise FileNotFoundError(relative_path)
-            with (access.open_file(path) if access is not None else path.open("rb")) as source:
+            with access.open_file(path, policy=skip_exclusions, expected=info) as source:
                 data = read_bounded(source, limit)
+                access.verify_read(path, source.fileno(), info, policy=skip_exclusions)
             if len(data) > limit:
                 raise WorkspaceAccessError(
                     f"Workspace text exceeds the local read limit of {limit} bytes."
@@ -323,15 +337,31 @@ class WorkspaceService:
         max_file_bytes: int | None = None,
         max_total_bytes: int | None = None,
         max_files: int | None = None,
+        protected: list[Path] | None = None,
     ) -> str:
         """Read each selected file once and reject the whole selection on a file error."""
+        if not relative_paths:
+            return ""
+        root = self.root
+        if root is None:
+            raise WorkspaceAccessError(
+                "No workspace is selected. Select a workspace before accessing project files."
+            )
+        try:
+            access = ProjectAccess(root, protected or [], options=self.read_options)
+            if access.root != root:
+                raise ProjectReadError("workspace_changed")
+        except ProjectReadError as exc:
+            raise WorkspaceAccessError(
+                f"Workspace path cannot be read ({exc.code})."
+            ) from None
         seen: set[Path] = set(exclude_paths or ())
         sections: list[str] = []
         total = 0
         for relative_path in relative_paths:
             check_local_cancelled()
             try:
-                resolved = self._resolve(relative_path)
+                resolved = access.resolve(relative_path, policy=True)
                 if resolved in seen:
                     continue
                 if max_files is not None and len(seen) >= max_files:
@@ -345,18 +375,30 @@ class WorkspaceService:
                         remaining if read_limit is None
                         else min(read_limit, remaining)
                     )
-                content = (
-                    self.read_text(relative_path, max_bytes=read_limit)
-                    if read_limit is not None else self.read_text(relative_path)
-                )
+                read_kwargs: dict = {}
+                if read_limit is not None:
+                    read_kwargs["max_bytes"] = read_limit
+                if protected is not None:
+                    read_kwargs["protected"] = protected
+                    read_kwargs["policy"] = True
+                content = self.read_text(relative_path, **read_kwargs)
+                access.check_root()
                 total += len(content.encode("utf-8"))
                 if max_total_bytes is not None and total > max_total_bytes:
                     raise WorkspaceAccessError("Workspace text exceeds the local combined read limit.")
+            except ProjectReadError as exc:
+                raise WorkspaceAccessError(
+                    f"Cannot load workspace file “{relative_path}”: Workspace path cannot be read ({exc.code})."
+                ) from None
+            except UnicodeEncodeError:
+                raise WorkspaceAccessError(
+                    f"Cannot load workspace file “{relative_path}”: Workspace path cannot be read (invalid_project_path)."
+                ) from None
             except (OSError, WorkspaceAccessError) as exc:
                 raise WorkspaceAccessError(
                     f"Cannot load workspace file “{relative_path}”: {exc}"
                 ) from exc
             seen.add(resolved)
-            path = resolved.relative_to(self.root).as_posix()
+            path = resolved.relative_to(root).as_posix()
             sections.append(f"\n\nSelected file: {path}\n{content}")
         return "".join(sections)

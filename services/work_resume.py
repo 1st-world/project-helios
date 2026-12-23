@@ -318,12 +318,13 @@ def workspace_checkpoint(
 
 
 def selected_files_fingerprint(
-    workspace, paths: list[str], *, max_total_bytes: int = 50_000_000,
+    workspace, paths: list[str], *, protected: list[Path] | None = None,
+    max_total_bytes: int = 50_000_000,
 ) -> str:
     """Hash explicitly selected files, including consented hidden and ignored paths.
 
     Selection follows the existing Workspace boundary policy rather than automatic tool scope.
-    File identities and the opened handle are checked before and after bounded content reads.
+    Protected host paths, links, hardlinks, and handle identities are checked around bounded reads.
     """
     if type(max_total_bytes) is not int or max_total_bytes < 1:
         raise ValueError("Selected file content limit must be a positive integer.")
@@ -333,7 +334,8 @@ def selected_files_fingerprint(
                 or any(not isinstance(path, str) for path in paths)):
             raise WorkspaceAccessError("Selected file inputs are unavailable.")
         root = Path(workspace.root)
-        if root.resolve(strict=True) != root or is_link(root.lstat()):
+        access = ProjectAccess(root, protected or [], options=workspace.read_options)
+        if access.root != root or is_link(root.lstat()):
             raise WorkspaceAccessError("Workspace identity changed.")
         root_identity = _directory_identity(root.lstat())
         binding = (str(root), workspace.revision, workspace.session_id)
@@ -342,18 +344,19 @@ def selected_files_fingerprint(
         selected = {}
         for name in paths:
             check_local_cancelled()
-            resolved = workspace._resolve(name, root=root)
+            resolved = access.resolve(name, policy=True)
             selected.setdefault(resolved, name)
         consumed = 0
         for path, name in sorted(selected.items()):
             check_local_cancelled()
-            info = path.stat()
-            if (not stat.S_ISREG(info.st_mode)
+            info = path.lstat()
+            if (is_link(info) or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
                     or info.st_size > max_total_bytes - consumed):
                 raise WorkspaceAccessError("Selected file content limit was exceeded.")
             before = _entry_signature(info)
             digest = hashlib.sha256()
-            with path.open("rb") as source:
+            with access.open_file(path, policy=True) as source:
                 opened = final_handle_path(source.fileno(), path)
                 if (not opened.is_relative_to(root) or opened != path
                         or _entry_signature(os.fstat(source.fileno())) != before):
@@ -370,8 +373,8 @@ def selected_files_fingerprint(
                 if (_entry_signature(os.fstat(source.fileno())) != before
                         or final_handle_path(source.fileno(), path) != opened):
                     raise WorkspaceAccessError("Selected file changed while being read.")
-            if (workspace._resolve(name, root=root) != path
-                    or _entry_signature(path.stat()) != before):
+            if (access.resolve(name, policy=True) != path
+                    or _entry_signature(path.lstat()) != before):
                 raise WorkspaceAccessError("Selected file changed while being read.")
             records.append((
                 path.relative_to(root).as_posix(), before, digest.hexdigest(),
@@ -379,12 +382,13 @@ def selected_files_fingerprint(
             checked.append((path, name, before))
         for path, name, before in checked:
             check_local_cancelled()
-            if (workspace._resolve(name, root=root) != path
-                    or _entry_signature(path.stat()) != before):
+            if (access.resolve(name, policy=True) != path
+                    or _entry_signature(path.lstat()) != before):
                 raise WorkspaceAccessError("Selected file changed during verification.")
         if (binding != (str(workspace.root), workspace.revision, workspace.session_id)
                 or _directory_identity(root.lstat()) != root_identity):
             raise WorkspaceAccessError("Workspace identity changed.")
+        access.check_root()
         return _digest({"version": 1, "workspace": binding, "files": records})
     except (
         OSError, ProjectReadError, WorkspaceAccessError, TypeError, ValueError,

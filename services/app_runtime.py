@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 from fastapi.templating import Jinja2Templates
 
@@ -28,7 +29,9 @@ from services.folder_picker_service import FolderPickerService
 from services.memory_service import ConversationMemoryService
 from services.profile_service import ProfileService
 from services.settings_service import SettingsService
-from services.storage_maintenance import MaintenanceSession
+from services.storage_maintenance import (
+    MaintenanceSession, ownership_path, recovery_record_dir, result_path,
+)
 from services.storage_references import CALL_USAGE, MANIFEST, SUMMARY_USAGE, WORK_RUNS
 from services.token_estimator import VocabularyDownloadProgress, use_tokenizer_path
 from services.usage_service import UsageService
@@ -96,6 +99,7 @@ class AppRuntime:
         )
         self.attachment_service = AttachmentService(
             self.workspace_service, limits=policy.attachment_limits(), store=self.attachment_store,
+            protected=self.protected_paths,
         )
         self.folder_picker_service = FolderPickerService()
         self.attachment_picker_service = AttachmentPickerService(self.attachment_service)
@@ -133,6 +137,19 @@ class AppRuntime:
             can_compact_background=self.can_compact_background,
         )
         self.templates = Jinja2Templates(directory=settings.templates_root)
+
+    def protected_paths(self) -> list[Path]:
+        """Return host runtime locations excluded from all Workspace file reads."""
+        paths = [
+            self.profile_service.storage_path, self.settings_service.storage_path,
+            self.settings.conversations_root, self.settings.logs_root,
+            ownership_path(self.storage_root), result_path(self.storage_root).parent,
+            recovery_record_dir(self.storage_root),
+            self.attachment_store.root, self.databases[WORK_RUNS],
+        ]
+        if self.maintenance is not None:
+            paths.append(self.maintenance.channel)
+        return paths
 
     def can_compact_background(self, conversation_id: str) -> bool:
         """Allow background compaction only while no request operation or unfinished work run exists."""

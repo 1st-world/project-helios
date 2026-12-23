@@ -403,6 +403,7 @@ class ProjectExplorer:
         try:
             selected = await run_local(
                 selected_files_fingerprint, self.workspace, saved.get("selected_files", []),
+                protected=self.protected,
                 max_total_bytes=saved.get("selected_files_max_bytes", 50_000_000),
             )
         except ContextChangedError as exc:

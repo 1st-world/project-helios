@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from models.work_tools import WorkToolsSelection
 from models.workspace import WorkspaceBinding
 from services.conversation_service import ConversationManager
+from services.project_access import normalize_host_path
 from services.workspace_service import WorkspaceService
 
 
@@ -81,7 +82,12 @@ class ConversationWorkspaces:
     def _workspace_from(binding: WorkspaceBinding) -> WorkspaceService:
         """Restore a binding without resolving paths or reading Workspace content."""
         workspace = WorkspaceService()
-        workspace.root = Path(binding.root) if binding.root is not None else None
+        if binding.root is not None:
+            try:
+                workspace.root = normalize_host_path(Path(binding.root))
+            except ValueError:
+                # Preserve unsupported bindings as unavailable until the user reselects a folder.
+                workspace.root = Path(binding.root)
         workspace.revision = binding.revision
         workspace.session_id = binding.session_id
         workspace.read_options = binding.read_options

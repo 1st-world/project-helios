@@ -6,9 +6,10 @@ Label supplied content for model input while keeping binary payloads out of stor
 import base64
 import hashlib
 import json
+import stat
 import warnings
 import zlib
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import closing
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -30,6 +31,7 @@ from services.attachment_extract_xlsx import spreadsheet_sections
 from services.attachment_store import AttachmentStore, StagedUpload
 from services.bounded_io import read_bounded
 from services.local_work import check_local_cancelled
+from services.project_access import ProjectAccess, ProjectReadError, is_link
 from services.workspace_service import WorkspaceAccessError, WorkspaceService
 
 
@@ -108,10 +110,12 @@ class AttachmentService:
     def __init__(
         self, workspace: WorkspaceService, *, limits: dict | None = None,
         store: AttachmentStore | None = None,
+        protected: list[Path] | Callable[[], list[Path]] | None = None,
     ) -> None:
         """Use workspace boundaries and configurable local parser resource limits."""
         self.workspace = workspace
         self.store = store
+        self.protected = protected
         for name, value in (limits or {}).items():
             if not name.startswith("MAX_") or not hasattr(self, name):
                 raise ValueError("Unknown attachment resource limit.")
@@ -122,6 +126,12 @@ class AttachmentService:
             self.MAX_IMAGE_PIXELS = min(
                 self.MAX_IMAGE_PIXELS, Image.MAX_IMAGE_PIXELS
             )
+
+    def _protected_paths(self) -> list[Path]:
+        """Resolve current host-protected paths for workspace attachment validation."""
+        if self.protected is None:
+            return []
+        return list(self.protected()) if callable(self.protected) else list(self.protected)
 
     def prepare(self, paths: list[str]) -> PreparedAttachments:
         """Preserve the legacy workspace-relative selection interface."""
@@ -153,6 +163,7 @@ class AttachmentService:
         """Prepare an all-or-nothing selection against one captured workspace identity."""
         result = PreparedAttachments()
         root = self.workspace.root
+        access: ProjectAccess | None = None
         seen: set[tuple[str, object]] = set()
         total = 0
         workspace_used = False
@@ -172,7 +183,17 @@ class AttachmentService:
                         raise AttachmentError(
                             "attachment_workspace_changed", "Workspace selection changed. Select the file again.", supplied_path, 409,
                         )
-                    path = self.workspace._resolve(source.path, root=root)
+                    if access is None:
+                        if root is None:
+                            raise WorkspaceAccessError(
+                                "No workspace is selected. Select a workspace before accessing project files."
+                            )
+                        access = ProjectAccess(
+                            root, self._protected_paths(), options=self.workspace.read_options,
+                        )
+                        if access.root != root:
+                            raise ProjectReadError("workspace_changed")
+                    path = access.resolve(source.path, policy=True)
                     name = path.relative_to(root).as_posix()
                     key = ("workspace", path)
                     reference = {
@@ -192,7 +213,10 @@ class AttachmentService:
                     raise AttachmentError(
                         "attachment_limit", f"Selection exceeds the local limit of {self.MAX_FILES} distinct attachments.", supplied_path, 413,
                     )
-                data = self._read_file(path, name, self.MAX_TOTAL_BYTES - total)
+                data = self._read_file(
+                    path, name, self.MAX_TOTAL_BYTES - total,
+                    access=access if source.source == "workspace" else None,
+                )
                 if expected is not None and (
                     len(data) != expected["size_bytes"]
                     or hashlib.sha256(data).hexdigest() != expected["sha256"]
@@ -211,11 +235,40 @@ class AttachmentService:
             except AttachmentError as exc:
                 exc.source_index = source_index
                 raise
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                raise AttachmentError(
+                    "attachment_not_found", "Attachment file not found.", supplied_path, 404,
+                    source_index=source_index,
+                ) from exc
             except PermissionError as exc:
                 raise AttachmentError(
                     "attachment_permission_denied", "Cannot read this attachment.", supplied_path, 403,
                     source_index=source_index,
                 ) from exc
+            except ProjectReadError as exc:
+                if exc.code in {"workspace_changed", "workspace_required"}:
+                    raise AttachmentError(
+                        "attachment_workspace_changed",
+                        "Workspace selection changed. Select the file again.",
+                        supplied_path, 409, source_index=source_index,
+                    ) from None
+                if exc.code == "file_changed":
+                    raise AttachmentError(
+                        "attachment_unavailable",
+                        "Attachment changed while being read. Select it again.",
+                        supplied_path, source_index=source_index,
+                    ) from None
+                raise AttachmentError(
+                    "attachment_path_invalid",
+                    f"Workspace path cannot be read ({exc.code}).",
+                    supplied_path, source_index=source_index,
+                ) from None
+            except UnicodeEncodeError:
+                raise AttachmentError(
+                    "attachment_path_invalid",
+                    "Workspace path cannot be read (invalid_project_path).",
+                    supplied_path, source_index=source_index,
+                ) from None
             except WorkspaceAccessError as exc:
                 raise AttachmentError(
                     "attachment_path_invalid", str(exc), supplied_path, source_index=source_index,
@@ -229,22 +282,46 @@ class AttachmentService:
             result.content.extend(parts)
             result.metadata.append(metadata)
             result.visual_tokens += estimate
-        if workspace_used and self.workspace.root != root:
-            raise AttachmentError(
-                "attachment_workspace_changed", "Workspace changed while reading attachments. Select the files again.", "", 409,
-            )
+        if workspace_used:
+            if self.workspace.root != root:
+                raise AttachmentError(
+                    "attachment_workspace_changed", "Workspace changed while reading attachments. Select the files again.", "", 409,
+                )
+            if access is not None:
+                try:
+                    access.check_root()
+                except ProjectReadError:
+                    raise AttachmentError(
+                        "attachment_workspace_changed", "Workspace changed while reading attachments. Select the files again.", "", 409,
+                    ) from None
         return result
 
-    def _read_file(self, path: Path, name: str, remaining: int) -> bytes:
+    def _read_file(
+        self, path: Path, name: str, remaining: int, *, access: ProjectAccess | None = None,
+    ) -> bytes:
         """Bound a source read even if the original grows after its size was checked."""
-        if not path.is_file():
-            raise AttachmentError("attachment_not_found", "Attachment file not found.", name, 404)
-        if path.stat().st_size > self.MAX_FILE_BYTES:
-            raise AttachmentError(
-                "attachment_too_large", f"Attachment exceeds the local read limit of {self.MAX_FILE_BYTES} bytes.", name, 413,
-            )
-        with path.open("rb") as original:
-            data = read_bounded(original, min(self.MAX_FILE_BYTES, remaining))
+        if access is not None:
+            info = path.lstat()
+            if is_link(info) or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+                raise ProjectReadError("linked_path")
+            if not stat.S_ISREG(info.st_mode):
+                raise AttachmentError("attachment_not_found", "Attachment file not found.", name, 404)
+            if info.st_size > self.MAX_FILE_BYTES:
+                raise AttachmentError(
+                    "attachment_too_large", f"Attachment exceeds the local read limit of {self.MAX_FILE_BYTES} bytes.", name, 413,
+                )
+            with access.open_file(path, policy=True, expected=info) as original:
+                data = read_bounded(original, min(self.MAX_FILE_BYTES, remaining))
+                access.verify_read(path, original.fileno(), info, policy=True)
+        else:
+            if not path.is_file():
+                raise AttachmentError("attachment_not_found", "Attachment file not found.", name, 404)
+            if path.stat().st_size > self.MAX_FILE_BYTES:
+                raise AttachmentError(
+                    "attachment_too_large", f"Attachment exceeds the local read limit of {self.MAX_FILE_BYTES} bytes.", name, 413,
+                )
+            with path.open("rb") as original:
+                data = read_bounded(original, min(self.MAX_FILE_BYTES, remaining))
         if len(data) > self.MAX_FILE_BYTES or len(data) > remaining:
             raise AttachmentError(
                 "attachment_too_large", f"Attachments exceed the local combined read limit of {self.MAX_TOTAL_BYTES} bytes.", name, 413,

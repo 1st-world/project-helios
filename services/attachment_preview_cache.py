@@ -7,7 +7,7 @@ from threading import Lock
 from models.attachment import AttachmentSource
 from services.attachment_errors import AttachmentError
 from services.attachment_service import AttachmentService, PreparedAttachments
-from services.project_access import is_link, signature
+from services.project_access import ProjectAccess, ProjectReadError, is_link, signature
 from services.workspace_service import WorkspaceAccessError
 
 
@@ -27,13 +27,22 @@ class AttachmentPreviewCache:
     def _key(service: AttachmentService, sources: list[AttachmentSource], first_number: int) -> tuple | None:
         """Identify the selected files, permissions and parser limits without reading contents."""
         revisions = []
+        access: ProjectAccess | None = None
         try:
             for source in sources:
                 if source.source == "workspace":
                     workspace = service.workspace
                     if (source.workspace_session_id, source.workspace_revision) != (workspace.session_id, workspace.revision):
                         return None
-                    path = workspace._resolve(source.path)
+                    if workspace.root is None:
+                        return None
+                    if access is None:
+                        access = ProjectAccess(
+                            workspace.root, service._protected_paths(), options=workspace.read_options,
+                        )
+                        if access.root != workspace.root:
+                            return None
+                    path = access.resolve(source.path, policy=True)
                     label = (source, workspace.session_id, workspace.revision)
                 else:
                     if service.store is None:
@@ -42,10 +51,12 @@ class AttachmentPreviewCache:
                     path = service.store.root / f"{source.attachment_id}.blob"
                     label = (source, original["filename"], original["sha256"])
                 info = path.lstat()
-                if is_link(info) or not stat.S_ISREG(info.st_mode):
+                if is_link(info) or not stat.S_ISREG(info.st_mode) or (
+                    source.source == "workspace" and info.st_nlink != 1
+                ):
                     return None
                 revisions.append((label, path, signature(info)))
-        except (AttachmentError, OSError, WorkspaceAccessError):
+        except (AttachmentError, OSError, ProjectReadError, WorkspaceAccessError):
             return None
         limits = tuple(getattr(service, name) for name in sorted(
             name for name in vars(AttachmentService) if name.startswith("MAX_")

@@ -81,6 +81,33 @@ def directory_identity(directory: Path) -> tuple[tuple[int, int], ...]:
     return tuple(identities)
 
 
+def normalize_host_path(path: Path) -> Path:
+    """Normalize Windows extended-length drive/UNC paths and reject device namespaces."""
+    if os.name != "nt":
+        return path
+    raw = str(path)
+    if raw.startswith("\\\\.\\"):
+        raise ValueError("Windows device paths are not supported.")
+    if raw.startswith("\\\\?\\"):
+        rest = raw[4:]
+        if rest[:4].upper() == "UNC\\":
+            unc = rest[4:]
+            server, sep, remainder = unc.partition("\\")
+            share = remainder.partition("\\")[0]
+            if not server or not sep or not share or server in {".", "?"}:
+                raise ValueError("Unsupported Windows UNC path.")
+            normalized = Path("\\\\" + unc)
+        elif len(rest) >= 3 and rest[0].isascii() and rest[0].isalpha() and rest[1:3] == ":\\":
+            normalized = Path(rest)
+        else:
+            raise ValueError("Unsupported Windows extended path.")
+        if (str(normalized).startswith(("\\\\?\\", "\\\\.\\"))
+                or not normalized.drive or not normalized.root or not normalized.is_absolute()):
+            raise ValueError("Unsupported Windows extended path.")
+        return normalized
+    return path
+
+
 def final_handle_path(fd: int, fallback: Path) -> Path:
     """Resolve an opened Windows handle before reading bytes through it."""
     if os.name != "nt":
@@ -96,12 +123,13 @@ def final_handle_path(fd: int, fallback: Path) -> Path:
     length = function(msvcrt.get_osfhandle(fd), buffer, len(buffer), 0)
     if not length or length >= len(buffer):
         raise ProjectReadError("file_identity_unavailable")
-    value = buffer.value
-    if value.startswith("\\\\?\\UNC\\"):
-        value = "\\\\" + value[8:]
-    elif value.startswith("\\\\?\\"):
-        value = value[4:]
-    return Path(value)
+    try:
+        normalized = normalize_host_path(Path(buffer.value))
+    except ValueError:
+        raise ProjectReadError("file_identity_unavailable") from None
+    if not normalized.is_absolute():
+        raise ProjectReadError("file_identity_unavailable")
+    return normalized
 
 
 class ProjectAccess:
@@ -114,16 +142,26 @@ class ProjectAccess:
         options: WorkspaceReadOptions | None = None,
     ) -> None:
         """Capture trusted host paths without creating or traversing a workspace."""
-        if not root.is_absolute():
+        try:
+            candidate = normalize_host_path(root)
+        except ValueError:
+            raise ProjectReadError("workspace_required") from None
+        if not candidate.is_absolute():
             raise ProjectReadError("workspace_required")
         try:
-            self.root = root.resolve(strict=True)
+            self.root = normalize_host_path(candidate.resolve(strict=True))
             info = self.root.lstat()
-        except OSError:
+        except (OSError, ValueError):
             raise ProjectReadError("workspace_required") from None
         if not stat.S_ISDIR(info.st_mode) or is_link(info):
             raise ProjectReadError("workspace_required")
-        self.protected = tuple(path.resolve() for path in protected)
+        normalized_protected = []
+        for path in protected:
+            try:
+                normalized_protected.append(normalize_host_path(normalize_host_path(path).resolve()))
+            except (OSError, RuntimeError, ValueError):
+                raise ProjectReadError("protected_path") from None
+        self.protected = tuple(normalized_protected)
         if self._runtime(self.root) or any(part.casefold() == ".git" for part in self.root.parts):
             raise ProjectReadError("protected_path")
         self.identity = (info.st_dev, info.st_ino)
@@ -182,7 +220,10 @@ class ProjectAccess:
 
     def _canonical_path(self, path: Path) -> Path:
         """Keep the filesystem's spelling while rejecting short aliases and redirects."""
-        resolved = path.resolve(strict=True)
+        try:
+            resolved = normalize_host_path(path.resolve(strict=True))
+        except ValueError:
+            raise ProjectReadError("outside_workspace") from None
         if not resolved.is_relative_to(self.root):
             raise ProjectReadError("outside_workspace")
         if resolved != path:
@@ -307,7 +348,7 @@ class ProjectAccess:
         # The retired Git option is false in compatible evidence records.
         return self.options.ignore_hidden, False, ((WORKSPACE_IGNORE_FILE, (version, digest)),)
 
-    def open_file(self, path: Path, *, policy: bool = False):
+    def open_file(self, path: Path, *, policy: bool = False, expected: os.stat_result | None = None):
         """Verify the opened identity and final location before allowing file reads."""
         name = path.relative_to(self.root).as_posix()
         checked = self.resolve(name, policy=policy)
@@ -318,7 +359,8 @@ class ProjectAccess:
             info = os.fstat(descriptor)
             final = final_handle_path(descriptor, checked)
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or is_link(info) or not final.is_relative_to(self.root)
+                    or is_link(info) or final != checked
+                    or (expected is not None and signature(info) != signature(expected))
                     or signature(info) != signature(checked.lstat())):
                 raise ProjectReadError("file_changed")
             self.resolve(final.relative_to(self.root).as_posix(), policy=policy)
@@ -327,6 +369,14 @@ class ProjectAccess:
         except BaseException:
             os.close(descriptor)
             raise
+
+    def verify_read(self, path: Path, fd: int, expected: os.stat_result, *, policy: bool = False) -> None:
+        """Require the selected path and open file to retain the same revision through the read."""
+        current = self.resolve(path.relative_to(self.root).as_posix(), policy=policy)
+        opened = os.fstat(fd)
+        if (current != path or final_handle_path(fd, path) != path or opened.st_nlink != 1
+                or signature(opened) != signature(expected) or signature(current.lstat()) != signature(expected)):
+            raise ProjectReadError("file_changed")
 
 
 class ProjectText:
