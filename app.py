@@ -5455,13 +5455,15 @@ async def prepare_chat(
             memory_submitted = True
             return True
 
-        def failure_packet(error: dict) -> str:
+        def failure_packet(error: dict, *, stopped: bool | None = None) -> str:
             """Attach independent run accounting to an exploration failure without new calls."""
             if run_id is not None:
-                status = "stopped" if error.get("code") in {
-                    "authority_changed", "conversation_changed", "context_recovery_unavailable",
-                    "context_preflight_blocked", "resume_evidence_changed",
-                } else "failed"
+                if stopped is None:
+                    stopped = error.get("code") in {
+                        "authority_changed", "conversation_changed", "context_recovery_unavailable",
+                        "context_preflight_blocked", "resume_evidence_changed",
+                    }
+                status = "stopped" if stopped else "failed"
                 recorded = stop_run(status, error.get("code", "request_failed"))
                 if recorded:
                     try:
@@ -5644,6 +5646,9 @@ async def prepare_chat(
                         continue
                     if run_id is not None and event["type"] == "delta":
                         final_delta = {**event, "segment_id": explorer.segment_id}
+                        continue
+                    if run_id is not None and event["type"] == "work_output" and "delta" in event:
+                        # A model's text is only classified as a tool update or final answer at completion.
                         continue
                     for notice in policy_events():
                         yield notice
@@ -5841,9 +5846,9 @@ async def prepare_chat(
             error = {"type": "error", **exc.detail()}
             yield failure_packet(error)
         except ExplorationError as exc:
-            yield failure_packet({"type": "error", "code": exc.code, "message": str(exc)})
+            yield failure_packet({"type": "error", "code": exc.code, "message": str(exc)}, stopped=exc.stopped)
         except WorkspaceEvidenceChanged as exc:
-            yield failure_packet({"type": "error", **exc.detail()})
+            yield failure_packet({"type": "error", **exc.detail()}, stopped=True)
         except ContextChangedError as exc:
             error = {
                 "type": "error", "message": str(exc),

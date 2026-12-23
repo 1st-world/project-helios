@@ -258,11 +258,16 @@ class WorkRunStore:
                     "SELECT id FROM work_runs WHERE status IN "
                     "('preparing', 'model', 'tools', 'ready')"
                 ).fetchall():
+                    self.connection.execute("SAVEPOINT recover_active_run")
                     try:
                         self._read_run(run_id)
+                        self._stop(run_id, "interrupted", "process_exit")
                     except WorkContextUnavailableError:
+                        self.connection.execute("ROLLBACK TO SAVEPOINT recover_active_run")
+                        self.connection.execute("RELEASE SAVEPOINT recover_active_run")
+                        logger.warning("Preserved damaged active work metadata during startup (run_id=%s)", run_id)
                         continue
-                    self._stop(run_id, "interrupted", "process_exit")
+                    self.connection.execute("RELEASE SAVEPOINT recover_active_run")
             for (run_id,) in self.connection.execute("SELECT id FROM work_runs").fetchall():
                 try:
                     self._index_attachments(self.get(run_id))
@@ -379,27 +384,41 @@ class WorkRunStore:
             "SELECT data FROM work_execution_segments WHERE run_id=? AND id=?",
             (run["id"], segment_id),
         ).fetchone()[0]
-        return json.loads(raw)
+        try:
+            segment = decode_storage_json(raw)
+        except (TypeError, ValueError, RecursionError):
+            raise WorkContextUnavailableError("The saved model execution segment is unavailable.") from None
+        if not isinstance(segment, dict) or segment.get("id") != segment_id:
+            raise WorkContextUnavailableError("The saved model execution segment is unavailable.")
+        return segment
 
-    def segment_context(self, run_id: str, segment_id: str | None = None) -> dict | None:
-        """Load a retained segment's private base while preserving original source input."""
-        run = self.get(run_id)
+    def _read_segment_context(self, run: dict, segment_id: str | None = None) -> dict | None:
+        """Load a retained segment's private base inside a transaction without triggering expiry."""
         identity = self._segment_id(run, segment_id)
         if not run.get("snapshot", {}).get("has_resume_context"):
             return None
-        segment = next(item for item in self.execution_segments(run_id)
+        segment = next(item for item in self._read_execution_segments(run["id"])
                        if item["id"] == identity)
         if segment["position"] == 0:
-            return self.resume_context(run_id)
-        row = self.connection.execute(
-            "SELECT data FROM work_segment_contexts WHERE run_id=? AND segment_id=?",
-            (run_id, identity),
-        ).fetchone()
+            row = self.connection.execute(
+                "SELECT data FROM work_resume_contexts WHERE run_id=?", (run["id"],),
+            ).fetchone()
+            error = "Saved work resume input is damaged."
+        else:
+            row = self.connection.execute(
+                "SELECT data FROM work_segment_contexts WHERE run_id=? AND segment_id=?",
+                (run["id"], identity),
+            ).fetchone()
+            error = "Saved model segment input is damaged."
         try:
             value = json.loads(row[0]) if row else None
         except (TypeError, ValueError):
-            raise WorkContextUnavailableError("Saved model segment input is damaged.") from None
+            raise WorkContextUnavailableError(error) from None
         return value if isinstance(value, dict) else None
+
+    def segment_context(self, run_id: str, segment_id: str | None = None) -> dict | None:
+        """Load a retained segment's private base while preserving original source input."""
+        return self._read_segment_context(self.get(run_id), segment_id)
 
     def segment_authority(self, run_id: str, segment_id: str) -> dict | None:
         """Project connection authority without loading prepared messages or attachment data."""
@@ -669,21 +688,25 @@ class WorkRunStore:
                 (_json(data), run_id, previous_status, raw),
             ).rowcount
             if changed:
-                self._clear_terminal_payloads(data)
-                self.connection.execute(
-                    "UPDATE tool_steps SET status='stopped' WHERE run_id=? "
-                    "AND status IN ('pending', 'in_progress')", (run_id,),
-                )
-                self.connection.execute(
-                    "UPDATE model_steps SET status='stopped' WHERE run_id=? "
-                    "AND status='in_progress'", (run_id,),
-                )
+                self._expire_checkpoint(data)
         if not changed:
             return self.get(run_id, conversation_id)
         self._index_attachments(data)
         self._notify_attachments(identities)
         self._notify_pause_changed()
         return data
+
+    def _expire_checkpoint(self, run: dict) -> None:
+        """Release expired input and close unfinished steps across all execution segments."""
+        self._clear_terminal_payloads(run)
+        self.connection.execute(
+            "UPDATE tool_steps SET status='stopped' WHERE run_id=? "
+            "AND status IN ('pending', 'in_progress')", (run["id"],),
+        )
+        self.connection.execute(
+            "UPDATE model_steps SET status='stopped' WHERE run_id=? "
+            "AND status='in_progress'", (run["id"],),
+        )
 
     def resume_context(self, run_id: str) -> dict | None:
         """Load exact private model input only for explicit checkpoint validation or replay."""
@@ -1003,7 +1026,8 @@ class WorkRunStore:
             run = self.get(run_id)
             if run["status"] == "paused":
                 return True
-            if run["status"] == "ready" and reason not in REFRESH_PAUSE_REASONS:
+            if (run.get("pending_handoff") or not run.get("snapshot", {}).get("has_resume_context")
+                    or (run["status"] == "ready" and reason not in REFRESH_PAUSE_REASONS)):
                 return False
             if not self._checkpoint_valid(run_id, run["status"]):
                 return False
@@ -1235,6 +1259,7 @@ class WorkRunStore:
             self.connection.execute("BEGIN IMMEDIATE")
             run, _ = self._read_run(run_id)
             if (run["status"] not in {"preparing", "tools", "ready"} or run.get("pending_handoff")
+                    or run.get("pause_requested")
                     or self._segment_id(run) != expected_segment or run["execution_revision"] != expected_revision
                     or not run["snapshot"].get("has_resume_context")
                     or self.connection.execute(
@@ -1248,6 +1273,11 @@ class WorkRunStore:
 
     def _commit_refresh(self, run: dict, resume_context: dict, *, retire_pending: bool) -> dict:
         """Replace a validated active or waiting segment inside its claim transaction."""
+        if (not isinstance(resume_context, dict) or resume_context.get("version") != 1
+                or not isinstance(resume_context.get("instructions"), str)
+                or not isinstance(resume_context.get("input_messages"), list)
+                or not resume_context["input_messages"]):
+            raise ValueError("Complete prepared input is required to refresh a segment.")
         run_id = run["id"]
         expected_segment = self._segment_id(run)
         expected_revision = run["execution_revision"]
@@ -1297,16 +1327,27 @@ class WorkRunStore:
     def _restore_handoff(self, run: dict, *, reason: str, status: str) -> bool:
         """Restore an uncommitted source inside the caller's termination transaction."""
         handoff = run.get("pending_handoff")
-        if not isinstance(handoff, dict):
+        if handoff is None:
             return False
-        target_id = handoff["target_segment_id"]
-        if self._segment_id(run) != target_id:
+        if not isinstance(handoff, dict) or self._segment_id(run) != handoff.get("target_segment_id"):
             raise WorkContextUnavailableError("The pending handoff ownership is damaged.")
-        segment = self.current_segment(run["id"])
-        if segment.get("state") != "pending":
-            return False
-        source = handoff["source_boundary"]
-        elapsed = self.active_elapsed(run["id"])
+        target_id = handoff["target_segment_id"]
+        segment = self._read_current_segment(run)
+        source = handoff.get("source_boundary")
+        source_id = handoff.get("source_segment_id")
+        if (segment.get("state") != "pending" or not isinstance(source_id, str)
+                or source_id == target_id or self._segment_id(run, source_id) != segment.get("source_segment_id")
+                or not isinstance(source, dict)
+                or set(source) != {"checkpoint", "paused_at", "pause_expires_at", "pause_reason"}
+                or type(run.get("execution_revision")) is not int
+                or type(run.get("checkpoint_revision", 0)) is not int):
+            raise WorkContextUnavailableError("The pending handoff boundary is damaged.")
+        previous = {**run, **source, "status": "paused", "execution_segment_id": source_id,
+                    "execution_revision": run["execution_revision"] - 1}
+        if (self._dormant_deadline(previous) is None or not isinstance(source["pause_reason"], (str, type(None)))
+                or not self._checkpoint_matches(previous)):
+            raise WorkContextUnavailableError("The pending handoff checkpoint is damaged.")
+        elapsed = self._active_elapsed(run)
         if reason == "process_exit":
             elapsed = run.get("active_elapsed_seconds", 0.0)
             run["active_time_incomplete"] = True
@@ -1325,14 +1366,19 @@ class WorkRunStore:
         )
         run.pop("pending_handoff", None)
         run.pop("work_control_id", None)
+        expired = self._dormant_expired(run, datetime.now(timezone.utc))
+        next_status = "stopped" if expired else "paused"
+        if expired:
+            run.update(status="stopped", reason="pause_expired", finished_at=_now())
+            self._clear_checkpoint_metadata(run)
         segment.update(state="aborted", finished_at=_now(), reason=reason)
         changed = self.connection.execute(
-            "UPDATE work_runs SET status='paused', data=? WHERE id=? "
+            "UPDATE work_runs SET status=?, data=? WHERE id=? "
             "AND status IN ('preparing', 'model', 'tools', 'ready') "
             "AND json_extract(data, '$.execution_segment_id')=? "
             "AND json_extract(data, '$.execution_revision')=? "
             "AND json_extract(data, '$.pending_handoff.target_segment_id')=?",
-            (_json(run), run["id"], target_id, execution_revision - 1, target_id),
+            (next_status, _json(run), run["id"], target_id, execution_revision - 1, target_id),
         ).rowcount
         if not changed:
             raise ValueError("The handoff changed before its source could be restored.")
@@ -1349,19 +1395,28 @@ class WorkRunStore:
             "DELETE FROM work_segment_contexts WHERE run_id=? AND segment_id=?",
             (run["id"], target_id),
         )
+        if expired:
+            self._expire_checkpoint(run)
         return True
 
     def restore_handoff(self, run_id: str, *, reason: str = "handoff_failed") -> bool:
         """Retain a failed target attempt without submitting or retrying either model."""
+        identities: set[str] = set()
         with self.connection:
             run = self.get(run_id)
             if run["status"] not in ACTIVE_STATES:
                 return False
+            identities = self._run_attachment_ids(run)
             restored = self._restore_handoff(run, reason=reason, status="failed")
         if restored:
-            self._index_attachments(self.get(run_id))
+            current = self.get(run_id)
+            self._index_attachments(current)
+            self._active_segments.pop(run_id, None)
+            if current["status"] in TERMINAL_STATES:
+                self._notify_attachments(identities)
             self._notify_pause_changed()
-        return restored
+            return current["status"] == "paused"
+        return False
 
     def _commit_handoff(self, run: dict, outcome: ResponseOutcome) -> bool:
         """Commit first usable target output before any requested tool can be claimed."""
@@ -2083,6 +2138,7 @@ class WorkRunStore:
                 ).fetchone()
                 if saved != (status, _json(result)):
                     raise ValueError("The tool result could no longer be recorded.")
+                return
             if workspace_write is not None:
                 attempt, checkpoint = workspace_write
                 if (failed or not isinstance(checkpoint, WorkspaceCheckpoint) or attempt.status != "applied" or row[0] != "in_progress"
@@ -2090,7 +2146,7 @@ class WorkRunStore:
                         != (run_id, segment_id, response_id, call_id, run["execution_revision"])
                         or self.write_journal.get(attempt.id) != attempt or decode_storage_json(output) != attempt.model_result()):
                     raise ValueError("The verified write no longer matches the claimed action.")
-                self._advance_workspace_write(attempt, checkpoint)
+                self._advance_workspace_write(run, attempt, checkpoint)
 
     def has_edit_base_reference(self, run_id: str, segment_id: str, reference: str) -> bool:
         """Accept a base reference only after it was issued by a saved read in this segment."""
@@ -2145,9 +2201,11 @@ class WorkRunStore:
                 return None
         return path
 
-    def _advance_workspace_write(self, attempt: ProjectWriteAttempt, checkpoint: WorkspaceCheckpoint) -> None:
+    def _advance_workspace_write(
+        self, run: dict, attempt: ProjectWriteAttempt, checkpoint: WorkspaceCheckpoint,
+    ) -> None:
         """Persist the new manifest and the retirement boundary in the tool result transaction."""
-        saved = self.segment_context(attempt.run_id, attempt.segment_id)
+        saved = self._read_segment_context(run, attempt.segment_id)
         if not saved:
             raise WorkContextUnavailableError("Saved Workspace input for the applied change is unavailable.")
         try:
@@ -3629,10 +3687,10 @@ class WorkRunStore:
 
     def answer(self, run_id: str) -> str:
         """Read only the last response's visible text for atomic transcript adoption."""
-        self.get(run_id)
+        run = self.get(run_id)
         row = self.connection.execute(
-            "SELECT outcome FROM model_steps WHERE run_id=? "
-            "ORDER BY position DESC LIMIT 1", (run_id,),
+            "SELECT outcome FROM model_steps WHERE run_id=? AND segment_id=? AND status='completed' "
+            "ORDER BY position DESC LIMIT 1", (run_id, self._segment_id(run)),
         ).fetchone()
         outcome = json.loads(row[0]) if row and row[0] else None
         if not outcome or outcome["function_calls"] or outcome["protocol_errors"]:
@@ -3689,7 +3747,7 @@ class WorkRunStore:
                 )):
             return
         if run.get("pending_handoff"):
-            segment = self.current_segment(run_id)
+            segment = self._read_current_segment(run)
             segment.update(state="aborted", finished_at=_now(), reason=reason)
             self._save_segment(run_id, segment)
         details = {"failure": self.failure_details(failure)} if failure is not None else {}
@@ -3728,7 +3786,13 @@ class WorkRunStore:
             try:
                 run = self._decode_saved_run(row)
                 if run["status"] in DORMANT_STATES:
-                    self.finish(run["id"], "cancelled", reason="conversation_deleted")
+                    run = self.get(run["id"], conversation_id)
+                    if run["status"] in DORMANT_STATES:
+                        try:
+                            self.finish(run["id"], "cancelled", reason="conversation_deleted")
+                        except ValueError:
+                            if self.get(run["id"], conversation_id)["status"] not in TERMINAL_STATES:
+                                raise
             except WorkContextUnavailableError:
                 logger.warning("Skipped damaged unfinished work while forgetting conversation (run_id=%s)", row[0])
         with self.connection:
@@ -3762,7 +3826,10 @@ class WorkRunStore:
             if self._dormant_expired(run, now):
                 run = self.get(run["id"], conversation_id)
             if run["status"] == "waiting_approval":
-                self.pending_approval_call(run)
+                approval = run.get("pending_approval")
+                self.pending_approval_call(
+                    run, change=isinstance(approval, dict) and "change_review" in approval,
+                )
             if run["status"] in DORMANT_STATES and (status is None or run["status"] == status):
                 if selected is None:
                     selected = run
