@@ -2834,6 +2834,10 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"],
 .settings-dialog input:focus {
   border-color: var(--border-focus);
 }
+:is(.settings-dialog, .action-dialog) input::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
 .settings-dialog .field-control {
   display: grid;
   align-content: start;
@@ -2912,12 +2916,6 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"],
   padding: 16px;
   border-top: 1px solid var(--border);
 }
-.work-tools-settings fieldset {
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
 .work-tools-settings .work-tools-settings-guidance {
   display: flex;
   flex-direction: column;
@@ -2927,18 +2925,23 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"],
 }
 .work-tools-settings .work-tools-settings-guidance p {
   margin: 0;
+  overflow-wrap: anywhere;
 }
 .work-tools-settings .work-tools-setting {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) max(180px, calc(180px * var(--ui-font-scale)));
+  grid-template-columns: minmax(0, 1fr) 180px;
   align-items: center;
   padding: 16px 0;
   gap: 0 20px;
 }
+.work-tools-settings .work-tools-setting[hidden] {
+  display: none;
+}
 .work-tools-settings .work-tools-setting:first-child {
   padding-top: 0;
 }
-.work-tools-settings .work-tools-setting:last-child {
+.work-tools-settings .work-tools-setting:last-child,
+.work-tools-settings .work-tools-setting:not([hidden]):has(+ .work-tools-setting[hidden]:last-child) {
   padding-bottom: 0;
 }
 .work-tools-settings .work-tools-setting + .work-tools-setting {
@@ -2969,10 +2972,6 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"],
 .work-tools-settings .work-tools-setting :is(input, select):disabled {
   color: var(--text-muted);
   cursor: not-allowed;
-}
-.work-tools-settings .work-tools-setting input:disabled::placeholder {
-  color: var(--text-muted);
-  opacity: 1;
 }
 .work-tools-settings .work-tools-setting > .field-error {
   grid-column: 1 / -1;
@@ -4271,10 +4270,6 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"],
   min-height: 36px;
   line-height: var(--line-height-input);
 }
-.preferences-dialog input::placeholder {
-  color: var(--text-muted);
-  opacity: 1;
-}
 
 .preferences-dialog .settings-group.settings-disclosure:where([open], .settings-disclosure-with-help:has(> .settings-disclosure-body:not([hidden]))) {
   border-color: var(--border-strong);
@@ -4640,6 +4635,10 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"],
   color: var(--text-muted);
 }
 
+@position-try --select-picker-fit {
+  max-block-size: calc(100% - 8px);
+}
+
 @supports (appearance: base-select) and selector(::picker(select)) {
   .settings-dialog select,
   .settings-dialog select::picker(select) {
@@ -4655,6 +4654,16 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"],
     background: var(--bg-surface-elevated);
     box-shadow: var(--shadow-md);
     color: var(--text-main);
+  }
+  @supports (position-try-order: normal) {
+    .settings-dialog select::picker(select) {
+      max-block-size: min(320px, 45dvh);
+      position-try-fallbacks:
+        flip-block,
+        --select-picker-fit,
+        --select-picker-fit flip-block;
+      position-try-order: normal;
+    }
   }
   .settings-dialog select selectedcontent {
     min-inline-size: 0;
@@ -5920,6 +5929,7 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"],
 }
 .attachment-modal .attachment-selection-guidance p {
   margin: 0;
+  overflow-wrap: anywhere;
 }
 .attachment-modal [hidden] {
   display: none;

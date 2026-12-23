@@ -1,6 +1,6 @@
 /* Own applied work-tool settings, modal drafts, and guarded dismissal. */
 
-import { $, setStatusMessage, toast } from './ui.js';
+import { $, setStatusMessage, setText, toast } from './ui.js';
 import { showActionDialog } from './dialogs.js';
 import { initializeHelpPopovers } from './help-popovers.js';
 import { createFieldValidation } from './field-validation.js';
@@ -50,18 +50,21 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
     const ask = approval.value === 'ask';
     policy.value = ask ? 'pause_for_review' : draftPolicy;
     policy.disabled = busy || ask;
-    refreshLimit.disabled = busy || !refreshEnabled();
-    $('#work-tools-change-policy-hint').textContent = ask
+    const showRefreshLimit = refreshEnabled();
+    refreshLimit.disabled = busy || !showRefreshLimit;
+    const refreshRow = refreshLimit.closest('.work-tools-setting');
+    if (refreshRow) refreshRow.hidden = !showRefreshLimit;
+    setText($('#work-tools-change-policy-hint'), ask
       ? 'Work pauses when results become outdated. Reading again requires your approval.'
-      : refreshEnabled()
+      : showRefreshLimit
         ? 'Recheck affected results and continue. Additional model calls may incur charges.'
-        : 'Pause when results become outdated. Resume to refresh and continue.';
+        : 'Pause when results become outdated. Resume to refresh and continue.');
     validation.refresh();
     updateApplyButton();
     const status = $('#work-tools-settings-status');
     const message = busy ? 'Settings are read-only while a response is being generated.' : '';
     setStatusMessage(status, message, 'info');
-    $('#work-tools-workspace').textContent = getWorkspace().root || 'No workspace connected. Choose one from the sidebar to use Explore project.';
+    $('#work-tools-workspace').textContent = getWorkspace().root || 'No Workspace connected. Choose one from the sidebar to use Explore project.';
   }
 
   function restoreDraft() {
