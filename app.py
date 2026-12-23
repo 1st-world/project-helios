@@ -2440,7 +2440,12 @@ async def continue_work_run(
     except (ContextChangedError, RecoveryError, AttachmentError) as exc:
         if operation is not None:
             operation.close()
-        current = runtime.work_run_store.get(run_id) if run is not None else None
+        current = None
+        if run is not None:
+            try:
+                current = runtime.work_run_store.get(run_id)
+            except (WorkContextUnavailableError, sqlite3.Error, KeyError):
+                current = None
         same_pause = current is not None and current["status"] == "paused" and all(
             current.get(key) == run.get(key) for key in (
                 "execution_segment_id", "execution_revision", "checkpoint_revision",
@@ -2458,9 +2463,15 @@ async def continue_work_run(
         if (same_pause and isinstance(exc, (ContextChangedError, AttachmentError))
                 and (conversation.version != run["base_version"]
                      or payload.expected_conversation_version == conversation.version)):
-            runtime.work_run_store.finish(run_id, "stopped", reason="resume_context_changed")
+            try:
+                runtime.work_run_store.finish(run_id, "stopped", reason="resume_context_changed")
+            except (WorkContextUnavailableError, sqlite3.Error):
+                logger.warning("Could not stop paused work after context change (run_id=%s)", run_id)
+        code = ("work_context_unavailable"
+                if isinstance(exc, WorkContextUnavailableError) and current is None
+                else "resume_context_changed")
         raise HTTPException(status_code=getattr(exc, "status", getattr(exc, "status_code", 409)), detail={
-            "code": "resume_context_changed", "message": str(exc),
+            "code": code, "message": str(exc),
         }) from None
     except BaseException:
         if operation is not None:

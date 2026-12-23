@@ -2172,11 +2172,17 @@ class WorkRunStore:
         stamps = checkpoint.entry_stamps()
         if tuple(stamps) != attempt.affected_paths:
             raise WorkContextUnavailableError("The verified Workspace entries are unavailable.")
-        saved.setdefault("workspace_write_entries", {}).update(stamps)
+        entries_map = saved.setdefault("workspace_write_entries", {})
         for path in attempt.affected_paths:
+            self._retire_case_variants(entries_map, path)
+            self._retire_case_variants(boundaries, path)
+            prior_entry = self._retire_case_variants(entry_boundaries, path)
             boundaries[path] = [model_position, tool_position]
             if attempt.kind != "edit":
                 entry_boundaries[path] = [model_position, tool_position]
+            elif prior_entry is not None:
+                entry_boundaries[path] = prior_entry
+        entries_map.update(stamps)
         saved["workspace_write_boundaries"] = boundaries
         if entry_boundaries:
             saved["workspace_entry_boundaries"] = entry_boundaries
@@ -2190,6 +2196,17 @@ class WorkRunStore:
             self.connection.execute("UPDATE work_segment_contexts SET data=? WHERE run_id=? AND segment_id=?",
                                     (_json(saved), attempt.run_id, attempt.segment_id))
 
+    @staticmethod
+    def _retire_case_variants(mapping: dict, path: str) -> object:
+        """Remove earlier case-variant spellings for the same directory entry."""
+        folded = path.casefold()
+        prior = None
+        for existing in [name for name in mapping if name != path and name.casefold() == folded]:
+            value = mapping.pop(existing)
+            if isinstance(value, list) and (prior is None or value > prior):
+                prior = value
+        return prior
+
     def verified_refresh_writes(self, run: dict, saved: dict) -> list[dict]:
         """Reconcile ordered effects with approvals, journal receipts and both retirement boundaries."""
         run_id = run["id"]
@@ -2202,20 +2219,33 @@ class WorkRunStore:
                 "LEFT JOIN tool_steps t ON t.run_id=w.run_id AND t.segment_id=w.segment_id "
                 "AND t.response_id=w.response_id AND t.call_id=w.call_id "
                 "LEFT JOIN model_steps m ON m.run_id=w.run_id AND m.segment_id=w.segment_id "
-                "AND m.response_id=w.response_id WHERE w.run_id=? ORDER BY m.position, t.position", (run_id,),
+                "AND m.response_id=w.response_id WHERE w.run_id=? AND w.undo_of IS NULL "
+                "ORDER BY m.position, t.position", (run_id,),
             )
             for identity, segment, response, call, model_pos, tool_pos, status, output in rows:
                 attempt = self.write_attempt(run, segment, response, call)
-                if (attempt is None or attempt.id != identity or attempt.status != "applied" or status != "completed"
-                        or model_pos is None or decode_storage_json(output) != attempt.model_result()):
+                if (attempt is None or attempt.id != identity or model_pos is None
+                        or decode_storage_json(output) != attempt.model_result()):
                     raise ValueError
                 self.write_journal.require_entries_available(attempt.base, attempt.destination)
-                applied.append({"operation": attempt.kind, "path": attempt.base.path,
-                                **({"destination": attempt.destination.path} if attempt.destination else {})})
-                for path in attempt.affected_paths:
-                    writes[path] = [model_pos, tool_pos]
-                    if attempt.kind != "edit":
-                        entries[path] = [model_pos, tool_pos]
+                if attempt.status == "applied":
+                    if status != "completed":
+                        raise ValueError
+                    applied.append({"operation": attempt.kind, "path": attempt.base.path,
+                                    **({"destination": attempt.destination.path} if attempt.destination else {})})
+                    for path in attempt.affected_paths:
+                        self._retire_case_variants(writes, path)
+                        prior_entry = self._retire_case_variants(entries, path)
+                        writes[path] = [model_pos, tool_pos]
+                        if attempt.kind != "edit":
+                            entries[path] = [model_pos, tool_pos]
+                        elif prior_entry is not None:
+                            entries[path] = prior_entry
+                elif attempt.status in {"unchanged", "conflicted"}:
+                    if status != "failed":
+                        raise ValueError
+                else:
+                    raise ValueError
             count = self.connection.execute(
                 "SELECT COUNT(*) FROM tool_steps WHERE run_id=? AND status='completed' "
                 "AND json_extract(data, '$.approval.decision')='approve' "

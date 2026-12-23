@@ -132,7 +132,7 @@ class WorkspaceRefresh:
             )
             data["applied_changes"] = self.applied_changes
             data["current_entries"] = [
-                {"path": path, "state": "vacant" if entry is None else "file",
+                {"path": path, "state": _write_entry_state(entry),
                  **({"changed_since_checkpoint": True} if path in self.changed_entries else {})}
                 for path, entry in self.checkpoint.write_entries
             ]
@@ -148,6 +148,17 @@ class WorkspaceRefresh:
                 + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
             ),
         }
+
+
+def _write_entry_state(entry: tuple | None) -> str:
+    """Describe a checked write path without exposing excluded or directory contents."""
+    if entry is None:
+        return "vacant"
+    if isinstance(entry[0], str):
+        if entry[0] in {"directory", "missing_parent"}:
+            return entry[0]
+        return "unavailable"
+    return "file"
 
 
 def _evidence_unverified() -> WorkspaceEvidenceChanged:
@@ -256,12 +267,15 @@ def recheck_project_evidence(
 
 def require_workspace_authority(
     workspace, protected, saved: dict, *, for_resume: bool = False, write_paths: tuple[str, ...] = (),
+    allow_nonfile_write_paths: bool = False,
 ) -> WorkspaceCheckpoint:
     """Check pinned authority, allowing Resume to retain a modern checkpoint on scan failure."""
     authority = saved.get("workspace_authority")
     try:
-        current = workspace_checkpoint(workspace, protected, previous_manifest=saved.get("workspace_fingerprint"),
-                                       write_paths=write_paths)
+        current = workspace_checkpoint(
+            workspace, protected, previous_manifest=saved.get("workspace_fingerprint"),
+            write_paths=write_paths, allow_nonfile_write_paths=allow_nonfile_write_paths,
+        )
     except ContextChangedError:
         if not for_resume or authority is None:
             raise
@@ -287,7 +301,10 @@ def _evidence_checkpoint(workspace, protected, saved: dict) -> WorkspaceCheckpoi
     digest = saved.get("workspace_write_overview_sha256")
     if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
         raise _evidence_unverified()
-    return require_workspace_authority(workspace, protected, saved, for_resume=True, write_paths=tuple(stamps))
+    return require_workspace_authority(
+        workspace, protected, saved, for_resume=True, write_paths=tuple(stamps),
+        allow_nonfile_write_paths=True,
+    )
 
 
 def require_workspace_evidence(

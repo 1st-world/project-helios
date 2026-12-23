@@ -126,9 +126,40 @@ def workspace_fingerprint(
     return workspace_checkpoint(workspace, protected, max_entries=max_entries).manifest
 
 
+def _nonfile_write_entry(access: ProjectAccess, records: dict, name: str) -> tuple | None:
+    """Classify an observed write path when it is no longer a verified regular file."""
+    try:
+        vacant = access.resolve_vacant(name)
+        if vacant.relative_to(access.root).as_posix() == name:
+            return None
+        return ("case_variant", vacant.relative_to(access.root).as_posix())
+    except (FileNotFoundError, NotADirectoryError):
+        return ("missing_parent",)
+    except ProjectReadError as exc:
+        if exc.code == "directory_required":
+            return ("missing_parent",)
+        if exc.code == "project_target_exists":
+            directory = records.get(("directory", name))
+            if directory is not None:
+                return ("directory", directory)
+            link = records.get(("link", name))
+            if link is not None:
+                return ("link", link)
+            folded = name.casefold()
+            for (kind, other), value in sorted(records.items()):
+                if other.casefold() == folded:
+                    return ("case_variant", kind, other, value)
+            return ("occupied", exc.code)
+        if exc.code in {"linked_path", "hidden_path", "ignored_path"}:
+            link = records.get(("link", name))
+            return ("link", link) if link is not None else ("unavailable", exc.code)
+        raise
+
+
 def workspace_checkpoint(
     workspace, protected: list[Path], *, max_entries: int = WORKSPACE_MANIFEST_LIMIT,
     write_paths: tuple[str, ...] = (), previous_manifest: str | None = None,
+    allow_nonfile_write_paths: bool = False,
 ) -> WorkspaceCheckpoint:
     """Hash an authorized metadata manifest or fail closed on changes and resource limits.
 
@@ -240,10 +271,13 @@ def workspace_checkpoint(
         for name in write_paths:
             entry = records.get(("file", name))
             if entry is None:
-                # An excluded, linked, or newly occupied name is not verified vacancy.
-                vacant = access.resolve_vacant(name)
-                if vacant.relative_to(access.root).as_posix() != name:
-                    raise ProjectReadError("workspace_changed")
+                if allow_nonfile_write_paths:
+                    entry = _nonfile_write_entry(access, records, name)
+                else:
+                    # An excluded, linked, or newly occupied name is not verified vacancy.
+                    vacant = access.resolve_vacant(name)
+                    if vacant.relative_to(access.root).as_posix() != name:
+                        raise ProjectReadError("workspace_changed")
             write_entries.append((name, entry))
         access.check_root()
         if (binding != (str(workspace.root), workspace.revision, workspace.session_id, workspace.read_options)
