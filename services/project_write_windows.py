@@ -888,7 +888,8 @@ class WindowsProjectWrite:
         self.pin_parent()
         with self.api.file(self.parent, self.target.name) as destination:
             self._verify_placed(attempt, destination)
-            if self._plain_security_digest(destination) != attempt.security_sha256:
+            digest = self._plain_security_digest(destination)
+            if attempt.security_sha256 is not None and digest != attempt.security_sha256:
                 raise ProjectWriteMetadataUnverified()
             self.check_scope()
 

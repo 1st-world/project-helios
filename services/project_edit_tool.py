@@ -179,8 +179,7 @@ def capture_edit_target(
             or any(target.data[item["byte_start"]:item["byte_end"]] != item["text"].encode("utf-8")
                    for item in page["items"])):
         raise ProjectProposalError("proposal_base_mismatch")
-    if workspace_scope:
-        require_editable_text(target.revision.path, target.data)
+    require_editable_text(target.revision.path, target.data)
     return VerifiedEditRead(target.revision, path, target.file_version)
 
 
@@ -269,12 +268,10 @@ def prepare_model_edit(
     if (target.revision.path != path
             or requested.base_ref != edit_base_reference(run_id, segment_id, target.revision.reference)):
         raise ProjectProposalError("proposal_base_mismatch")
-    if workspace_scope:
-        require_editable_text(target.revision.path, target.data)
+    require_editable_text(target.revision.path, target.data)
     require_unselected_edit_target(workspace, reader.root / path, selected_files)
     proposal = prepare_project_proposal(target, requested.model_copy(update={"base_ref": target.revision.reference}))
-    if workspace_scope:
-        require_native_change_eligible(reader, proposal)
+    require_native_change_eligible(reader, proposal)
     return proposal
 
 

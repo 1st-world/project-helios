@@ -43,8 +43,9 @@ EXPLORATION_INSTRUCTIONS = (
     f"For known relative paths, call `{FUNCTION_PREFIX}read_file` for needed lines. "
     f"Find names using `{FUNCTION_PREFIX}search_filename` with the first term in `filename` and additional terms in `alternatives`. "
     "Narrow `path`, try `match` = `contains` for fragments or clarify ambiguous targets. "
-    "For partial results, pass `next_cursor` as `cursor` if needed, even after empty pages. "
-    "On `cursor_expired`, narrow the scope or use `start_line` for reads. Shorten arguments on `mcp_argument_limit`. "
+    "For partial results, pass a non-null `next_cursor` as `cursor` if needed, even after empty pages. "
+    "If a partial result has no cursor or you get `cursor_expired`, narrow the scope or use `start_line` for reads. "
+    "Shorten arguments on `mcp_argument_limit`. "
     "Report relevant errors and coverage gaps. Cite relative paths and lines. File versions are metadata IDs."
 )
 RESUMED_INSTRUCTIONS = (
@@ -52,6 +53,7 @@ RESUMED_INSTRUCTIONS = (
     "Saved results are historical, and old cursors are expired. "
     "Restart unfinished listings, searches or reads without cursors and reuse completed evidence instead of repeating reads unnecessarily."
 )
+WORKSPACE_CHANGED_MESSAGE = "Workspace changed during exploration. Start a new request."
 MCP_FAILURE_MESSAGES = {
     "mcp_startup_failed": "The local project tool server could not start.",
     "mcp_startup_timeout": "The local project tool server did not start in time.",
@@ -265,8 +267,13 @@ class ProjectExplorer:
         self.check_authority()
         if (self.workspace.root != self.root or self.workspace.revision != self.revision
                 or self.workspace.session_id != self.session_id):
-            raise ContextChangedError("Workspace changed during exploration. Start a new request.")
-        self.access.check_root()
+            raise ContextChangedError(WORKSPACE_CHANGED_MESSAGE)
+        try:
+            self.access.check_root()
+        except ProjectReadError as exc:
+            if exc.code == "workspace_changed":
+                raise ContextChangedError(WORKSPACE_CHANGED_MESSAGE) from None
+            raise
 
     def _check_limits(self) -> None:
         """Stop only at explicit user goals, before starting another action."""
@@ -641,7 +648,11 @@ class ProjectExplorer:
                                         else:
                                             payload, text = update["payload"], update["text"]
                                 if isinstance(payload.get("next_cursor"), str):
-                                    self.current_cursors.add(payload["next_cursor"])
+                                    if self.ask_reads:
+                                        payload = {**payload, "next_cursor": None}
+                                        text = json.dumps(payload, ensure_ascii=False)
+                                    else:
+                                        self.current_cursors.add(payload["next_cursor"])
                             self._guard()
                             edit_base_ref = None
                             edit_base = None
@@ -774,6 +785,9 @@ class ProjectExplorer:
             raise
         except (ProjectReadError, TimeoutError) as exc:
             code = getattr(exc, "code", "project_tool_unavailable")
+            if code in {"workspace_changed", "workspace_required"}:
+                self._finish("stopped", "authority_changed")
+                raise ContextChangedError(WORKSPACE_CHANGED_MESSAGE) from None
             if code == "mcp_process_boundary_unavailable":
                 code = "mcp_startup_failed"
             if code not in MCP_FAILURE_MESSAGES:

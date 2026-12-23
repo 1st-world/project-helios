@@ -291,7 +291,9 @@ SSE의 `start`와 `done`은 `run_id`, `work_progress`는 단계와 도구 호출
 
 ### Explore project 도구
 
-Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`, `helios_project_search_text`, `helios_project_read_file`을 등록하며 여러 함수 호출은 순서대로 직렬 실행해 같은 구간 안에서 모델 메시지, 함수 호출, 암호화 추론 상태, `call_id` 연결 결과를 재사용하고 중간 텍스트와 최종 답변을 분리합니다. 디렉터리에 `helios_project_read_file`을 호출하면 `file_required`를 반환하며 한도로 중단되면 `complete: false`와 세션 내 `next_cursor`를 반환합니다(반환 항목은 0개일 수 있음). `helios_project_search_filename`은 `match`(`exact` 또는 유니코드 정규화 및 대소문자 변환을 적용하는 `contains`)와 최대 7개의 `alternatives`를 지원합니다.
+Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`, `helios_project_search_text`, `helios_project_read_file`을 등록하며 여러 함수 호출은 순서대로 직렬 실행해 같은 구간 안에서 모델 메시지, 함수 호출, 암호화 추론 상태, `call_id` 연결 결과를 재사용하고 중간 텍스트와 최종 답변을 분리합니다. 디렉터리에 `helios_project_read_file`을 호출하면 `file_required`를 반환합니다. `helios_project_search_filename`은 `match`(`exact` 또는 유니코드 정규화 및 대소문자 변환을 적용하는 `contains`)와 최대 7개의 `alternatives`를 지원합니다.
+
+부분 결과는 `complete: false`로 표시하며 항목이 0개일 수 있습니다. 자동 읽기에서는 현재 세션에서 사용할 수 있는 `next_cursor`를 반환합니다. `project_read_approval: "ask"`이면 다음 승인된 읽기는 새 세션에서 시작하므로 모델에 `next_cursor: null`을 전달합니다.
 
 도구 인자는 직렬화 UTF-8 JSON 기준 `16 KiB`로 제한되며 초과 시 원래 `call_id` 결과에 `mcp_argument_limit`를 반환해 남은 한도 내에서 재호출할 수 있게 합니다. 입력 추정과 **Block** 모드는 함수 정의, 탐색 지침, 누적 결과를 포함하며 진행 중 실행은 요약하거나 거절 후 자동 재요청하지 않습니다. 탐색은 `store: false`와 `reasoning.encrypted_content`를 요청하며(재사용 불가 추론 반환 시 호환 오류로 중지, [OpenAI 함수 호출 문서](https://developers.openai.com/api/docs/guides/function-calling)와 별개로 Deployment별 확인 필요) 세 `exploration_limits` 필드(`max_model_calls`, `elapsed_time_target_seconds`, `cost_goal_usd`)는 모두 기본 `null`이고 메모리 요약 제한·집계와는 독립적입니다.
 
