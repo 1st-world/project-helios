@@ -1,6 +1,7 @@
 """Extract stored XLSX cells and saved formula results without recalculating the workbook."""
 
 import json
+import math
 from collections.abc import Generator
 from io import BytesIO
 
@@ -19,10 +20,21 @@ class _SpreadsheetCellParser(WorkSheetParser):
     def parse_cell(self, element) -> dict:
         """Decode the saved value, then resolve the formula on the same XML node."""
         check_local_cancelled()
-        cell = super().parse_cell(element)
         formula_element = element.find(FORMULA_TAG)
         if formula_element is None:
+            cell = super().parse_cell(element)
+            if isinstance(cell["value"], float) and not math.isfinite(cell["value"]):
+                raise ValueError("Spreadsheet contains a non-finite numeric cell.")
             return cell
+        stored_type = element.get("t", "n")
+        stored_value = element.find(VALUE_TAG)
+        # openpyxl attempts integer conversion for these literals before returning the formula cache.
+        if stored_type == "n" and stored_value is not None and stored_value.text:
+            if stored_value.text.strip().lower() in {
+                "nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity",
+            }:
+                stored_value.text = None
+        cell = super().parse_cell(element)
         if element.get("r") is None and formula_element.get("t") == "shared":
             # The base parser infers coordinates for cells without an explicit reference.
             element.set("r", f"{get_column_letter(cell['column'])}{cell['row']}")
@@ -39,14 +51,21 @@ class _SpreadsheetCellParser(WorkSheetParser):
             if formula == "=" and formula_element.get("t") == "shared":
                 result["formula_type"] = "shared"
         value = cell["value"]
-        stored_type = element.get("t", "n")
-        stored_value = element.find(VALUE_TAG)
         if stored_type == "str" and value is None and stored_value is not None:
             # An explicit empty string cache is distinct from an absent result.
             value = ""
         elif stored_type == "n" and cell["data_type"] == "e":
             # openpyxl reports a date conversion error for an out-of-range numeric serial.
-            value = _cast_number(stored_value.text)
+            raw_value = stored_value.text if stored_value is not None else None
+            if raw_value is None:
+                value = None
+            else:
+                try:
+                    value = _cast_number(raw_value)
+                except (TypeError, ValueError):
+                    value = None
+        if isinstance(value, float) and not math.isfinite(value):
+            value = None
         key = "saved_error" if stored_type == "e" and value is not None else "saved_value"
         result[key] = value
         cell["formula_result"] = result

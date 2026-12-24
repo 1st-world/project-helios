@@ -13,7 +13,7 @@ from collections.abc import Callable, Generator
 from contextlib import closing
 from dataclasses import dataclass, field
 from io import BytesIO
-from math import ceil
+from math import ceil, isfinite
 from pathlib import Path
 from typing import BinaryIO
 from xml.parsers.expat import ExpatError, ParserCreate
@@ -37,6 +37,10 @@ from services.workspace_service import WorkspaceAccessError, WorkspaceService
 
 class _XmlRootFound(Exception):
     """Stop the XML preflight when parsing reaches the document element."""
+
+
+_MAX_PDF_PAGE_TREE_DEPTH = 64
+_MAX_PDF_PAGE_POINTS = 100_000.0
 
 
 @dataclass
@@ -537,6 +541,73 @@ class AttachmentService:
             {"mime_type": mime, "width": width, "height": height},
         )
 
+    @staticmethod
+    def _count_pdf_pages(reader: PdfReader, path: str, max_pages: int) -> int:
+        """Walk the PDF page tree iteratively with depth, cycle, and page-count caps."""
+        pages_ref = reader.root_object.get("/Pages")
+        if pages_ref is None:
+            raise AttachmentError("attachment_invalid", "File is not a valid PDF.", path)
+        pages = pages_ref.get_object() if hasattr(pages_ref, "get_object") else pages_ref
+        if not hasattr(pages, "get"):
+            raise AttachmentError("attachment_invalid", "File is not a valid PDF.", path)
+        max_nodes = max(max_pages * 4 + 64, 256)
+        stack: list[tuple[object, int, frozenset[int]]] = [(pages, 0, frozenset())]
+        visited_nodes = 0
+        leaf_pages = 0
+        while stack:
+            check_local_cancelled()
+            node, depth, ancestors = stack.pop()
+            if depth > _MAX_PDF_PAGE_TREE_DEPTH:
+                raise AttachmentError(
+                    "attachment_invalid", "PDF page tree nesting exceeds the local parser limit.", path,
+                )
+            visited_nodes += 1
+            if visited_nodes > max_nodes:
+                raise AttachmentError(
+                    "attachment_too_large",
+                    f"PDF exceeds the local page inspection limit of {max_pages}, or has no pages.",
+                    path,
+                    413,
+                )
+            node_id = id(node)
+            if node_id in ancestors:
+                raise AttachmentError("attachment_invalid", "PDF page tree contains a cycle.", path)
+            if not hasattr(node, "get"):
+                raise AttachmentError("attachment_invalid", "File is not a valid PDF.", path)
+            # Dictionary indexing resolves indirect type names just as PdfReader does.
+            node_type = node["/Type"] if "/Type" in node else None
+            if node_type == "/Pages" or (node_type is None and "/Kids" in node):
+                kids_ref = node.get("/Kids")
+                if kids_ref is None:
+                    continue
+                kids = kids_ref.get_object() if hasattr(kids_ref, "get_object") else kids_ref
+                if not isinstance(kids, list):
+                    raise AttachmentError("attachment_invalid", "File is not a valid PDF.", path)
+                if visited_nodes + len(stack) + len(kids) > max_nodes:
+                    raise AttachmentError(
+                        "attachment_too_large",
+                        f"PDF exceeds the local page inspection limit of {max_pages}, or has no pages.",
+                        path,
+                        413,
+                    )
+                next_ancestors = ancestors | {node_id}
+                for kid_ref in reversed(kids):
+                    check_local_cancelled()
+                    kid = kid_ref.get_object() if hasattr(kid_ref, "get_object") else kid_ref
+                    stack.append((kid, depth + 1, next_ancestors))
+            elif node_type == "/Page" or node_type is None:
+                leaf_pages += 1
+                if leaf_pages > max_pages:
+                    raise AttachmentError(
+                        "attachment_too_large",
+                        f"PDF exceeds the local page inspection limit of {max_pages}, or has no pages.",
+                        path,
+                        413,
+                    )
+            else:
+                raise AttachmentError("attachment_invalid", "File is not a valid PDF.", path)
+        return leaf_pages
+
     def _pdf(self, path: str, data: bytes) -> tuple[dict, int, int]:
         """Inspect PDF structure without making local text extraction a native-input requirement."""
         if b"%PDF-" not in data[:1024]:
@@ -550,6 +621,14 @@ class AttachmentService:
                 "Password-protected PDFs are not supported. Provide an unlocked copy.",
                 path,
             )
+        counted = self._count_pdf_pages(reader, path, self.MAX_PDF_PAGES)
+        if not 1 <= counted <= self.MAX_PDF_PAGES:
+            raise AttachmentError(
+                "attachment_too_large",
+                f"PDF exceeds the local page inspection limit of {self.MAX_PDF_PAGES}, or has no pages.",
+                path,
+                413,
+            )
         pages = len(reader.pages)
         if not 1 <= pages <= self.MAX_PDF_PAGES:
             raise AttachmentError(
@@ -561,10 +640,19 @@ class AttachmentService:
         estimate = 0
         for page in reader.pages:
             check_local_cancelled()
-            estimate += self._visual_estimate(
-                float(page.mediabox.width) * 2,
-                float(page.mediabox.height) * 2,
-            )
+            unit = float(page["/UserUnit"]) if "/UserUnit" in page else 1.0
+            width = float(page.mediabox.width) * unit
+            height = float(page.mediabox.height) * unit
+            if unit <= 0 or not (isfinite(width) and isfinite(height)):
+                raise AttachmentError("attachment_invalid", "PDF page dimensions are invalid.", path)
+            if abs(width) > _MAX_PDF_PAGE_POINTS or abs(height) > _MAX_PDF_PAGE_POINTS:
+                raise AttachmentError(
+                    "attachment_too_large",
+                    "PDF page dimensions exceed the local inspection limit.",
+                    path,
+                    413,
+                )
+            estimate += self._visual_estimate(width * 2, height * 2)
         return (
             {
                 "type": "input_file",
@@ -620,10 +708,16 @@ class AttachmentService:
                         "Office documents must use stored ZIP entries or Deflate compression.",
                         path,
                     )
+                total_read = 0
                 for member in members:
                     check_local_cancelled()
+                    if member.file_size < 0:
+                        raise BadZipFile("ZIP entry has an invalid size.")
                     with archive.open(member) as entry:
-                        self._validate_office_part(path, member, entry)
+                        total_read += self._validate_office_part(
+                            path, member, entry,
+                            max_remaining=self.MAX_ZIP_BYTES - total_read,
+                        )
         except (BadZipFile, EOFError, ExpatError, LookupError, NotImplementedError, zlib.error) as exc:
             raise AttachmentError(
                 "attachment_invalid",
@@ -632,8 +726,10 @@ class AttachmentService:
             ) from exc
 
     @staticmethod
-    def _validate_office_part(path: str, member: ZipInfo, entry: BinaryIO) -> None:
-        """Drain one ZIP entry and reject DTDs before parsing past the XML prolog."""
+    def _validate_office_part(
+        path: str, member: ZipInfo, entry: BinaryIO, *, max_remaining: int,
+    ) -> int:
+        """Drain one ZIP entry within strict byte caps and reject DTDs in the XML prolog."""
         def reject_doctype(*_details):
             """Reject a document type declaration as soon as its opening is parsed."""
             raise AttachmentError(
@@ -649,12 +745,22 @@ class AttachmentService:
         parser.StartDoctypeDeclHandler = reject_doctype
         parser.StartElementHandler = stop_at_root
         bytes_read = 0
+        limit = min(member.file_size, max_remaining)
         while True:
             check_local_cancelled()
-            chunk = entry.read(65536)
+            chunk = entry.read(min(65536, limit - bytes_read + 1))
             if not chunk:
                 break
             bytes_read += len(chunk)
+            if bytes_read > max_remaining:
+                raise AttachmentError(
+                    "attachment_too_large",
+                    "Expanded document exceeds the parser limit.",
+                    path,
+                    413,
+                )
+            if bytes_read > member.file_size:
+                raise BadZipFile("ZIP entry exceeded its declared size.")
             if parser is None:
                 continue
             try:
@@ -670,3 +776,4 @@ class AttachmentService:
             raise BadZipFile("ZIP entry did not match its declared size.")
         if parser is not None and declared_xml:
             parser.Parse(b"", True)
+        return bytes_read

@@ -13,6 +13,9 @@ from docx.text.paragraph import Paragraph
 from services.local_work import check_local_cancelled
 
 
+_MAX_TABLE_DEPTH = 32
+
+
 def _value(element, path: str) -> str | None:
     """Read an optional WordprocessingML value without creating missing elements."""
     child = element.find(path, nsmap) if element is not None else None
@@ -148,13 +151,13 @@ class _WordStructure:
         return f"{'    ' * level}{marker}"
 
     def blocks(
-        self, blocks: Iterable[Paragraph | Table], indent: str = "",
+        self, blocks: Iterable[Paragraph | Table], indent: str = "", *, depth: int = 0,
     ) -> Generator[str, None, None]:
         """Emit readable paragraphs and tables while preserving their relative order."""
         for block in blocks:
             check_local_cancelled()
             if isinstance(block, Table):
-                yield from self._table(block, indent)
+                yield from self._table(block, indent, depth=depth + 1)
                 continue
             content = block.text
             if not content or content.isspace():
@@ -171,8 +174,10 @@ class _WordStructure:
                 for line in lines:
                     yield continuation + line.removesuffix("\n")
 
-    def _table(self, table: Table, indent: str) -> Generator[str, None, None]:
+    def _table(self, table: Table, indent: str, *, depth: int = 1) -> Generator[str, None, None]:
         """Keep a compact, explicit cell position without expanding merged cells."""
+        if depth > _MAX_TABLE_DEPTH:
+            raise ValueError("Word document table nesting exceeds the local parser limit.")
         started = False
         inner = indent + "  "
         for row_index, row in enumerate(table.rows, 1):
@@ -182,7 +187,7 @@ class _WordStructure:
                 span = tc.grid_span
                 if tc.vMerge != "continue":
                     cell = _Cell(tc, table)
-                    contents = self.blocks(cell.iter_inner_content(), inner + "  ")
+                    contents = self.blocks(cell.iter_inner_content(), inner + "  ", depth=depth)
                     first = next(contents, None)
                     if first is not None:
                         if not started:

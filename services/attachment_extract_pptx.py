@@ -17,6 +17,7 @@ from services.local_work import check_local_cancelled
 _CHART_EX_URI = "http://schemas.microsoft.com/office/drawing/2014/chartex"
 _DECORATIVE_TAG = "{http://schemas.microsoft.com/office/drawing/2017/decorative}decorative"
 _MISSING_CHART_DATA = "Some charts have missing or unsupported saved data."
+_MAX_GROUP_DEPTH = 32
 _SERIES_FIELDS = (
     ("c:cat", "Categories"),
     ("c:val", "Values"),
@@ -170,12 +171,14 @@ def _picture_alt(element) -> str:
     return description or title
 
 
-def _shape_sections(shapes, notes: list[str]) -> Generator[str, None, None]:
+def _shape_sections(shapes, notes: list[str], *, depth: int = 0) -> Generator[str, None, None]:
     """Visit existing slide content and grouped shapes in saved order."""
+    if depth > _MAX_GROUP_DEPTH:
+        raise ValueError("Presentation group nesting exceeds the local parser limit.")
     for shape in shapes:
         check_local_cancelled()
         if hasattr(shape, "shapes"):
-            yield from _shape_sections(shape.shapes, notes)
+            yield from _shape_sections(shape.shapes, notes, depth=depth + 1)
         elif shape.has_chart:
             yield from _chart_sections(shape, notes)
         elif shape._element.tag == qn("p:graphicFrame"):
