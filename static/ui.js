@@ -98,13 +98,171 @@ export function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+const markdownSanitizeOptions = {
+  ALLOWED_TAGS: [
+    'a', 'abbr', 'b', 'blockquote', 'br', 'caption', 'cite', 'code', 'col', 'colgroup',
+    'dd', 'del', 'details', 'dfn', 'dl', 'dt', 'em', 'figcaption', 'figure',
+    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'input', 'ins', 'kbd',
+    'li', 'mark', 'ol', 'p', 'pre', 'q', 'rp', 'rt', 'ruby', 's', 'samp',
+    'small', 'span', 'strong', 'sub', 'summary', 'sup', 'table', 'tbody',
+    'td', 'tfoot', 'th', 'thead', 'time', 'tr', 'u', 'ul', 'var', 'wbr'
+  ],
+  ALLOWED_ATTR: [
+    'align', 'checked', 'class', 'colspan', 'datetime', 'disabled', 'href',
+    'open', 'reversed', 'rowspan', 'scope', 'span', 'start', 'title', 'type'
+  ],
+  ALLOW_DATA_ATTR: false,
+  ALLOW_ARIA_ATTR: false,
+  ALLOW_UNKNOWN_PROTOCOLS: false,
+  // DOMPurify also applies the URI pattern to non-URL attribute values by default.
+  ADD_URI_SAFE_ATTR: [
+    'align', 'checked', 'colspan', 'datetime', 'disabled', 'open', 'reversed',
+    'rowspan', 'scope', 'span', 'start', 'type'
+  ],
+  ALLOWED_URI_REGEXP: /^(?:https?:\/\/|mailto:)/i
+};
+const safeCodeClassPattern = /^(?:hljs(?:-[a-z0-9_-]+)?|language-[a-z0-9_+-]+|[a-z0-9]+_{1,2})$/i;
+const mediaFallbackTags = new Set(['img', 'audio', 'video', 'iframe', 'embed', 'object']);
+const hookedSanitizers = new WeakSet();
+
+function safeExternalHttpUrl(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeLinkUrl(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (/^mailto:/i.test(trimmed)) {
+    if (/[\x00-\x1f\x7f\s]/.test(trimmed)) return null;
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === 'mailto:' && parsed.pathname.length > 0 ? parsed.href : null;
+    } catch {
+      return null;
+    }
+  }
+  return safeExternalHttpUrl(trimmed);
+}
+
+function createMediaFallback(node, tagName) {
+  const doc = node.ownerDocument || document;
+  const insideLink = Boolean(node.closest?.('a'));
+  const kind = tagName === 'img'
+    ? 'Image'
+    : tagName === 'audio'
+      ? 'Audio'
+      : tagName === 'video'
+        ? 'Video'
+        : 'Embedded content';
+  const rawUrl = tagName === 'object'
+    ? node.getAttribute('data')
+    : node.getAttribute('src') || ((tagName === 'audio' || tagName === 'video')
+      ? node.querySelector?.('source[src]')?.getAttribute('src')
+      : null);
+  const url = safeExternalHttpUrl(rawUrl);
+  const title = (node.getAttribute('title') || '').trim();
+  const label = tagName === 'img'
+    ? (node.getAttribute('alt') || '').trim() || title
+    : title || (node.getAttribute('aria-label') || '').trim();
+  if (insideLink) {
+    if (tagName === 'img') return doc.createTextNode(label || kind);
+    return label || url ? doc.createTextNode(label ? `${kind}: ${label}` : kind) : null;
+  }
+  if (url) {
+    const link = doc.createElement('a');
+    link.setAttribute('href', url);
+    if (title) link.setAttribute('title', title);
+    link.textContent = label ? `${kind}: ${label}` : `${kind}: ${url}`;
+    return link;
+  }
+  if (label && tagName !== 'iframe' && tagName !== 'embed' && tagName !== 'object') {
+    return doc.createTextNode(`${kind}: ${label}`);
+  }
+  return null;
+}
+
+function isTaskListCheckbox(node) {
+  // Marked wraps loose list items in a paragraph.
+  const parent = node.parentElement;
+  return (node.getAttribute('type') || '').toLowerCase() === 'checkbox'
+    && (parent?.tagName === 'LI' || (parent?.tagName === 'P' && parent.parentElement?.tagName === 'LI'));
+}
+
+function configureMarkdownSanitizer(purify) {
+  if (hookedSanitizers.has(purify) || typeof purify.addHook !== 'function') return;
+  hookedSanitizers.add(purify);
+  // Replace blocked auto-loading media/embeds with inert links or text before DOMPurify drops them.
+  purify.addHook('uponSanitizeElement', (node, data) => {
+    if (!node || node.nodeType !== 1) return;
+    const tag = data?.tagName || node.tagName?.toLowerCase();
+    if (tag === 'input') {
+      if (!isTaskListCheckbox(node)) node.parentNode?.removeChild(node);
+      return;
+    }
+    if (!mediaFallbackTags.has(tag)) return;
+    const fallback = createMediaFallback(node, tag);
+    if (fallback && node.parentNode) {
+      if (tag === 'object') node.textContent = '';
+      node.parentNode.insertBefore(fallback, node.nextSibling);
+    }
+  });
+  purify.addHook('afterSanitizeAttributes', (node) => {
+    const tag = node.tagName;
+    if (tag === 'INPUT') {
+      if (!isTaskListCheckbox(node)) {
+        node.parentNode?.removeChild(node);
+        return;
+      }
+      node.setAttribute('type', 'checkbox');
+      node.setAttribute('disabled', '');
+      if (node.hasAttribute('checked')) node.setAttribute('checked', '');
+    } else {
+      node.removeAttribute('checked');
+      node.removeAttribute('disabled');
+    }
+    if (tag === 'A') {
+      // DOMPurify accepts empty attributes and strips whitespace for its URI check.
+      const safeHref = safeLinkUrl(node.getAttribute('href'));
+      if (safeHref) {
+        node.setAttribute('href', safeHref);
+        node.setAttribute('target', '_blank');
+        node.setAttribute('rel', 'noopener noreferrer');
+      } else {
+        node.removeAttribute('href');
+        node.removeAttribute('target');
+        node.removeAttribute('rel');
+      }
+    } else {
+      node.removeAttribute('href');
+    }
+    if (node.hasAttribute('class')) {
+      if (tag === 'CODE' || tag === 'SPAN') {
+        const allowed = node.getAttribute('class').split(/\s+/).filter(token => safeCodeClassPattern.test(token));
+        if (allowed.length) node.setAttribute('class', allowed.join(' '));
+        else node.removeAttribute('class');
+      } else {
+        node.removeAttribute('class');
+      }
+    }
+  });
+}
+
 export function renderMarkdown(text) {
   const { marked, DOMPurify } = window;
   if (DOMPurify?.isSupported === true && typeof DOMPurify.sanitize === 'function' && typeof marked?.parse === 'function') {
     try {
+      configureMarkdownSanitizer(DOMPurify);
       const html = marked.parse(text, { async: false });
       if (typeof html === 'string') {
-        const sanitized = DOMPurify.sanitize(html);
+        const sanitized = DOMPurify.sanitize(html, markdownSanitizeOptions);
         if (typeof sanitized === 'string') return sanitized;
       }
     } catch {

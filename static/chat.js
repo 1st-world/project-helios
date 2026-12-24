@@ -95,7 +95,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     </div>
   `;
 
-  const { marked, markedHighlight, hljs, DOMPurify } = window;
+  const { marked, markedHighlight, hljs } = window;
   if (typeof marked?.use === 'function' && typeof markedHighlight?.markedHighlight === 'function'
       && typeof hljs?.highlightAuto === 'function' && typeof hljs.highlight === 'function' && typeof hljs.getLanguage === 'function') {
     marked.use(markedHighlight.markedHighlight({
@@ -103,15 +103,6 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         return language && hljs.getLanguage(language) ? hljs.highlight(code, { language }).value : hljs.highlightAuto(code).value;
       }
     }));
-  }
-
-  if (DOMPurify?.isSupported === true && typeof DOMPurify.addHook === 'function') {
-    DOMPurify.addHook('afterSanitizeAttributes', (node) => {
-      if (node.tagName === 'A') {
-        node.setAttribute('target', '_blank');
-        node.setAttribute('rel', 'noopener noreferrer');
-      }
-    });
   }
 
   function isNearBottom(threshold = 80) {
