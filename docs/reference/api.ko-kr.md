@@ -101,7 +101,7 @@ Microsoft의 [Foundry REST 참조](https://learn.microsoft.com/en-us/rest/api/mi
 
 ## 토큰 추정 어휘 파일 API
 
-`GET /api/settings/tokenizer`는 네트워크 접속 없이 로컬 파일을 확인해 `state`(`ready`, `missing`, `invalid`, `installing`)와 `can_install`을 반환합니다. 설치하려면 루프백에서 `localhost` 또는 `127.0.0.1`에 `X-Helios-Tokenizer: install` 헤더를 붙여 본문 없이 `POST /api/settings/tokenizer`를 보냅니다.
+`GET /api/settings/tokenizer`는 네트워크 접속 없이 로컬 파일을 확인해 `state`(`ready`, `missing`, `invalid`, `installing`)와 `can_install`을 반환합니다. 설치하려면 루프백에서 `localhost`, `127.0.0.1` 또는 `::1`에 `X-Helios-Tokenizer: install` 헤더를 붙여 본문 없이 `POST /api/settings/tokenizer`를 보냅니다.
 
 설치 완료 시 HTTP `200` (`state: "ready"`), 이미 다운로드 중이면 HTTP `202` (`state: "installing"`)를 반환합니다. 접근 실패는 HTTP `403`, 캐시 쓰기 잠금이나 삭제 경합은 HTTP `409`, 다운로드·검증 실패는 HTTP `502`, 로컬 저장·로드 실패는 HTTP `500`을 반환합니다. `installing` 상태에서는 `download` (`phase`: `downloading` 또는 `verifying`, `received_bytes`, `total_bytes`)를 포함하며 실패 시 다음 시도, 삭제 또는 재시작 전까지 `installation_error`를 유지합니다.
 
@@ -398,11 +398,10 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 아래 엔드포인트에는 별도 명시가 없는 한 다음 공통 접근 제한과 삭제 규칙을 적용합니다.
 
-| 접근 수준 | 조건 (미충족 시 HTTP `403`) | 대상 엔드포인트 |
+| 접근 수준 | 조건 (요청 거부 시 HTTP `403`, 필드 제한 시 해당 필드 생략) | 대상 엔드포인트 |
 | --- | --- | --- |
-| **로컬 루프백** | 루프백 피어 및 `localhost` 또는 `127.0.0.1` 호스트 | `/api/storage/cache*`, `/api/storage/backups*`, `/api/storage/conversations*`, `/api/storage/attachments*`, `DELETE /api/storage/diagnostics/results/{scope}` |
-| **로컬 호스트** | `localhost` 또는 `127.0.0.1` 호스트 (WS는 동일 출처 확인 포함) | `GET /api/storage/usage`, `POST /api/storage/maintenance`, `GET /api/storage/maintenance`(`recovery_*` 필드), `POST /api/storage/recovery/preview*`, `POST` / `GET /api/storage/recovery/apply`, `WS /api/storage/recovery/picker/{token}` |
-| **제한 없음** | 별도 피어·호스트 제한 없음 | `POST /api/storage/diagnostics`, `GET /api/storage/maintenance`(기본 필드), `GET /api/storage/recovery/preview` |
+| **로컬 루프백** | 루프백 피어 및 `localhost`, `127.0.0.1` 또는 `::1` 호스트 (WS는 동일 출처 확인 포함) | `GET /api/storage/usage`, `/api/storage/cache*`, `/api/storage/backups*`, `/api/storage/conversations*`, `/api/storage/attachments*`, `POST /api/storage/diagnostics`, `DELETE /api/storage/diagnostics/results/{scope}`, `POST /api/storage/maintenance`, `GET /api/storage/maintenance`(`recovery_*` 필드), `/api/storage/recovery/preview*`, `/api/storage/recovery/apply`, `WS /api/storage/recovery/picker/{token}` |
+| **기본** | 허용된 `Host` 헤더가 정확히 하나 필요하며 피어의 루프백 여부는 무관 | `GET /api/storage/maintenance`(기본 필드) |
 
 - **유지 보수 헤더와 작업 충돌**: 삭제, 예약, 확인 요청에는 각 절에 적은 `X-Helios-Maintenance` 헤더가 필요하며(미충족 시 HTTP `403`), 관리형 유지 보수 작업이 대기 중이면 정리·삭제 요청은 HTTP `409`를 반환합니다.
 - **일괄 삭제 공통 계약**: `POST /api/storage/backups/remove`, `POST /api/storage/conversations/remove`, `POST /api/storage/attachments/remove`는 요청당 서로 다른 항목을 최대 100개까지 받으며 항목별 `outcome` (`removed`, `missing`, `changed`, `protected`, `unavailable`, `failed`; 첨부 사본은 `pending_removal` 포함)을 반환합니다.
@@ -447,7 +446,7 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 ### 저장된 결과 조회
 
-`GET /api/storage/maintenance`는 `available`, `basic`, `job` (`id`, `status`, `finished_at`과 `report` 또는 `message`; 없으면 `null`)을 반환하며, **로컬 호스트** 조건을 충족하면 `recovery_preview`와 `recovery_copy`도 함께 반환합니다. 두 보고서는 `scope`(`basic` 또는 `deep`), `complete`, `summary`(`problems`, `review`, `deferred`), 최대 50개의 `findings`(`path`, `status`, `code`, `message`), `omitted_findings`, `has_attachment_recovery_candidates`를 포함합니다. 오프라인 검사 범위는 [독립 실행 진단](architecture.ko-kr.md#독립-실행-진단)을 참고합니다.
+`GET /api/storage/maintenance`는 `available`, `basic`, `job` (`id`, `status`, `finished_at`과 `report` 또는 `message`; 없으면 `null`)을 반환하며, **로컬 루프백** 조건을 충족하면 `recovery_preview`와 `recovery_copy`도 함께 반환합니다. 두 보고서는 `scope`(`basic` 또는 `deep`), `complete`, `summary`(`problems`, `review`, `deferred`), 최대 50개의 `findings`(`path`, `status`, `code`, `message`), `omitted_findings`, `has_attachment_recovery_candidates`를 포함합니다. 오프라인 검사 범위는 [독립 실행 진단](architecture.ko-kr.md#독립-실행-진단)을 참고합니다.
 
 ### 저장된 검사 결과 삭제
 

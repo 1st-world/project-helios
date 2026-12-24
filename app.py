@@ -21,6 +21,7 @@ import anyio
 from fastapi import (
     APIRouter,
     BackgroundTasks,
+    Depends,
     FastAPI,
     HTTPException,
     Query,
@@ -33,7 +34,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
-from starlette.requests import ClientDisconnect
+from starlette.requests import ClientDisconnect, HTTPConnection
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from config import Settings, settings as default_settings
@@ -277,15 +278,13 @@ class LocalSecurityMiddleware:
             value.decode("latin-1").strip().lower()
             for key, value in headers if key.lower() == b"sec-fetch-site"
         ]
-        if len(host_headers) > 1:
+        if len(host_headers) != 1:
             await self._reject(scope, receive, send, "Invalid Host header.")
             return
-        parsed_host: tuple[str, int | None] | None = None
-        if len(host_headers) == 1:
-            parsed_host = _parse_host_header(host_headers[0])
-            if parsed_host is None or not _host_allowed(parsed_host[0], scope.get("server")):
-                await self._reject(scope, receive, send, "Host header is not allowed.")
-                return
+        parsed_host = _parse_host_header(host_headers[0])
+        if parsed_host is None or not _host_allowed(parsed_host[0], scope.get("server")):
+            await self._reject(scope, receive, send, "Host header is not allowed.")
+            return
         check_origin = (
             scope_type == "websocket"
             or scope.get("method", "GET").upper() not in SAFE_HTTP_METHODS
@@ -3674,7 +3673,7 @@ async def attachment_picker(websocket: WebSocket, token: UUID):
 async def storage_recovery_picker(websocket: WebSocket, token: UUID):
     """Choose a local recovery folder without changing the current Workspace."""
     runtime = current_runtime()
-    if (websocket.url.hostname not in {"localhost", "127.0.0.1"}
+    if (not is_loopback_connection(websocket)
             or runtime.maintenance is None or runtime.maintenance.pending is not None):
         await websocket.close(code=1008)
         return
@@ -3828,10 +3827,50 @@ async def get_application_settings():
     return application_settings_response()
 
 
+def _is_loopback_client(client) -> bool:
+    """Return whether the direct peer address is a loopback IP."""
+    if client is None or not client.host:
+        return False
+    host = client.host.strip("[]")
+    if host in {"127.0.0.1", "::1"}:
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or (
+        isinstance(address, ipaddress.IPv6Address)
+        and address.ipv4_mapped is not None
+        and address.ipv4_mapped.is_loopback
+    )
+
+
+def is_loopback_connection(connection: HTTPConnection) -> bool:
+    """Require both a loopback Host header and a direct loopback peer."""
+    host = _parse_host_header(connection.headers.get("host", ""))
+    return (
+        host is not None
+        and host[0] in LOOPBACK_HOSTS
+        and connection.url.hostname in LOOPBACK_HOSTS
+        and _is_loopback_client(connection.client)
+    )
+
+
 def is_loopback_http_request(request: Request) -> bool:
     """Require both the local host name and a connection from the local computer."""
-    return (request.url.hostname in {"localhost", "127.0.0.1"}
-            and request.client is not None and request.client.host in {"127.0.0.1", "::1"})
+    return is_loopback_connection(request)
+
+
+def require_loopback(detail: str, *, header: tuple[str, str] | None = None):
+    """Build a route dependency enforcing loopback access and an optional confirmation header."""
+    def dependency(request: Request) -> None:
+        """Reject non-loopback requests or requests missing the required confirmation header."""
+        if not is_loopback_connection(request) or (
+            header is not None and request.headers.get(header[0]) != header[1]
+        ):
+            raise HTTPException(status_code=403, detail=detail)
+
+    return Depends(dependency)
 
 
 @router.get("/api/settings/tokenizer")
@@ -3850,11 +3889,15 @@ async def get_application_tokenizer(request: Request):
     return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
-@router.post("/api/settings/tokenizer")
-async def install_application_tokenizer(request: Request):
+@router.post(
+    "/api/settings/tokenizer",
+    dependencies=[require_loopback(
+        "Download the vocabulary from local Helios Settings.",
+        header=("x-helios-tokenizer", "install"),
+    )],
+)
+async def install_application_tokenizer():
     """Download the official vocabulary once for concurrent local requests."""
-    if not is_loopback_http_request(request) or request.headers.get("x-helios-tokenizer") != "install":
-        raise HTTPException(status_code=403, detail="Download the vocabulary from local Helios Settings.")
     runtime = current_runtime()
     if runtime.tokenizer_remove_lock.locked():
         raise HTTPException(status_code=409, detail="Wait for vocabulary removal to finish before downloading.")
@@ -3890,11 +3933,12 @@ async def install_application_tokenizer(request: Request):
     return JSONResponse({"state": "ready", "can_install": True}, headers={"Cache-Control": "no-store"})
 
 
-@router.get("/api/storage/cache")
+@router.get(
+    "/api/storage/cache",
+    dependencies=[require_loopback("Open Helios on its host computer to review cached files.")],
+)
 async def get_storage_cache(request: Request):
     """List known cache files and identify those available for removal."""
-    if not is_loopback_http_request(request):
-        raise HTTPException(status_code=403, detail="Open Helios on its host computer to review cached files.")
     runtime = current_runtime()
     maintenance = runtime.maintenance
     report = await until_disconnect(
@@ -3905,24 +3949,30 @@ async def get_storage_cache(request: Request):
     return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
 
-@router.get("/api/storage/cache/tokenizer")
-async def get_tokenizer_cache(request: Request):
+@router.get(
+    "/api/storage/cache/tokenizer",
+    dependencies=[require_loopback("Open Helios on its host computer to review the tokenizer cache.")],
+)
+async def get_tokenizer_cache():
     """Return the file size and revision for local vocabulary cleanup."""
-    if not is_loopback_http_request(request):
-        raise HTTPException(status_code=403, detail="Open Helios on its host computer to review the tokenizer cache.")
     runtime = current_runtime()
     busy = runtime.tokenizer_install_lock.locked() or runtime.tokenizer_remove_lock.locked()
     payload = await run_local(review_tokenizer_cache, runtime.settings, busy=busy)
     return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
-@router.delete("/api/storage/cache/tokenizer", status_code=204)
+@router.delete(
+    "/api/storage/cache/tokenizer",
+    status_code=204,
+    dependencies=[require_loopback(
+        "Remove the vocabulary from local Helios Settings.",
+        header=("x-helios-maintenance", "remove-tokenizer"),
+    )],
+)
 async def remove_storage_tokenizer_cache(
-    request: Request, revision: str = Query(pattern=r"^[0-9a-f]{64}$"),
+    revision: str = Query(pattern=r"^[0-9a-f]{64}$"),
 ):
     """Remove only the tokenizer file the local user reviewed."""
-    if not is_loopback_http_request(request) or request.headers.get("x-helios-maintenance") != "remove-tokenizer":
-        raise HTTPException(status_code=403, detail="Remove the vocabulary from local Helios Settings.")
     runtime = current_runtime()
     if runtime.tokenizer_install_lock.locked() or runtime.tokenizer_remove_lock.locked():
         raise HTTPException(status_code=409, detail={
@@ -3951,13 +4001,18 @@ async def remove_storage_tokenizer_cache(
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
-@router.delete("/api/storage/cache/staging/{scope}", status_code=204)
+@router.delete(
+    "/api/storage/cache/staging/{scope}",
+    status_code=204,
+    dependencies=[require_loopback(
+        "Remove cache staging files from local Helios.",
+        header=("x-helios-maintenance", "remove-cache-staging"),
+    )],
+)
 async def remove_storage_cache_staging(
-    request: Request, scope: CacheStagingScope, revision: str = Query(pattern=r"^[0-9a-f]{64}$"),
+    scope: CacheStagingScope, revision: str = Query(pattern=r"^[0-9a-f]{64}$"),
 ):
     """Remove only the reviewed staging files from one managed cache directory."""
-    if not is_loopback_http_request(request) or not is_local_maintenance_request(request, "remove-cache-staging"):
-        raise HTTPException(status_code=403, detail="Remove cache staging files from local Helios.")
     runtime = current_runtime()
     maintenance = runtime.maintenance
     if scope == "tokenizer":
@@ -3988,11 +4043,12 @@ async def remove_storage_cache_staging(
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
-@router.get("/api/storage/usage")
+@router.get(
+    "/api/storage/usage",
+    dependencies=[require_loopback("Open Helios on its host computer to measure storage usage.")],
+)
 async def storage_usage(request: Request):
     """Measure configured storage without opening, writing, or cleaning files."""
-    if request.url.hostname not in {"localhost", "127.0.0.1"}:
-        raise HTTPException(status_code=403, detail="Open Helios on its host computer to measure storage usage.")
     runtime = current_runtime()
     if runtime.storage_usage_lock.locked():
         return JSONResponse(status_code=409, headers={"Cache-Control": "no-store"}, content={"detail": {
@@ -4003,7 +4059,10 @@ async def storage_usage(request: Request):
     return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
 
-@router.post("/api/storage/diagnostics")
+@router.post(
+    "/api/storage/diagnostics",
+    dependencies=[require_loopback("Run storage checks from local Helios Settings.")],
+)
 async def storage_diagnostics(request: Request):
     """Check the configured stores and save a separate copy of the resulting report."""
     runtime = current_runtime()
@@ -4034,7 +4093,7 @@ async def storage_maintenance_status(request: Request):
     deep = (await run_local(maintenance.status) if maintenance is not None else
             await run_local(load_check_result, result_path(root), scope="deep"))
     recovery = {}
-    if request.url.hostname in {"localhost", "127.0.0.1"}:
+    if is_loopback_connection(request):
         for key, operation in (("recovery_preview", RECOVERY_PREVIEW), ("recovery_copy", RECOVERY_APPLY)):
             recovery[key] = (await run_local(maintenance.recovery_status, operation) if maintenance is not None else
                              await run_local(load_recovery_result, root, operation))
@@ -4046,21 +4105,19 @@ async def storage_maintenance_status(request: Request):
     }, headers={"Cache-Control": "no-store"})
 
 
-def is_local_maintenance_request(request: Request, operation: str) -> bool:
-    """Require a loopback host and the operation's explicit maintenance header."""
-    return (request.url.hostname in {"localhost", "127.0.0.1"}
-            and request.headers.get("x-helios-maintenance") == operation)
-
-
-@router.delete("/api/storage/diagnostics/results/{scope}", status_code=204)
+@router.delete(
+    "/api/storage/diagnostics/results/{scope}",
+    status_code=204,
+    dependencies=[require_loopback(
+        "Remove saved check results from local Helios.",
+        header=("x-helios-maintenance", "remove-check-result"),
+    )],
+)
 async def remove_saved_storage_check(
-    request: Request, scope: CheckScope, result_id: UUID | None = None,
+    scope: CheckScope, result_id: UUID | None = None,
     revision: str | None = Query(default=None, pattern=r"^[0-9a-f]{64}$"),
 ):
     """Remove one previously reviewed diagnostic result from local Settings."""
-    if (not is_local_maintenance_request(request, "remove-check-result")
-            or request.client is None or request.client.host not in {"127.0.0.1", "::1"}):
-        raise HTTPException(status_code=403, detail="Remove saved check results from local Helios.")
     if (result_id is None) == (revision is None):
         raise HTTPException(status_code=422, detail="Supply a result ID or a reviewed damaged-file revision.")
     runtime = current_runtime()
@@ -4089,15 +4146,8 @@ async def remove_saved_storage_check(
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
-def storage_backup_documents(request: Request, *, remove: bool = False):
-    """Require local access and select only the live app's validated registries."""
-    if (
-        request.url.hostname not in {"localhost", "127.0.0.1"}
-        or request.client is None
-        or request.client.host not in {"127.0.0.1", "::1"}
-        or (remove and not is_local_maintenance_request(request, "remove-migration-backups"))
-    ):
-        raise HTTPException(status_code=403, detail="Manage migration backups from local Helios.")
+def storage_backup_documents(*, remove: bool = False):
+    """Select only the live app's validated registries while respecting pending maintenance."""
     runtime = current_runtime()
     maintenance = runtime.maintenance
     if remove and maintenance is not None and maintenance.pending is not None:
@@ -4108,18 +4158,27 @@ def storage_backup_documents(request: Request, *, remove: bool = False):
     return {"settings": runtime.settings_service._document, "profiles": runtime.profile_service._document}
 
 
-@router.get("/api/storage/backups")
+@router.get(
+    "/api/storage/backups",
+    dependencies=[require_loopback("Manage migration backups from local Helios.")],
+)
 async def get_migration_backups(request: Request):
     """List the size, protection, and revision of recognized migration backups."""
-    documents = storage_backup_documents(request)
+    documents = storage_backup_documents()
     report = await until_disconnect(request, run_local, inspect_migration_backups, documents)
     return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
 
-@router.post("/api/storage/backups/remove")
-async def remove_storage_backups(request: Request, payload: BackupRemovalRequest):
+@router.post(
+    "/api/storage/backups/remove",
+    dependencies=[require_loopback(
+        "Manage migration backups from local Helios.",
+        header=("x-helios-maintenance", "remove-migration-backups"),
+    )],
+)
+async def remove_storage_backups(payload: BackupRemovalRequest):
     """Remove only reviewed migration backups eligible at the time of deletion."""
-    documents = storage_backup_documents(request, remove=True)
+    documents = storage_backup_documents(remove=True)
     report = await run_local(remove_migration_backups, documents, payload.items)
     return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
@@ -4143,14 +4202,15 @@ def conversation_cleanup_blocker(conversation_id: str) -> str | None:
     return "work_run_in_progress" if status is not None else None
 
 
-@router.get("/api/storage/conversations")
+@router.get(
+    "/api/storage/conversations",
+    dependencies=[require_loopback("Review saved conversations from local Helios.")],
+)
 async def review_storage_conversations(
     request: Request, updated_before: AwareDatetime,
     offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=100),
 ):
     """List a metadata-only page of saved conversations older than the selected time."""
-    if not is_loopback_http_request(request):
-        raise HTTPException(status_code=403, detail="Review saved conversations from local Helios.")
     manager = current_runtime().conversation_manager
     cutoff = cleanup_timestamp(updated_before)
     ordered = sorted(
@@ -4178,11 +4238,15 @@ async def review_storage_conversations(
     }, headers={"Cache-Control": "no-store"})
 
 
-@router.post("/api/storage/conversations/remove")
-async def remove_storage_conversations(request: Request, payload: ConversationCleanupRequest):
+@router.post(
+    "/api/storage/conversations/remove",
+    dependencies=[require_loopback(
+        "Remove saved conversations from local Helios.",
+        header=("x-helios-maintenance", "remove-conversations"),
+    )],
+)
+async def remove_storage_conversations(payload: ConversationCleanupRequest):
     """Revalidate each selected idle conversation and use normal deletion to release its references."""
-    if not is_loopback_http_request(request) or not is_local_maintenance_request(request, "remove-conversations"):
-        raise HTTPException(status_code=403, detail="Remove saved conversations from local Helios.")
     runtime = current_runtime()
     if runtime.maintenance is not None and runtime.maintenance.pending is not None:
         raise HTTPException(status_code=409, detail={
@@ -4228,23 +4292,28 @@ async def remove_storage_conversations(request: Request, payload: ConversationCl
     return JSONResponse({"items": items}, headers={"Cache-Control": "no-store"})
 
 
-@router.get("/api/storage/attachments")
+@router.get(
+    "/api/storage/attachments",
+    dependencies=[require_loopback("Review attachment copies from local Helios.")],
+)
 async def review_storage_attachments(
     request: Request, offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=100),
 ):
     """List managed attachment copies and their eligibility for removal."""
-    if not is_loopback_http_request(request):
-        raise HTTPException(status_code=403, detail="Review attachment copies from local Helios.")
     store = current_runtime().attachment_store
     report = await attachment_storage_work(request, store.review_cleanup, offset, limit)
     return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
 
-@router.post("/api/storage/attachments/remove")
+@router.post(
+    "/api/storage/attachments/remove",
+    dependencies=[require_loopback(
+        "Remove attachment copies from local Helios.",
+        header=("x-helios-maintenance", "remove-attachment-copies"),
+    )],
+)
 async def remove_storage_attachments(request: Request, payload: AttachmentCleanupRequest):
     """Remove only reviewed copies that are still unreferenced and eligible."""
-    if not is_loopback_http_request(request) or not is_local_maintenance_request(request, "remove-attachment-copies"):
-        raise HTTPException(status_code=403, detail="Remove attachment copies from local Helios.")
     runtime = current_runtime()
     if runtime.maintenance is not None and runtime.maintenance.pending is not None:
         raise HTTPException(status_code=409, detail={
@@ -4259,11 +4328,15 @@ async def remove_storage_attachments(request: Request, payload: AttachmentCleanu
     return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
 
-@router.post("/api/storage/maintenance")
-async def start_storage_maintenance(request: Request):
+@router.post(
+    "/api/storage/maintenance",
+    dependencies=[require_loopback(
+        "Start the deep check from local Helios Settings.",
+        header=("x-helios-maintenance", "deep-check"),
+    )],
+)
+async def start_storage_maintenance():
     """Accept one fixed offline check from the local Settings interface."""
-    if not is_local_maintenance_request(request, "deep-check"):
-        raise HTTPException(status_code=403, detail="Start the deep check from local Helios Settings.")
     maintenance = current_runtime().maintenance
     if maintenance is None:
         raise HTTPException(status_code=409, detail="Deep checks require the Helios managed launcher.")
@@ -4276,17 +4349,21 @@ async def start_storage_maintenance(request: Request):
     return JSONResponse(job, status_code=202, headers={"Cache-Control": "no-store"})
 
 
-@router.get("/api/storage/recovery/preview")
+@router.get(
+    "/api/storage/recovery/preview",
+    dependencies=[require_loopback("View the recovery preview from local Helios.")],
+)
 async def storage_recovery_preview_status():
     """Return the latest saved attachment preview or its current ticket."""
     return await storage_recovery_status(RECOVERY_PREVIEW)
 
 
-@router.get("/api/storage/recovery/apply")
-async def storage_recovery_copy_status(request: Request):
+@router.get(
+    "/api/storage/recovery/apply",
+    dependencies=[require_loopback("View the recovery copy from local Helios.")],
+)
+async def storage_recovery_copy_status():
     """Return the latest verified copy outcome or its current ticket."""
-    if request.url.hostname not in {"localhost", "127.0.0.1"}:
-        raise HTTPException(status_code=403, detail="View the recovery copy from local Helios.")
     return await storage_recovery_status(RECOVERY_APPLY)
 
 
@@ -4300,11 +4377,15 @@ async def storage_recovery_status(operation: RecoveryOperation):
                         headers={"Cache-Control": "no-store"})
 
 
-@router.post("/api/storage/recovery/preview")
+@router.post(
+    "/api/storage/recovery/preview",
+    dependencies=[require_loopback(
+        "Start the recovery preview from local Helios.",
+        header=("x-helios-maintenance", RECOVERY_PREVIEW),
+    )],
+)
 async def start_storage_recovery_preview(request: Request, payload: RecoveryPreviewRequest):
     """Schedule a read-only attachment recovery preview on the managed launcher."""
-    if not is_local_maintenance_request(request, RECOVERY_PREVIEW):
-        raise HTTPException(status_code=403, detail="Start the recovery preview from local Helios.")
     runtime = current_runtime()
     maintenance = runtime.maintenance
     if maintenance is None:
@@ -4323,11 +4404,16 @@ async def start_storage_recovery_preview(request: Request, payload: RecoveryPrev
     return JSONResponse(job, status_code=202, headers={"Cache-Control": "no-store"})
 
 
-@router.post("/api/storage/recovery/preview/backup", status_code=204)
+@router.post(
+    "/api/storage/recovery/preview/backup",
+    status_code=204,
+    dependencies=[require_loopback(
+        "Check the backup folder from local Helios.",
+        header=("x-helios-maintenance", "recovery-preview-backup"),
+    )],
+)
 async def check_storage_recovery_backup(request: Request, payload: RecoverySelectionRequest):
     """Check whether a selected folder matches the saved preview without scheduling maintenance."""
-    if not is_local_maintenance_request(request, "recovery-preview-backup"):
-        raise HTTPException(status_code=403, detail="Check the backup folder from local Helios.")
     runtime = current_runtime()
     if runtime.maintenance is None or runtime.maintenance.pending is not None:
         raise HTTPException(status_code=409, detail="Attachment recovery is unavailable.")
@@ -4341,11 +4427,15 @@ async def check_storage_recovery_backup(request: Request, payload: RecoverySelec
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
-@router.post("/api/storage/recovery/apply")
+@router.post(
+    "/api/storage/recovery/apply",
+    dependencies=[require_loopback(
+        "Confirm the recovery copy from local Helios.",
+        header=("x-helios-maintenance", RECOVERY_APPLY),
+    )],
+)
 async def start_storage_recovery_copy(request: Request, payload: RecoveryCopyRequest):
     """Queue a reviewed repair that publishes a separate copy under offline ownership."""
-    if not is_local_maintenance_request(request, RECOVERY_APPLY):
-        raise HTTPException(status_code=403, detail="Confirm the recovery copy from local Helios.")
     runtime = current_runtime()
     maintenance = runtime.maintenance
     if maintenance is None:

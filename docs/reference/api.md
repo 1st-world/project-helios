@@ -101,7 +101,7 @@ The same-origin WebSocket at `WS /api/conversations/{conversation_id}/memory/upd
 
 ## Token estimation vocabulary API
 
-`GET /api/settings/tokenizer` returns `state` (`ready`, `missing`, `invalid`, or `installing`) and `can_install`, checking the local file without network access. Install with `POST /api/settings/tokenizer` (empty body) from loopback using `localhost` or `127.0.0.1` and `X-Helios-Tokenizer: install`; Helios downloads the configured public file, verifies it before replacing the local copy, and uses it for new requests.
+`GET /api/settings/tokenizer` returns `state` (`ready`, `missing`, `invalid`, or `installing`) and `can_install`, checking the local file without network access. Install with `POST /api/settings/tokenizer` (empty body) from loopback using `localhost`, `127.0.0.1`, or `::1` and `X-Helios-Tokenizer: install`; Helios downloads the configured public file, verifies it before replacing the local copy, and uses it for new requests.
 
 HTTP `200` returns `state: "ready"`, and if a download is already active, HTTP `202` returns `state: "installing"`. HTTP `403` indicates an invalid host, peer, or header, HTTP `409` indicates an active cache write lock or removal, HTTP `502` indicates a failed or unverifiable download, and HTTP `500` indicates a local save or load failure. While `installing`, `download` includes `phase` (`downloading` or `verifying`), `received_bytes`, and `total_bytes` (`null` when `Content-Length` is absent). After a failed installation, status includes `installation_error` until the next install attempt, removal, or restart.
 
@@ -398,11 +398,10 @@ Except for `forget`, decisions return the refreshed review. A competing target p
 
 Access rules and shared removal behavior apply across these routes unless noted otherwise:
 
-| Access level | Requirement (HTTP `403` otherwise) | Routes |
+| Access level | Requirement (HTTP `403` for denied requests, restricted fields omitted) | Routes |
 | --- | --- | --- |
-| **Local loopback** | Loopback peer and `localhost` or `127.0.0.1` host | `/api/storage/cache*`, `/api/storage/backups*`, `/api/storage/conversations*`, `/api/storage/attachments*`, `DELETE /api/storage/diagnostics/results/{scope}` |
-| **Local host** | `localhost` or `127.0.0.1` host (plus same-origin check on WebSockets) | `GET /api/storage/usage`, `POST /api/storage/maintenance`, `GET /api/storage/maintenance` (`recovery_*` fields), `POST /api/storage/recovery/preview*`, `POST` / `GET /api/storage/recovery/apply`, `WS /api/storage/recovery/picker/{token}` |
-| **Unrestricted** | No peer or host check | `POST /api/storage/diagnostics`, `GET /api/storage/maintenance` (base fields), `GET /api/storage/recovery/preview` |
+| **Local loopback** | Loopback peer and `localhost`, `127.0.0.1`, or `::1` host (plus same-origin check on WebSockets) | `GET /api/storage/usage`, `/api/storage/cache*`, `/api/storage/backups*`, `/api/storage/conversations*`, `/api/storage/attachments*`, `POST /api/storage/diagnostics`, `DELETE /api/storage/diagnostics/results/{scope}`, `POST /api/storage/maintenance`, `GET /api/storage/maintenance` (`recovery_*` fields), `/api/storage/recovery/preview*`, `/api/storage/recovery/apply`, `WS /api/storage/recovery/picker/{token}` |
+| **Default** | One allowed `Host` header, no loopback peer requirement | `GET /api/storage/maintenance` (base fields) |
 
 - **Maintenance headers and job conflicts**: Delete, schedule, and verification routes require the `X-Helios-Maintenance` header value noted below (HTTP `403` otherwise), and cleanup or removal routes return HTTP `409` when managed maintenance is pending.
 - **Batch removal contract**: `POST /api/storage/backups/remove`, `POST /api/storage/conversations/remove`, and `POST /api/storage/attachments/remove` accept up to 100 distinct items per request and return per-item `outcome` values (`removed`, `missing`, `changed`, `protected`, `unavailable`, or `failed`; attachment copies also include `pending_removal`).
@@ -447,7 +446,7 @@ Send `POST /api/storage/maintenance` with `X-Helios-Maintenance: deep-check`. Th
 
 ### Read saved results
 
-`GET /api/storage/maintenance` returns `available`, `basic`, and `job` (`id`, `status`, `finished_at`, plus `report` or `message`; `null` when absent), plus `recovery_preview` and `recovery_copy` when the request satisfies the **Local host** rule. Both reports include `scope` (`basic` or `deep`), `complete`, `summary` (`problems`, `review`, `deferred`), up to 50 `findings` (`path`, `status`, `code`, `message`), `omitted_findings`, and `has_attachment_recovery_candidates`. See [standalone diagnostics](architecture.md#standalone-diagnostics) for offline check scope.
+`GET /api/storage/maintenance` returns `available`, `basic`, and `job` (`id`, `status`, `finished_at`, plus `report` or `message`; `null` when absent), plus `recovery_preview` and `recovery_copy` when the request satisfies the **Local loopback** rule. Both reports include `scope` (`basic` or `deep`), `complete`, `summary` (`problems`, `review`, `deferred`), up to 50 `findings` (`path`, `status`, `code`, `message`), `omitted_findings`, and `has_attachment_recovery_candidates`. See [standalone diagnostics](architecture.md#standalone-diagnostics) for offline check scope.
 
 ### Remove a saved check result
 
