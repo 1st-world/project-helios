@@ -1,10 +1,10 @@
-/* Review saved proposals or decide an exact pending edit using the same inert diff. */
+/* Render saved file changes and review one exact Workspace decision across all its operations. */
 
 import { $, setRefreshBusy, setStatusIcon, setStatusMessage, setText } from './ui.js';
 import { formatMessageTimestamp, formatTimestamp } from './timezone.js';
 
 const states = {
-  waiting_approval: ['Awaiting your decision', 'info', 'Approving applies this change to the Workspace file. Denying skips this edit and the rest of this tool batch. Work may make additional model calls after either decision.'],
+  waiting_approval: ['Awaiting your decision', 'info', 'Approval applies this change directly to the Workspace. Denial skips this change and the remaining actions in this batch. Either decision may lead to additional paid model calls.'],
   ready: ['Target verified', 'success', 'The Workspace file and source reply matched when this review opened.'],
   stale: ['Target changed', 'warning', 'The saved diff is available for reference.'],
   unavailable: ['Target could not be verified', 'warning', 'The saved diff is available for reference.'],
@@ -96,42 +96,119 @@ function refreshSavedTime(time) {
   time.title = formatMessageTimestamp(time.dateTime)?.detail || '';
 }
 
-function renderProposal(review) {
+const operations = { edit: 'Edit file', create: 'Create file', delete: 'Delete file', rename: 'Rename file' };
+const recordedDecisions = new Map([
+  ['approve', 'Change approved'], ['deny', 'Change denied'], ['reassess', 'Change superseded'],
+  [null, 'No decision recorded']
+]);
+
+function validRecordedReview(review) {
+  const { decision, approval_group: group, approval_revision: revision } = review;
+  if (review.status !== 'recorded' || !recordedDecisions.has(decision)) return false;
+  if (group === undefined) return decision !== null;
+  return Boolean(group && group.decision === decision
+    && Number.isSafeInteger(revision) && revision > 0 && group.approval_revision === revision
+    && Number.isSafeInteger(group.member_index) && Number.isSafeInteger(group.member_count)
+    && group.member_count >= 2 && group.member_index >= 1 && group.member_index <= group.member_count);
+}
+
+function reviewFields(entries) {
   const fields = node('dl', null, 'proposal-review-fields');
-  const path = node('span', review.path, 'proposal-review-path');
-  path.title = review.path;
+  for (const [label, description] of entries) {
+    const field = node('div');
+    field.append(node('dt', label), description);
+    fields.append(field);
+  }
+  return fields;
+}
+
+function reviewPath(value, paths) {
+  if (typeof value !== 'string' || !value) throw new Error('Missing file path');
+  const path = node('span', value, 'proposal-review-path');
+  path.title = value;
   path.dir = 'ltr';
   path.setAttribute('aria-hidden', 'true');
+  paths.push(path);
   const file = node('dd');
-  file.append(path, node('span', review.path, 'sr-only'));
+  file.append(path, node('span', value, 'sr-only'));
+  return file;
+}
+
+function renderOperation(item, position, paths) {
+  const { operation, added_lines: added, removed_lines: removed, hunks, byte_count: bytes } = item;
+  if (typeof operation !== 'string' || !Object.hasOwn(operations, operation) || !Array.isArray(hunks)
+    || ![added, removed].every(value => Number.isSafeInteger(value) && value >= 0)
+    || (operation !== 'edit' && (!Number.isSafeInteger(bytes) || bytes < 0))) throw new Error('Invalid change');
+
+  const rename = operation === 'rename';
+  const wholeFile = operation === 'create' || operation === 'delete';
+  const fields = [[rename ? 'From' : 'File', reviewPath(item.path, paths)]];
+  if (rename) fields.push(['To', reviewPath(item.destination, paths)]);
+  const section = node('section', null, 'proposal-operation');
+  section.append(node('h3', position + operations[operation]), reviewFields(fields));
+  const summary = node('p', null, 'proposal-review-totals');
+  section.append(summary);
+  if (wholeFile && (typeof item.has_bom !== 'boolean' || (operation === 'create' ? removed : added))) {
+    throw new Error('Invalid file contents');
+  }
+  if (rename || (wholeFile && bytes === 0)) {
+    if (added || removed || hunks.length || item.has_bom) throw new Error('Unexpected diff');
+    summary.append(node('span', rename ? 'Contents unchanged' : 'Empty file'));
+  } else {
+    const lines = hunks.flatMap(hunk => hunk.lines);
+    if ((!added && !removed) || lines.filter(line => line.kind === 'added').length !== added
+      || lines.filter(line => line.kind === 'removed').length !== removed) throw new Error('Incomplete diff');
+    summary.append(node('span', `${added} added`, 'proposal-review-added'),
+      node('span', `${removed} removed`, 'proposal-review-removed'));
+    section.append(renderWorkDiff(hunks));
+  }
+  if (operation !== 'edit') summary.append(node('span', bytes.toLocaleString() + (bytes === 1 ? ' byte' : ' bytes')));
+  if (item.has_bom) summary.append(node('span', 'UTF-8 with BOM'));
+  return section;
+}
+
+function renderProposal(review, memberCount, paths) {
+  const group = memberCount !== undefined;
+  if (group && (!Number.isSafeInteger(memberCount) || memberCount < 2 || !Array.isArray(review.operations)
+    || review.operations.length !== memberCount)) throw new Error('Incomplete group');
+  if (!group && review.operations !== undefined) throw new Error('Unexpected group');
+  const items = group ? review.operations : [{ operation: 'edit', ...review }];
   const time = node('time');
   time.dateTime = review.created_at;
   refreshSavedTime(time);
   const saved = node('dd');
   saved.append(time);
-  for (const [label, description] of [['Workspace', node('dd', review.workspace_name)], ['File', file],
-    ['Revision', node('dd', review.revision)], ['Saved', saved]]) {
-    const field = node('div');
-    field.append(node('dt', label), description);
-    fields.append(field);
+  const entries = [['Workspace', node('dd', review.workspace_name)], ['Revision', node('dd', review.revision)], ['Saved', saved]];
+  if (group) {
+    const counts = Object.entries({ create: 'creation', edit: 'edit', rename: 'rename', delete: 'deletion' }).map(([kind, label]) => {
+      const count = items.filter(item => item.operation === kind).length;
+      return count ? `${count} ${label}${count === 1 ? '' : 's'}` : null;
+    });
+    entries.push(['Changes', node('dd', counts.filter(Boolean).join(' · '))]);
   }
+  const fields = reviewFields(entries);
 
   const status = node('section', null, 'status-callout');
   const [label, tone, message] = review.status === 'recorded'
-    ? [{ approve: 'Edit approved', deny: 'Edit denied', reassess: 'Edit superseded' }[review.decision], 'neutral',
-      'This diff shows the changes reviewed at the time. Work process shows the recorded outcome.']
+    ? [recordedDecisions.get(review.decision), 'neutral', review.decision === null
+      ? 'This change was not approved or applied. This saved review is read-only.'
+      : 'This is the original review. Work process shows the recorded outcome.']
     : Object.hasOwn(states, review.status) ? states[review.status] : states.unavailable;
   status.dataset.tone = tone === 'success' ? 'neutral' : tone;
   const heading = node('h3', label, 'status-callout-title');
   const icon = review.status === 'waiting_approval' ? 'shield' : tone === 'neutral' ? 'history' : undefined;
   setStatusIcon(heading, tone, icon);
   const reason = review.status === 'stale' && Object.hasOwn(staleReasons, review.reason) ? staleReasons[review.reason] : '';
-  status.append(heading, node('p', reason ? `${reason} ${message}` : message, 'status-callout-message'));
+  const explanation = group
+    ? 'Approval applies all listed changes in order. Completed changes remain if work stops. Denial skips the group and the rest of this batch. Either decision may lead to additional paid model calls.'
+    : reason ? `${reason} ${message}` : message;
+  status.append(heading, node('p', explanation, 'status-callout-message'));
 
-  const summary = node('p', null, 'proposal-review-totals');
-  summary.append(node('span', `${review.added_lines} added`, 'proposal-review-added'),
-    node('span', `${review.removed_lines} removed`, 'proposal-review-removed'));
-  return [fields, status, summary, renderWorkDiff(review.hunks)];
+  return [fields, status, ...items.map((item, index) => {
+    const position = group ? { member_index: index + 1, member_count: memberCount } : review.approval_group;
+    const prefix = position ? `${position.member_index} of ${position.member_count} · ` : '';
+    return renderOperation(item, prefix, paths);
+  })];
 }
 
 export function createWorkProposalReview() {
@@ -146,8 +223,10 @@ export function createWorkProposalReview() {
   const footer = $('#work-proposal-decisions');
   const approve = $('#approve-work-edit');
   const deny = $('#deny-work-edit');
-  const pathObserver = new ResizeObserver(([{ target: path }]) => {
-    if (dialog.open && target.contains(path)) fitProposalPath(path);
+  const pathObserver = new ResizeObserver(entries => {
+    for (const { target: path } of entries) {
+      if (dialog.open && target.contains(path)) fitProposalPath(path);
+    }
   });
   let active = null;
 
@@ -158,8 +237,8 @@ export function createWorkProposalReview() {
     const { conversationId, runId, revision, approvalRevision, resultQuery, onInvalid } = reviewRequest;
     const pending = approvalRevision !== undefined;
     const deferOpen = Boolean(resultQuery && !reloading && !dialog.open);
-    const label = pending ? 'Review edit' : resultQuery ? 'Saved edit' : 'Saved proposal';
-    const item = pending ? 'edit review' : label.toLowerCase();
+    const label = pending ? 'Review changes' : resultQuery ? 'Saved change' : 'Saved proposal';
+    const item = pending ? 'change review' : label.toLowerCase();
     setText(title, label);
     setText(reloadLabel, pending ? 'Reload review' : resultQuery ? 'Reload result' : 'Reload proposal');
     const close = dialog.querySelector('.dialog-close');
@@ -185,15 +264,15 @@ export function createWorkProposalReview() {
       : pending ? `${base}/change-review?approval_revision=${approvalRevision}&proposal_revision=${revision}`
         : `${base}/proposal?revision=${revision}`;
     let failure = `Could not load the ${item}.`;
-    let path;
+    const paths = [];
     try {
       const signal = deferOpen ? AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]) : controller.signal;
       const response = await fetch(url, { signal });
       if (!response.ok) {
         if (pending && [404, 409].includes(response.status)) {
-          failure = 'This edit review is no longer available. Close it to see the current work status.';
+          failure = 'This change review is no longer available. Close it to see the current work status.';
           if (active?.controller === controller && dialog.open) onInvalid?.();
-        } else if (response.status === 404) failure = resultQuery ? 'The saved edit diff is unavailable.' : 'This saved proposal revision is no longer available.';
+        } else if (response.status === 404) failure = resultQuery ? 'The saved change is unavailable.' : 'This saved proposal revision is no longer available.';
         else if (response.status === 409) failure = `The ${item} could not be verified.`;
         throw new Error(failure);
       }
@@ -201,16 +280,15 @@ export function createWorkProposalReview() {
       const data = await response.json();
       const review = resultQuery ? data.edit_review : data;
       if (active?.controller !== controller || (!deferOpen && !dialog.open)) return;
-      if (review?.run_id !== runId || typeof review.path !== 'string'
+      if (review?.run_id !== runId
         || (!resultQuery && review.revision !== revision)
-        || (resultQuery && (review.status !== 'recorded' || !['approve', 'deny', 'reassess'].includes(review.decision)))
-        || (pending && (review.approval_revision !== approvalRevision || review.status !== 'waiting_approval'))
-        || ![review.added_lines, review.removed_lines].every(value => Number.isSafeInteger(value) && value >= 0)) {
+        || (resultQuery && !validRecordedReview(review))
+        || (!resultQuery && review.approval_group !== undefined)
+        || (pending && (review.approval_revision !== approvalRevision || review.status !== 'waiting_approval'))) {
         throw new Error(failure);
       }
-      target.replaceChildren(...renderProposal(review));
+      target.replaceChildren(...renderProposal(review, reviewRequest.memberCount, paths));
       feedback.hidden = true;
-      path = target.querySelector('.proposal-review-path');
       active.verified = pending;
       approve.disabled = deny.disabled = !pending;
       if (reloading && [reload, document.body].includes(document.activeElement)) close.focus();
@@ -232,9 +310,11 @@ export function createWorkProposalReview() {
             body.scrollTop = 0;
           }
         }
-        if (path && dialog.open) {
-          fitProposalPath(path);
-          pathObserver.observe(path);
+        if (active && dialog.open && feedback.hidden) {
+          for (const path of paths) {
+            fitProposalPath(path);
+            pathObserver.observe(path);
+          }
         }
       }
     }
@@ -245,8 +325,8 @@ export function createWorkProposalReview() {
   }
 
   function openPending({ conversationId, run }, opener, onDecision, onInvalid) {
-    const { approval_revision: approvalRevision, proposal_revision: revision } = run.pending_change_review;
-    return load({ conversationId, runId: run.id, approvalRevision, revision, opener, onDecision, onInvalid });
+    const { approval_revision: approvalRevision, proposal_revision: revision, member_count: memberCount } = run.pending_change_review;
+    return load({ conversationId, runId: run.id, approvalRevision, revision, memberCount, opener, onDecision, onInvalid });
   }
 
   function openRecorded(conversationId, runId, resultQuery, opener) {
@@ -266,13 +346,13 @@ export function createWorkProposalReview() {
       });
       if (accepted === false && active === review && dialog.open) {
         feedback.hidden = false;
-        setStatusMessage(error, 'The pending edit changed. Close this review to see the current work status.', 'warning');
+        setStatusMessage(error, 'The pending review changed. Close this review to see the current work status.', 'warning');
         review.onInvalid?.();
       }
     } catch {
       if (active !== review || !dialog.open || review.submitted) return;
       feedback.hidden = false;
-      setStatusMessage(error, 'Could not submit the edit decision. Reload the review before trying again.', 'error');
+      setStatusMessage(error, 'Could not submit the decision. Reload the review before trying again.', 'error');
       reload.focus();
     }
   }
@@ -295,8 +375,7 @@ export function createWorkProposalReview() {
     if (time) refreshSavedTime(time);
   });
   document.fonts?.addEventListener('loadingdone', () => {
-    const path = target.querySelector('.proposal-review-path');
-    if (dialog.open && path) fitProposalPath(path);
+    if (dialog.open) target.querySelectorAll('.proposal-review-path').forEach(fitProposalPath);
   });
   dialog.addEventListener('close', () => {
     if (dialog.open) return;

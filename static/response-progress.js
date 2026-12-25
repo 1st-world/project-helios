@@ -15,7 +15,10 @@ const toolProgress = {
   helios_project_search_filename: 'Searching filenames',
   helios_project_search_text: 'Searching project',
   helios_project_read_file: 'Reading file',
-  helios_project_edit_file: 'Applying approved edit'
+  helios_project_edit_file: 'Editing file',
+  helios_project_create_file: 'Creating file',
+  helios_project_rename_file: 'Renaming file',
+  helios_project_delete_file: 'Deleting file'
 };
 
 export function memoryWaitingLabel(source) {

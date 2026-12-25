@@ -15,14 +15,20 @@ const toolLabels = {
   helios_project_search_filename: 'Search filenames',
   helios_project_search_text: 'Search text',
   helios_project_read_file: 'Read file',
-  helios_project_edit_file: 'Edit file'
+  helios_project_edit_file: 'Edit file',
+  helios_project_create_file: 'Create file',
+  helios_project_rename_file: 'Rename file',
+  helios_project_delete_file: 'Delete file'
 };
 const toolIcons = {
   helios_project_list_files: 'folder',
   helios_project_search_filename: 'file-search',
   helios_project_search_text: 'search',
   helios_project_read_file: 'file-text',
-  helios_project_edit_file: 'pencil'
+  helios_project_edit_file: 'pencil',
+  helios_project_create_file: 'file-plus',
+  helios_project_rename_file: 'file-pen-line',
+  helios_project_delete_file: 'file-minus'
 };
 const activeStates = new Set(['preparing', 'model', 'tools', 'ready']);
 const dormantStates = new Set(['paused', 'waiting_approval']);
@@ -702,7 +708,8 @@ export function createWorkRuns({
       const receipt = writeResultLabel(write);
       if (receipt) {
         view.receipt ||= node('p', null, 'field-hint');
-        view.receipt.textContent = write.path ? `${receipt} · ${write.path}` : receipt;
+        const path = write.destination ? `${write.path} → ${write.destination}` : write.path;
+        view.receipt.textContent = path ? `${receipt} · ${path}` : receipt;
       } else {
         view.receipt?.remove();
         view.receipt = null;

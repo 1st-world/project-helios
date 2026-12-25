@@ -3260,6 +3260,22 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"],
   min-width: 0;
   gap: 12px;
 }
+.work-proposal-dialog .proposal-operation {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+.work-proposal-dialog .proposal-operation + .proposal-operation {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.work-proposal-dialog .proposal-operation > h3 {
+  margin: 0;
+  color: var(--text-main);
+  font-weight: var(--font-weight-heading);
+  font-size: var(--font-size-title-section);
+  line-height: var(--line-height-heading);
+}
 .work-proposal-dialog .proposal-review-fields {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));

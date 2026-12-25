@@ -6,11 +6,16 @@ import { nameInText } from './ui.js';
 
 const activeStates = new Set(['preparing', 'model', 'tools', 'ready']);
 const writeResultLabels = new Map([
-  ['pending', 'Edit result pending'], ['applied', 'Edit applied'], ['unchanged', 'File unchanged'],
-  ['conflicted', 'Edit conflicted'], ['needs_recovery', 'Write recovery required'], ['unavailable', 'Edit result unavailable']
+  ['pending', 'Write result pending'], ['applied', 'Edit applied'], ['unchanged', 'File unchanged'],
+  ['conflicted', 'Write conflict'], ['needs_recovery', 'Write recovery required'], ['unavailable', 'Write result unavailable']
 ]);
 
 export function writeResultLabel(result) {
+  if (result?.status === 'applied') {
+    if (result.operation === 'create') return 'File created';
+    if (result.operation === 'delete') return 'File deleted';
+    if (result.operation === 'rename') return 'File renamed';
+  }
   return result?.status === 'needs_recovery' && result.recovery_required === false
     ? 'Write restriction lifted' : writeResultLabels.get(result?.status);
 }
@@ -42,7 +47,7 @@ export const WORK_ACTION_LABELS = {
   'work-settings': 'Review limits & targets', 'prepare-request': 'Prepare new request',
   'resume-run': 'Resume', 'stop-run': 'Discard run',
   'approve-read': 'Approve read', 'deny-read': 'Deny read',
-  'review-edit': 'Review edit',
+  'review-edit': 'Review changes',
   connections: 'Connection settings', usage: 'Review usage', limits: 'Review input budget',
   attachments: 'Review attachments', workspace: 'Review workspace'
 };
@@ -63,8 +68,8 @@ export function describeWorkRun(run = {}) {
     const details = Number.isFinite(Date.parse(expires))
       ? [`Review by ${formatTimestamp(expires)}.`] : [];
     if (run.pending_change_review) {
-      return { ...state('Edit approval required', 'info',
-        'Review the proposed changes before Helios edits the Workspace file.', ['review-edit', 'stop-run'], details), icon: 'shield' };
+      return { ...state('File change approval required', 'info',
+        'Review the proposed changes before Helios applies them to the Workspace.', ['review-edit', 'stop-run'], details), icon: 'shield' };
     }
     const canDecide = run.action && Number.isSafeInteger(revision) && revision > 0;
     return { ...state('Read approval required', 'info',
@@ -102,8 +107,8 @@ export function describeWorkRun(run = {}) {
     'Completed work and recorded usage are still available. Prepare a new request to continue.', ['prepare-request']);
   if (code === 'approval_action_changed') return state('Approval target changed', 'warning',
     'The reviewed action changed before it could run. Saved activity and usage are still available.', ['prepare-request']);
-  if (code === 'project_write_needs_recovery') return state('Edit result unconfirmed', 'warning',
-    'Helios stopped because it could not confirm an approved Workspace write. Expand Edit file in Work process to see the result and any recovery options.');
+  if (code === 'project_write_needs_recovery') return state('Write result unconfirmed', 'warning',
+    'Helios stopped because it could not confirm an approved Workspace write. Expand the file action in Work process to see the result and any recovery options.');
   if (run.status === 'unavailable' || !['failed', 'stopped', 'cancelled', 'interrupted'].includes(run.status)) {
     return state('Saved state unavailable', 'warning', 'The saved outcome could not be confirmed. Review recorded usage before starting another request.', ['usage']);
   }

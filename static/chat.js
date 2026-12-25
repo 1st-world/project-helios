@@ -168,7 +168,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
   function waitMessage() {
     if (state.workContextUnavailable) return 'Saved work could not be read. Review Storage diagnostics in Settings or start a new conversation.';
-    return state.approvalRun ? `Review the pending ${state.approvalRun.pending_change_review ? 'edit' : 'read'} or discard this run before sending another message.`
+    return state.approvalRun ? `Review the pending ${state.approvalRun.pending_change_review ? 'change request' : 'read'} or discard this run before sending another message.`
       : 'Resume or discard the paused run before sending another message.';
   }
 
@@ -189,7 +189,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     $('#composer-pause-notice').hidden = !locked;
     if (locked) {
       const message = state.workContextUnavailable ? waitMessage()
-        : state.approvalRun ? `Review the pending ${state.approvalRun.pending_change_review ? 'edit' : 'read'} next to Work process to continue.`
+        : state.approvalRun ? `Review the pending ${state.approvalRun.pending_change_review ? 'change request' : 'read'} next to Work process to continue.`
         : `Paused on ${nameInText(state.pausedRun.profile?.name || state.pausedRun.profile?.deployment, 'the saved model')}. Choose a model to resume, or discard this run before sending another message.`;
       setStatusMessage($('#composer-pause-notice'), message, state.workContextUnavailable ? 'warning' : state.approvalRun ? 'info' : 'paused');
     }
@@ -1519,7 +1519,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     const viewVersion = state.conversationLoadVersion;
     const conversationVersion = state.conversationVersion;
     if (!await showActionDialog({ title: waiting ? 'Discard this run?' : 'Discard this paused run?',
-      description: waiting ? `End this run and unlock the composer. The pending ${run.pending_change_review ? 'edit' : 'read'} is cancelled. Saved work and reported usage stay available.`
+      description: waiting ? `End this run and unlock the composer. The pending ${run.pending_change_review ? 'change request' : 'read'} is cancelled. Saved work and reported usage stay available.`
         : 'Remove this run’s resume checkpoint and unlock the composer. Saved work and reported usage stay available. This run cannot be resumed after discarding.',
       confirmLabel: 'Discard run', danger: true })) return;
     if (!isCurrent() || viewVersion !== state.conversationLoadVersion || conversationVersion !== state.conversationVersion) {
