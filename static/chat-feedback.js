@@ -102,6 +102,7 @@ export function describeRequestError(payload, fallback = 'Request failed.', stat
     : code === 'work_run_paused' ? 'Conversation paused'
     : code === 'work_run_waiting_approval' ? 'Conversation waiting for approval'
     : code === 'approval_unavailable' ? 'Read approval unavailable'
+    : code === 'approval_not_stale' ? 'No Workspace change detected'
     : code === 'approval_conflict' ? 'Pending approval changed'
     : code === 'approval_action_changed' ? 'Approval target changed'
     : code === 'approval_context_changed' ? 'Approval context changed'

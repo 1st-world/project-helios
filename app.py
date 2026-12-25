@@ -5,6 +5,7 @@ import ipaddress
 import json
 import logging
 import mimetypes
+import re
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, contextmanager
@@ -110,7 +111,7 @@ from services.project_retention import (
 )
 from services.project_access import ProjectReadError
 from services.project_change_set import ProjectChangeSet, project_review_fields, verify_project_change_set
-from services.project_edit_tool import EDIT_PROJECT_FILES, pinned_edit_target
+from services.project_edit_tool import EDIT_PROJECT_FILES, pinned_edit_target, workspace_edit_granted
 from services.project_exploration import (
     RESUMED_INSTRUCTIONS, ExplorationError,
     ExplorationLimits, ProjectExplorer, check_exploration_limits, project_read_intent,
@@ -2867,15 +2868,46 @@ async def work_change_review(
     if review is None:
         raise HTTPException(status_code=404, headers=headers, detail="Pending change review not found.")
     base = review.proposal.base
-    workspace = conversation.workspace
-    message = store.message_link(run, conversation.messages)
-    if (conversation.version != run["base_version"] or message["user_index"] is None
-            or message["assistant_index"] is not None
-            or (workspace.session_id, workspace.revision) != base.workspace[1:3]
-            or not base.matches_saved_scope(workspace.root, workspace.read_options)):
-        raise HTTPException(status_code=409, headers=headers, detail={
-            "code": "approval_context_changed", "message": "The conversation or Workspace changed since this review.",
-        })
+
+    def check_review_context() -> None:
+        """Verify the conversation branch and Workspace binding still match the saved review."""
+        workspace = conversation.workspace
+        message = store.message_link(run, conversation.messages)
+        if (conversation.version != run["base_version"] or message["user_index"] is None
+                or message["assistant_index"] is not None
+                or (workspace.session_id, workspace.revision) != base.workspace[1:3]
+                or not base.matches_saved_scope(workspace.root, workspace.read_options)):
+            raise HTTPException(status_code=409, headers=headers, detail={
+                "code": "approval_context_changed", "message": "The conversation or Workspace changed since this review.",
+            })
+
+    check_review_context()
+    # Offer reassessment only for a verified change in the current segment's metadata.
+    # The decision still checks the full evidence, prior writes and exact approval pair.
+    changed = False
+    snapshot = run.get("snapshot")
+    if isinstance(snapshot, dict) and workspace_edit_granted(snapshot):
+        try:
+            saved = store.segment_context(run_id, run["execution_segment_id"]) or {}
+            fingerprint = saved.get("workspace_fingerprint")
+            authority = saved.get("workspace_authority")
+            if all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+                   for value in (fingerprint, authority)):
+                current = await run_local(
+                    require_workspace_authority, copy(runtime.conversation_workspaces.for_conversation(conversation)),
+                    project_protected_paths(), {"workspace_authority": authority, "workspace_fingerprint": fingerprint},
+                )
+                changed = not current.matches_manifest(fingerprint)
+        except ContextChangedError:
+            # An unavailable scan must not prevent reviewing or denying the saved request.
+            pass
+        if not runtime.conversation_manager.is_active(conversation):
+            raise HTTPException(status_code=404, headers=headers, detail="Pending change review not found.")
+        if require_work_run(conversation_id, run_id, error_headers=headers) != run:
+            raise HTTPException(status_code=409, headers=headers, detail={
+                "code": "approval_conflict", "message": "The pending approval changed. Reload the run.",
+            })
+        check_review_context()
     details = ({"operations": [{"operation": project_operation_kind(member.proposal), **project_review_fields(member.proposal)}
                                for member in group.reviews]}
                if group is not None else project_review_fields(review.proposal))
@@ -2884,7 +2916,7 @@ async def work_change_review(
         "approval_expires_at": run["approval_expires_at"], "created_at": review.created_at,
         "review_sha256": review.identity["sha256"],
         "workspace_name": Path(base.workspace[0]).name or "Workspace", "status": "waiting_approval",
-        **details,
+        **details, **({"workspace_changed": True} if changed else {}),
     }, headers=headers)
 
 

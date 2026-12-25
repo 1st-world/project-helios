@@ -8,7 +8,15 @@ import { writeRecoveryNeeded, writeResultLabel } from './work-run-status.js';
 const reasons = new Map([
   ['write_interrupted', 'The write was interrupted before Helios could record its outcome.'],
   ['original_parked', 'The original is available and its destination is vacant.'],
-  ['publication_target_occupied', 'Another file occupies the destination. The original remains in recovery storage.'],
+  ['publication_target_occupied', 'Another entry occupies the destination.'],
+  ['vacancy_verified', 'The destination is still vacant.'],
+  ['creation_stage_unverified', 'Helios could not verify the temporary file for creation.'],
+  ['deletion_verified', 'The file was removed and the original is available for restoration.'],
+  ['original_metadata_unverified', 'Helios could not verify the original file’s metadata.'],
+  ['rename_verified', 'The original file is at the new path.'],
+  ['rename_original_unverified', 'Helios could not verify the original file at either path.'],
+  ['rename_source_occupied', 'Another entry occupies the original path.'],
+  ['restoration_verified', 'The original file is back at its recorded path.'],
   ['parked_original_unverified', 'Helios could not verify the stored original.'],
   ['workspace_changed', 'The saved Workspace binding or its read settings changed.'],
   ['workspace_unavailable', 'The Workspace is unavailable.'],
@@ -86,8 +94,9 @@ export function createWorkWriteRecovery() {
 
   function render(view) {
     const { result, review, error } = view;
-    setText(file, result.path);
-    file.title = result.path;
+    const path = result.destination ? `${result.path} → ${result.destination}` : result.path;
+    setText(file, path);
+    file.title = path;
     setText(outcome, writeResultLabel(result));
     time.dateTime = result.checked_at || '';
     checked.hidden = checkedLabel.hidden = !time.dateTime;
@@ -100,7 +109,7 @@ export function createWorkWriteRecovery() {
     const reasonCode = observedReason || result.reason;
     let reason = reasons.get(reasonCode);
     if (actions.includes('acknowledge')) {
-      const context = reasonCode === 'write_interrupted' ? reason : 'Helios could not verify the recorded write.';
+      const context = reason || 'Helios could not verify the recorded write.';
       if (review.entries?.length) {
         const entries = review.entries.map(entry => `${entry.path} (${entry.kind})`);
         reason = `${context} Check ${entries.join(', ')} before lifting the restriction.`;
@@ -113,10 +122,13 @@ export function createWorkWriteRecovery() {
         }
       } else {
         reason = `${context} The current file is readable.`;
+        if (result.operation === 'create') reason += ' Lifting the restriction removes the verified temporary file.';
       }
     } else if (result.status === 'needs_recovery' && !writeRecoveryNeeded(result)) {
       reason = '';
-    } else if (actions.includes('recheck') && ['base_verified', 'replacement_verified'].includes(observedReason)) {
+    } else if (actions.includes('recheck') && [
+      'base_verified', 'replacement_verified', 'rename_verified', 'vacancy_verified', 'deletion_verified', 'restoration_verified'
+    ].includes(observedReason)) {
       reason += ' Recheck the write to record this result.';
     }
     detail.hidden = !reason;
@@ -134,6 +146,8 @@ export function createWorkWriteRecovery() {
   function readResult(view, result) {
     const prior = view.result;
     if (!writeResultLabel(result) || result.path !== prior.path
+      || result.operation !== prior.operation || result.destination !== prior.destination
+      || result.undo_of !== prior.undo_of || result.id !== prior.id
       || result.approval_revision !== prior.approval_revision || result.proposal_revision !== prior.proposal_revision) {
       throw new Error('Unexpected write result');
     }
@@ -173,7 +187,13 @@ export function createWorkWriteRecovery() {
     if (view?.phase !== 'idle' || !review?.actions.includes(action)) return;
     if (action !== 'recheck') {
       view.phase = 'confirming';
-      const accepted = await showActionDialog({ ...confirmations[action], signal: view.controller.signal });
+      const confirmation = confirmations[action];
+      const removesStage = action === 'acknowledge' && view.result.operation === 'create'
+        && (!review.entries?.length || review.original_custody === 'present');
+      const accepted = await showActionDialog({
+        ...confirmation, signal: view.controller.signal,
+        description: removesStage ? `${confirmation.description} The verified temporary file will be removed.` : confirmation.description
+      });
       if (active !== view) return;
       if (!accepted) {
         view.phase = 'idle';

@@ -3255,6 +3255,9 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"],
 .work-proposal-dialog:has(> .dialog-footer:not([hidden])) .work-proposal-body {
   padding-bottom: 16px;
 }
+.work-proposal-dialog .dialog-actions button[hidden] {
+  display: none;
+}
 .work-proposal-dialog .work-proposal-content {
   display: grid;
   min-width: 0;

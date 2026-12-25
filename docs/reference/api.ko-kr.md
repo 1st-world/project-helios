@@ -315,6 +315,8 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 파일 변경이 승인을 기다리면 대화와 작업 이력 API가 반환하는 현재 `approval_run`에 `pending_change_review`가 포함됩니다. 페이지로 나뉜 작업 이력의 해당 항목과 활동 조회의 `run` 객체에도 같은 정보가 포함됩니다. 이 필드는 `approval_revision`, `proposal_revision`, `approval_expires_at`을 담습니다. 편집 메타데이터에는 원래 호출 인자가 포함되지 않습니다. `GET /api/conversations/{conversation_id}/work-runs/{run_id}/change-review`는 두 리비전을 쿼리 매개변수로 받아 정확한 대기 호출, 저장된 검토 자료의 체크섬, 원래 메시지와 Workspace 바인딩을 확인합니다.
 
+Workspace 범위의 편집 검토는 현재 구간의 저장된 목록 지문과 권한을 확인합니다. 권한이 유지되고 지문이 달라졌을 때만 응답에 `workspace_changed: true`를 추가합니다. 필드가 없으면 변경 여부를 확인하지 못했을 수도 있습니다. 검토 조회만으로는 모델을 호출하거나 동작을 승인하지 않습니다. 재검토 요청 시 서버가 다시 검사합니다.
+
 응답에는 `run_id`, 변경안 `revision`, `approval_revision`, `approval_expires_at`, `created_at`, `review_sha256`, `path`, `workspace_name`, `status: "waiting_approval"`, 줄 수와 저장된 변경안과 같은 형식의 `hunks`가 포함됩니다. 생성, 삭제, 이름 변경에는 `operation`과 `byte_count`도 포함됩니다. 생성 및 삭제에는 `has_bom`이, 이름 변경에는 `destination`과 빈 diff가 포함됩니다. 일반 편집 검토는 기존 응답 필드를 유지합니다. HTTP `200`, `404`, `409` 응답에는 `Cache-Control: no-store` 헤더가 붙습니다. 승인 결정과 현재 파일 검증은 쓰기 흐름에서 처리합니다.
 
 변경 묶음의 `pending_change_review`는 `member_count`를 추가로 반환합니다. 검토 응답에는 같은 공통 식별 정보, 승인 정보와 Workspace 필드에 더해 순서대로 정렬된 `operations` 배열을 포함합니다. 각 동작은 경로, 명시적 `operation`(`edit`, `create`, `delete`, `rename`), 줄 수, `hunks`와 동작별 필드를 담습니다. 묶음의 검토 자료는 반환된 `revision`과 `review_sha256`을 공유합니다.

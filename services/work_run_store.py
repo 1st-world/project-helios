@@ -411,8 +411,8 @@ class WorkRunStore:
             ).fetchone()
             error = "Saved model segment input is damaged."
         try:
-            value = json.loads(row[0]) if row else None
-        except (TypeError, ValueError):
+            value = decode_storage_json(row[0]) if row else None
+        except (TypeError, ValueError, RecursionError):
             raise WorkContextUnavailableError(error) from None
         return value if isinstance(value, dict) else None
 

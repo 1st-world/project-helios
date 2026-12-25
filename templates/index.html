@@ -232,6 +232,7 @@
     </div>
     <div id="work-proposal-decisions" class="dialog-footer" hidden>
       <div class="dialog-actions">
+        <button id="reassess-work-edit" class="quiet" type="button" title="Reassess changes" aria-label="Reassess changes" hidden disabled><i data-lucide="list-restart" aria-hidden="true"></i><span class="dialog-action-label">Reassess changes</span><span class="dialog-action-short" aria-hidden="true">Reassess</span></button>
         <div class="dialog-actions-right">
           <button id="deny-work-edit" class="danger-btn" type="button" title="Deny changes" aria-label="Deny changes" disabled><i data-lucide="x" aria-hidden="true"></i><span class="dialog-action-label">Deny changes</span><span class="dialog-action-short" aria-hidden="true">Deny</span></button>
           <button id="approve-work-edit" class="primary-btn" type="button" title="Approve changes" aria-label="Approve changes" disabled><i data-lucide="check" aria-hidden="true"></i><span class="dialog-action-label">Approve changes</span><span class="dialog-action-short" aria-hidden="true">Approve</span></button>
@@ -244,7 +245,7 @@
     <div class="dialog-heading"><div><i data-lucide="history" aria-hidden="true"></i><h2 id="work-write-recovery-title">Write recovery</h2></div><button id="close-work-write-recovery" class="dialog-close" type="button" aria-label="Close" title="Close"><i data-lucide="x" aria-hidden="true"></i></button></div>
     <span id="work-write-recovery-announcement" class="sr-only" role="status"></span>
     <div id="work-write-recovery-body" class="write-recovery-body" role="region" aria-label="Write recovery details" tabindex="0">
-      <p id="work-write-recovery-intro" class="field-hint write-recovery-intro">Review an approved Workspace edit whose write was interrupted or could not be confirmed.</p>
+      <p id="work-write-recovery-intro" class="field-hint write-recovery-intro">Review a Workspace file change that was interrupted or could not be confirmed.</p>
       <dl class="write-recovery-fields">
         <dt>File</dt><dd><code id="work-write-recovery-path"></code></dd>
         <dt>Write result</dt><dd id="work-write-recovery-result" aria-live="polite"></dd>

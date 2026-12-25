@@ -1,10 +1,10 @@
 /* Render saved file changes and review one exact Workspace decision across all its operations. */
 
 import { $, setRefreshBusy, setStatusIcon, setStatusMessage, setText } from './ui.js';
+import { showActionDialog } from './dialogs.js';
 import { formatMessageTimestamp, formatTimestamp } from './timezone.js';
 
 const states = {
-  waiting_approval: ['Awaiting your decision', 'info', 'Approval applies this change directly to the Workspace. Denial skips this change and the remaining actions in this batch. Either decision may lead to additional paid model calls.'],
   ready: ['Target verified', 'success', 'The Workspace file and source reply matched when this review opened.'],
   stale: ['Target changed', 'warning', 'The saved diff is available for reference.'],
   unavailable: ['Target could not be verified', 'warning', 'The saved diff is available for reference.'],
@@ -167,6 +167,22 @@ function renderOperation(item, position, paths) {
   return section;
 }
 
+function reviewStatus(review, group) {
+  if (review.status === 'recorded') {
+    return [recordedDecisions.get(review.decision), 'neutral', review.decision === null
+      ? 'This change was not approved or applied. This saved review is read-only.'
+      : 'This is the original review. Work process shows the recorded outcome.'];
+  }
+  if (review.status !== 'waiting_approval') return Object.hasOwn(states, review.status) ? states[review.status] : states.unavailable;
+  const message = group
+    ? 'Approval applies all verified changes in order. Completed changes remain if work stops. Denial skips the group and the rest of this batch.'
+    : 'Approval applies the verified change directly to the Workspace. Denial skips it and the rest of this batch.';
+  const cost = 'Work may incur additional model charges.';
+  return review.workspace_changed === true
+    ? ['Workspace changed', 'warning', `Reassess to replace the whole proposal. ${message} ${cost}`]
+    : ['Awaiting your decision', 'info', `${message} ${cost}`];
+}
+
 function renderProposal(review, memberCount, paths) {
   const group = memberCount !== undefined;
   if (group && (!Number.isSafeInteger(memberCount) || memberCount < 2 || !Array.isArray(review.operations)
@@ -189,20 +205,13 @@ function renderProposal(review, memberCount, paths) {
   const fields = reviewFields(entries);
 
   const status = node('section', null, 'status-callout');
-  const [label, tone, message] = review.status === 'recorded'
-    ? [recordedDecisions.get(review.decision), 'neutral', review.decision === null
-      ? 'This change was not approved or applied. This saved review is read-only.'
-      : 'This is the original review. Work process shows the recorded outcome.']
-    : Object.hasOwn(states, review.status) ? states[review.status] : states.unavailable;
+  const [label, tone, message] = reviewStatus(review, group);
   status.dataset.tone = tone === 'success' ? 'neutral' : tone;
   const heading = node('h3', label, 'status-callout-title');
-  const icon = review.status === 'waiting_approval' ? 'shield' : tone === 'neutral' ? 'history' : undefined;
+  const icon = review.status === 'waiting_approval' && tone === 'info' ? 'shield' : tone === 'neutral' ? 'history' : undefined;
   setStatusIcon(heading, tone, icon);
   const reason = review.status === 'stale' && Object.hasOwn(staleReasons, review.reason) ? staleReasons[review.reason] : '';
-  const explanation = group
-    ? 'Approval applies all listed changes in order. Completed changes remain if work stops. Denial skips the group and the rest of this batch. Either decision may lead to additional paid model calls.'
-    : reason ? `${reason} ${message}` : message;
-  status.append(heading, node('p', explanation, 'status-callout-message'));
+  status.append(heading, node('p', reason ? `${reason} ${message}` : message, 'status-callout-message'));
 
   return [fields, status, ...items.map((item, index) => {
     const position = group ? { member_index: index + 1, member_count: memberCount } : review.approval_group;
@@ -221,6 +230,7 @@ export function createWorkProposalReview() {
   const reloadLabel = $('#reload-work-proposal-label');
   const title = $('#work-proposal-title');
   const footer = $('#work-proposal-decisions');
+  const reassess = $('#reassess-work-edit');
   const approve = $('#approve-work-edit');
   const deny = $('#deny-work-edit');
   const pathObserver = new ResizeObserver(entries => {
@@ -244,7 +254,8 @@ export function createWorkProposalReview() {
     const close = dialog.querySelector('.dialog-close');
     body.setAttribute('aria-label', label);
     footer.hidden = !pending;
-    approve.disabled = deny.disabled = true;
+    reassess.hidden = true;
+    reassess.disabled = approve.disabled = deny.disabled = true;
     pathObserver.disconnect();
     if (!reloading) {
       feedback.hidden = true;
@@ -290,6 +301,8 @@ export function createWorkProposalReview() {
       target.replaceChildren(...renderProposal(review, reviewRequest.memberCount, paths));
       feedback.hidden = true;
       active.verified = pending;
+      reassess.hidden = !pending || review.workspace_changed !== true;
+      reassess.disabled = reassess.hidden;
       approve.disabled = deny.disabled = !pending;
       if (reloading && [reload, document.body].includes(document.activeElement)) close.focus();
     } catch {
@@ -336,9 +349,24 @@ export function createWorkProposalReview() {
   async function decide(decision) {
     const review = active;
     if (!dialog.open || !review?.verified) return;
+    if (decision === 'reassess' && (reassess.hidden || reassess.disabled)) return;
     review.verified = false;
-    approve.disabled = deny.disabled = true;
+    reassess.disabled = approve.disabled = deny.disabled = true;
     try {
+      if (decision === 'reassess') {
+        const confirmed = await showActionDialog({
+          title: 'Reassess changes?',
+          description: 'Helios will skip all listed changes and the remaining actions in this batch, then ask the model to reconsider. Additional charges may apply. Any new changes will need your approval.',
+          confirmLabel: 'Reassess', signal: review.controller.signal
+        });
+        if (active !== review || !dialog.open) return;
+        if (!confirmed) {
+          review.verified = true;
+          reassess.disabled = approve.disabled = deny.disabled = false;
+          reassess.focus();
+          return;
+        }
+      }
       const accepted = await review.onDecision(decision, () => {
         if (active !== review || !dialog.open) return;
         review.submitted = true;
@@ -368,6 +396,7 @@ export function createWorkProposalReview() {
     if (!active || !dialog.open || reload.disabled) return;
     return load(active, true);
   };
+  reassess.onclick = () => decide('reassess');
   approve.onclick = () => decide('approve');
   deny.onclick = () => decide('deny');
   document.addEventListener('timezone-change', () => {
