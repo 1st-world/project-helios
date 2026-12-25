@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 from pydantic import ValidationError
 
 from services.cache_staging import cache_write_lock, staged_cache_write
-from services.project_access import is_link, signature
+from services.project_access import is_link, normalize_host_path, signature
 from services.storage_diagnostics import ATTACHMENT_RECOVERY_CODES
 from services.storage_recovery import (
     RecoveryError, RecoveryPreviewReport, recovery_copy_name, resolve_recovery_backup, resolve_recovery_output,
@@ -170,7 +170,7 @@ def load_check_result(path: Path, *, scope: CheckScope, strict_io: bool = False)
 def _check_result_signature(path: Path) -> tuple | None:
     """Identify a regular, unlinked result file in its expected location."""
     try:
-        if path.resolve() != path:
+        if normalize_host_path(path.resolve()) != path:
             raise OSError("Saved check result is redirected.")
         info = path.lstat()
     except FileNotFoundError:
@@ -182,7 +182,7 @@ def _check_result_signature(path: Path) -> tuple | None:
 
 def remove_check_result(root: Path, scope: CheckScope, result_id: UUID) -> bool:
     """Remove a reviewed check result, returning false if a different result occupies its slot."""
-    path = result_path(root.absolute(), scope=scope)
+    path = result_path(normalize_host_path(normalize_host_path(root).resolve()), scope=scope)
     if _check_result_signature(path) is None:
         return True
     with cache_write_lock(path.parent):

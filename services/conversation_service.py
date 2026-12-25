@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import RLock
 from uuid import UUID
 
@@ -120,17 +121,23 @@ class ConversationManager:
             )
 
     def _save(self, conversation: Conversation) -> None:
-        """Persist a live conversation using a temporary file and atomic replacement."""
+        """Persist a live conversation using a unique temporary file, fsync, and atomic replacement."""
         self._require_active(conversation)
         target = self._path_for(conversation.id)
-        temporary = target.with_suffix(".tmp")
+        temporary: Path | None = None
         identities = self._message_attachment_ids(conversation)
         try:
-            with temporary.open("w", encoding="utf-8") as output:
-                output.write(json.dumps(
-                    conversation.to_dict(), ensure_ascii=False, indent=2
-                ))
+            serialized = json.dumps(
+                conversation.to_dict(), ensure_ascii=False, indent=2
+            ).encode("utf-8")
+            with NamedTemporaryFile(
+                mode="wb", dir=target.parent,
+                prefix=f".{target.stem}-", suffix=".tmp", delete=False,
+            ) as output:
+                temporary = Path(output.name)
+                output.write(serialized)
                 output.flush()
+                os.fsync(output.fileno())
                 try:
                     staged = signature(os.fstat(output.fileno()))
                 except OSError:
@@ -138,6 +145,7 @@ class ConversationManager:
             # Request leases protect new copies until this committed index is published.
             with self._reference_lock:
                 temporary.replace(target)
+                temporary = None
                 published = self._file_revision(target)
                 # Rename can change ctime. The identity, size, and mtime must still match.
                 if staged is not None and published is not None and staged[:4] == published[:4]:
@@ -146,14 +154,15 @@ class ConversationManager:
                     self._file_revisions.pop(conversation.id, None)
                 released = self._index_attachments(conversation.id, identities)
         except Exception:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                logger.warning(
-                    "Could not remove temporary conversation file: %s",
-                    temporary.name,
-                    exc_info=True,
-                )
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning(
+                        "Could not remove temporary conversation file: %s",
+                        temporary.name,
+                        exc_info=True,
+                    )
             raise
         self._notify_attachments(released)
 

@@ -95,7 +95,16 @@ def _attachment_payload(name: str) -> bool:
 def _conversation_file(name: str) -> bool:
     """Match transcripts, including damaged JSON, and recognized in-flight writes."""
     stem, suffix = os.path.splitext(name)
-    return suffix == ".json" or (suffix == ".tmp" and is_upload_id(stem))
+    if suffix != ".tmp":
+        return suffix == ".json"
+    if is_upload_id(stem):
+        return True
+    # Unique writes use .<conversation UUID>-<temporary file token>.tmp.
+    prefix, _, token = stem.rpartition("-")
+    return (
+        prefix.startswith(".") and is_upload_id(prefix[1:])
+        and re.fullmatch(r"[a-z0-9_]{8}", token) is not None
+    )
 
 
 def _recovery_record(name: str) -> bool:

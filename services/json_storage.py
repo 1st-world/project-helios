@@ -179,31 +179,28 @@ class JsonDocumentStore:
             yield self.retained_backup_names()
 
     @contextmanager
-    def _exclusive(self, *, ordinary_lock: bool = False):
+    def _exclusive(self, *, ordinary_lock: bool = True):
         """Coordinate cooperating writers without blocking the local API event loop."""
         handle = None
         locked = False
         try:
             lock_path = self.path.with_name(self.path.name + ".lock")
-            flags = os.O_RDWR | os.O_CREAT
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
             if ordinary_lock:
                 try:
-                    self._validate_lock_entry(lock_path.lstat())
+                    self._validate_ordinary_file(lock_path.lstat(), "The registry lock is unsafe.")
                 except FileNotFoundError:
                     pass
                 flags |= getattr(os, "O_NOFOLLOW", 0)
             descriptor = os.open(lock_path, flags, 0o600)
-            handle = os.fdopen(descriptor, "r+b")
+            handle = os.fdopen(descriptor, "r+b", buffering=0)
             if ordinary_lock:
                 info = lock_path.lstat()
                 opened = os.fstat(handle.fileno())
-                self._validate_lock_entry(info)
-                self._validate_lock_entry(opened)
+                self._validate_ordinary_file(info, "The registry lock is unsafe.")
+                self._validate_ordinary_file(opened, "The registry lock is unsafe.")
                 if (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
                     raise OSError("The registry lock changed before it could be opened.")
-            if os.fstat(handle.fileno()).st_size == 0:
-                handle.write(b"0")
-                handle.flush()
             handle.seek(0)
             try:
                 if os.name == "nt":
@@ -232,22 +229,35 @@ class JsonDocumentStore:
                     pass
 
     @staticmethod
-    def _validate_lock_entry(info: os.stat_result) -> None:
-        """Reject redirected, linked, and non-regular registry lock entries."""
+    def _validate_ordinary_file(info: os.stat_result, message: str) -> None:
+        """Reject redirected, linked, and non-regular storage files."""
         if is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise OSError("The registry lock is unsafe.")
+            raise OSError(message)
 
     def _preserve_original(self, backup: Path) -> None:
         """Create a private original once, or verify an earlier migration attempt's copy."""
         created = False
         try:
             try:
-                descriptor = os.open(
-                    backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                create_flags = (
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                    | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
                 )
+                descriptor = os.open(backup, create_flags, 0o600)
                 created = True
             except FileExistsError:
-                with backup.open("rb") as source:
+                info = backup.lstat()
+                self._validate_ordinary_file(info, "The original backup is unsafe.")
+                read_flags = (
+                    os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                )
+                existing_fd = os.open(backup, read_flags)
+                with os.fdopen(existing_fd, "rb") as source:
+                    opened = os.fstat(source.fileno())
+                    self._validate_ordinary_file(opened, "The original backup is unsafe.")
+                    if (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
+                        raise OSError("The original backup changed before it could be verified.")
                     existing = source.read(len(self.original) + 1)
                 if existing != self.original:
                     raise JsonStorageError("The original backup could not be verified. Keep the saved file and repair the backup before retrying.", reason="backup_failed")
