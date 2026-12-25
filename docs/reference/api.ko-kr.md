@@ -189,11 +189,11 @@ Workspace 참조는 `{"source":"workspace","path":"notes.txt"}`이며 검사 시
 
 ## Work tools 및 실행 API
 
-[Workspace API](#workspace-api)로 폴더를 선택한 뒤 `POST /api/chat`에 현재 Workspace 범위와 `work_tools: ["explore_project"]`를 보내 Work tools를 활성화합니다.
+[Workspace API](#workspace-api)로 폴더를 선택한 뒤 `POST /api/chat`에 현재 Workspace 범위와 함께 읽기 전용은 `work_tools: ["explore_project"]`, 조회와 승인 기반 변경은 `work_tools: ["edit_project_files"]`를 보냅니다.
 
 ### 대화별 도구 선택
 
-Workspace와 대화 상세 응답은 `work_tools` (`enabled` 배열과 독립 `revision`)와 `effective_work_tools` (`id`, `scope`, `required_by` 목록)를 반환하며, 새 초안과 이전 대화는 빈 배열로 시작합니다. `PUT /api/work-tools/selection` (`workspace_revision`, `workspace_session_id`, `enabled`, `expected_revision`, 저장 대화의 `conversation_id`, 응답에 `effective`를 포함하는 선택적 `include_effective: true`)으로 저장합니다. 현재 `explore_project`만 지원하며(가용 Workspace 필요) 저장해도 대화 `version`이나 정렬 시각은 바뀌지 않고 폴더나 **Automatic reading** 옵션을 바꾸면 저장된 선택이 초기화됩니다.
+Workspace와 대화 상세 응답은 `work_tools` (`enabled` 배열과 독립 `revision`)와 `effective_work_tools` (`id`, `scope`, `required_by` 목록)를 반환하며, 새 초안과 이전 대화는 빈 배열로 시작합니다. `PUT /api/work-tools/selection` (`workspace_revision`, `workspace_session_id`, `enabled`, `expected_revision`, 저장 대화의 `conversation_id`, 응답에 `effective`를 포함하는 선택적 `include_effective: true`)으로 저장합니다. 두 도구 모두 사용 가능한 Workspace가 필요합니다. 편집을 꺼도 탐색을 유지하려면 두 ID를 함께 저장합니다. 저장해도 대화 `version`이나 정렬 시각은 바뀌지 않고 폴더나 **Automatic reading** 옵션을 바꾸면 저장된 선택이 초기화됩니다.
 
 `POST /api/chat`에서는 `work_tools`와 `expected_work_tools_revision`을 함께 보냅니다(기대 리비전 생략 시 해당 요청에만 적용, 레거시 `explore_project` 불리언도 일치하면 허용). 오래된 선택은 HTTP `409` (`work_tools_changed`)와 현재 `detail.work_tools`, `detail.effective_work_tools`를 반환하며 해석할 수 없는 선택은 HTTP `422` (`invalid_work_tools`)를 반환합니다. 순서는 무관하고 중복 ID는 거절하며 사용할 수 없게 된 저장 선택은 빈 `effective_work_tools` 배열로 반환합니다. 수락된 실행의 `start` 이벤트에는 `work_tool_scope`가 포함됩니다.
 
@@ -235,15 +235,15 @@ SSE의 `start`와 `done`은 `run_id`, `work_progress`는 단계와 도구 호출
 미완료 작업을 검증할 수 없으면 대화 응답은 원문을 제공하고 `work_context_unavailable: true`를 반환하며 `paused_run`과 `approval_run`은 비웁니다. 종료 상태로 기록되어 있어도 비공개 재개 입력이 남아 있으면 같은 제한을 적용합니다. 저장된 작업을 복구하기 전에는 분기 변경과 작업 재개 요청에 HTTP `409` (`work_context_unavailable`)를 반환합니다.
 
 - **권한과 범위별 근거 검사**: 일시 중지는 권한과 명시적 Workspace 파일을 먼저 확인하고(실패 시 `authority_changed`), 재개 전에는 폴더 식별자와 제외 규칙을 제한된 메타데이터 목록과 별도로 검증하며 명시적 Workspace 파일과 업로드를 SHA-256으로 확인하고 기존 조회 범위 안에서 관찰 결과를 재검사합니다(범위 기록이 없는 구 체크포인트는 전체 목록 일치 필요). 체크포인트가 있는 Explore는 실행 중 매 모델 호출 전과 최종 답변 채택 전에도 다시 검사합니다.
-- **Workspace 변경 대응**: `POST /api/chat`으로 Explore를 요청할 때 `workspace_change_policy`를 지정할 수 있습니다. `refresh_evidence`(기본값)는 읽기를 자동 승인하면 오래된 근거를 갱신합니다. `pause_for_review`는 일시 중지합니다. 두 방식 모두 승인한 변경을 시작할 수 없으면 일시 중지합니다. `refresh_and_replan`은 미실행을 확인한 변경의 자동 재계획도 허용하며 내부 파일 변경 기능이 필요합니다(미지원 시 HTTP `422`). 승인이 필요한 읽기는 자동으로 반복하지 않습니다. 실행 메타데이터에 선택한 정책을 포함합니다.
-- **갱신 정책**: `POST /api/chat`으로 Explore를 요청할 때 `exploration_limits.automatic_refresh_limit`을 양의 정수로 지정할 수 있습니다. 실행 메타데이터의 `goals.automatic_refresh_limit`(기본값 `1`)과 `automatic_refresh_count`는 한도와 사용 횟수입니다. 확정한 자동 갱신만 집계합니다. 재개, 명시적 재검토, 모델 인계는 횟수를 차감하거나 초기화하지 않습니다.
+- **Workspace 변경 대응**: `POST /api/chat`으로 Workspace 도구를 요청할 때 `workspace_change_policy`를 지정할 수 있습니다. `refresh_evidence`(기본값)는 읽기를 자동 승인하면 오래된 근거를 갱신합니다. `pause_for_review`는 일시 중지합니다. 두 방식 모두 승인한 변경을 시작할 수 없으면 일시 중지합니다. `refresh_and_replan`은 미실행을 확인한 변경의 자동 재계획도 허용하며 `edit_project_files`가 필요합니다(미지원 시 HTTP `422`). 승인이 필요한 읽기는 자동으로 반복하지 않습니다. 실행 메타데이터에 선택한 정책을 포함합니다.
+- **갱신 정책**: `POST /api/chat`으로 Workspace 도구를 요청할 때 `exploration_limits.automatic_refresh_limit`을 양의 정수로 지정할 수 있습니다. 실행 메타데이터의 `goals.automatic_refresh_limit`(기본값 `1`)과 `automatic_refresh_count`는 한도와 사용 횟수입니다. 확정한 자동 갱신만 집계합니다. 재개, 명시적 재검토, 모델 인계는 횟수를 차감하거나 초기화하지 않습니다.
 - **입력 갱신**: 새 `refresh` 구간에서 현재 개요와 자동 읽기가 허용된 기존 조회 범위의 첫 페이지를 준비합니다. 교체한 구간의 출력, 추론, 결과, 커서는 제외합니다. 미리 보기와 재개 `start`에는 `workspace_refreshed: true`, 실행 중 `work_progress`에는 `phase: "workspace_refreshed"`와 갱신된 `automatic_refresh_count`를 보냅니다.
 - **갱신 체크포인트**: 검토가 필요하면 `run.pause_reason`을 `workspace_changed`로, 다음 자동 갱신이 한도를 초과하면 `refresh_limit`으로 지정해 안전한 지점에서 `paused` 이벤트를 보냅니다. 파일이 원래 상태로 돌아와도 미리 보기, 재개, 모델 인계 시 입력을 새로 구성합니다. 이전 최종 답변 후보는 채택하지 않습니다.
 - **근거 충돌과 권한 오류**: 접근 불가 누락(`inaccessible_entry`, `inaccessible_file`) 등으로 검증을 마칠 수 없거나 저장 입력을 사용할 수 없으면(`evidence_issue: "saved_input_unavailable"`) 체크포인트를 보존한 채 HTTP `409` (`resume_evidence_changed`)를 반환합니다. 갱신 입력이 차단 예산을 넘으면 `detail.assessment`와 함께 HTTP `413` (`resume_refresh_input_blocked`)을 반환하며 체크포인트를 유지합니다. 제외 규칙 변경 등 검증된 권한 불일치는 HTTP `409` (`resume_context_changed`)를 반환하고 일시 중지 실행을 종료합니다.
 
 ### 읽기 승인
 
-`POST /api/chat`은 `explore_project`를 선택한 요청에 `project_read_approval: "ask"`를 받습니다. 이 정책은 새 실행에 적용됩니다. 기본값 `"automatic"`은 허용된 읽기를 즉시 실행합니다. Workspace 체크포인트를 검증할 수 없으면 스트리밍 전에 HTTP `409` (`approval_unavailable`)를 반환하며, 스트리밍으로 준비 상황을 보내는 중에는 SSE 오류를 보냅니다.
+`POST /api/chat`은 두 Workspace 도구 중 하나 이상을 선택한 요청에 `project_read_approval: "ask"`를 받습니다. 이 정책은 새 실행에 적용됩니다. 기본값 `"automatic"`은 허용된 읽기를 즉시 실행합니다. Workspace 체크포인트를 검증할 수 없으면 스트리밍 전에 HTTP `409` (`approval_unavailable`)를 반환하며, 스트리밍으로 준비 상황을 보내는 중에는 SSE 오류를 보냅니다.
 
 승인이 필요한 읽기에 도달하면 Workspace 점유를 해제하고 로컬 도구 세션을 닫은 뒤 SSE를 `approval_required`로 종료합니다. 이 이벤트에는 `run_id`, `segment_id`, 대화 및 실행 이력 API의 `approval_run`과 같은 실행 데이터가 포함됩니다. 실행 데이터에는 대기 중인 승인 리비전, `approval_expires_at`, 등록된 함수 이름과 인자를 담은 `action`이 들어 있습니다.
 
@@ -287,7 +287,7 @@ SSE의 `start`와 `done`은 `run_id`, `work_progress`는 단계와 도구 호출
 
 검토 자료를 보존한 파일 변경 단계는 `edit_review_available: true`를 반환합니다. 해당 단계의 근거 조회 응답은 저장된 경로, 시각, 결정, 리비전, 줄 수와 diff를 담은 `edit_review`를 포함합니다. 추가 동작에는 [승인 대기 중인 검토](#승인-대기-중인-파일-변경-검토)와 같은 동작별 필드를 포함합니다. 검토 자료는 결정한 정확한 호출에 연결되며 현재 파일이나 등록된 도구 정의가 바뀌어도 조회할 수 있습니다. 범위 기반 권한의 과거 검토는 저장된 권한, 원래 요청과 체크섬을 기록한 검토 자료를 검증합니다. 실행을 이어갈 때는 실행 가능한 도구 계약도 검증합니다. 근거 조회 응답에는 `Cache-Control: no-store`를 적용합니다.
 
-내부에서 준비한 변경 묶음은 개별 활동 단계와 저장된 `edit_review`에 `approval_group`을 제공합니다. 이 객체는 `approval_revision`, 1부터 시작하는 `member_index`, `member_count`, `decision`(`approve`, `deny`, `reassess`, 미결정 시 `null`)을 포함합니다. 결정 없이 종료되어도 `decision`은 `null`입니다. 활동 조회는 해당 동작에 실행권이 부여되었는지 나타내는 `started`도 포함합니다. 실제 쓰기 결과는 확인할 수 있는 경우 별도의 `write_result`에 기록합니다. 각 동작은 고유한 `call_id`를 유지하며 하나의 변경안 리비전과 검토 체크섬을 공유합니다. 변경 묶음을 일부 적용한 뒤 사용자가 일시 중지하면 같은 응답의 남은 호출은 도구 오류 및 활동 결과에 `skipped_after_group_pause`를 기록합니다.
+변경 묶음은 개별 활동 단계와 저장된 `edit_review`에 `approval_group`을 제공합니다. 이 객체는 `approval_revision`, 1부터 시작하는 `member_index`, `member_count`, `decision`(`approve`, `deny`, `reassess`, 미결정 시 `null`)을 포함합니다. 결정 없이 종료되어도 `decision`은 `null`입니다. 활동 조회는 해당 동작에 실행권이 부여되었는지 나타내는 `started`도 포함합니다. 실제 쓰기 결과는 확인할 수 있는 경우 별도의 `write_result`에 기록합니다. 각 동작은 고유한 `call_id`를 유지하며 하나의 변경안 리비전과 검토 체크섬을 공유합니다. 변경 묶음을 일부 적용한 뒤 사용자가 일시 중지하면 같은 응답의 남은 호출은 도구 오류 및 활동 결과에 `skipped_after_group_pause`를 기록합니다.
 
 ### Explore project 도구
 
@@ -305,7 +305,9 @@ Explore 턴에는 `helios_project_list_files`, `helios_project_search_filename`,
 
 ### 승인 대기 중인 파일 변경 검토
 
-내부 `edit_project_files` 권한은 실행의 Workspace 범위에서 Explore를 포함하며 개별 편집, 생성, 삭제, 이름 변경을 지원합니다. 기존 범위 기반 편집 전용 실행은 저장된 함수를 유지합니다. `edit_project_file` 권한은 고정된 단일 대상을 사용합니다. 두 권한은 내부 검증용이며 공개 `/api/chat`과 Work tools 선택 엔드포인트는 프로젝트 작업의 도구로 Explore를 받습니다.
+`edit_project_files`는 실행의 Workspace 범위에서 Explore를 포함하며 편집, 생성, 삭제, 이름 변경을 지원합니다. 기존 범위 기반 편집 전용 실행은 저장된 함수를 유지합니다. 단일 대상을 고정하는 `edit_project_file` 권한은 내부 검증용입니다.
+
+도구 선택과 채팅 시 Windows의 로컬 고정 NTFS 볼륨인지 확인합니다(사용 불가 시 HTTP `409`, `project_write_platform_unsupported`). 채팅 시에는 Workspace 체크포인트도 검증할 수 있어야 합니다(`edit_approval_unavailable`). 개별 경로는 실행 중 검증합니다.
 
 파일 읽기에 성공하면 같은 구간의 모델 재생 입력에 `edit_base_ref`를 포함할 수 있습니다. 읽기 결과에 UTF-8 BOM이 포함되면 `edit_content_start: 3`으로 편집 가능한 첫 바이트를 표시합니다. 범위 기반 권한에서 읽은 내용으로 편집 기준을 만들 수 없으면 `edit_base_error.code`에 사유를 표시합니다. 확인된 비텍스트 형식의 경우 `project_edit_unsupported_format`을 반환합니다. 이러한 필드는 같은 구간의 모델 재생 입력에만 포함하며 저장된 읽기 결과는 변경하지 않습니다.
 

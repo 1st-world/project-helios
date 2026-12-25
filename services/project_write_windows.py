@@ -312,6 +312,13 @@ class _WindowsFiles:
         ))  # FileRenameInformation with a relative leaf and optional RootDirectory.
 
 
+def require_edit_volume(root: Path) -> None:
+    """Check the Workspace volume without creating files or requesting write access."""
+    api = _WindowsFiles()
+    with api.directory(root) as directory:
+        api.require_ntfs(root.anchor, directory)
+
+
 def _verify_open_file(file, path, expected, digest):
     """Verify the exact directory entry, locked file identity, and bounded bytes before use."""
     original = os.fstat(file.fileno())

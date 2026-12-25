@@ -83,9 +83,11 @@ https://your-resource.services.ai.azure.com/api/projects/your-project
 
 파일 선택에는 네이티브 선택 창이 필요하며, **Workspace**는 경로 직접 입력도 지원합니다. 자세한 내용은 [지원하는 첨부 형식과 로컬 파일 제한](docs/reference/usage.ko-kr.md#지원하는-첨부-형식)을 참고합니다.
 
-### Explore project와 진행 제어
+### Workspace 도구와 진행 제어
 
 Workspace를 연결한 뒤 **Tools → Explore project**를 켜고 질문을 보냅니다. 선택은 해당 대화에 저장되며 모델은 필요할 때 읽기 전용 도구를 사용할 수 있습니다. **Work process**에서 진행 상황과 저장된 결과를 확인합니다.
+
+Windows의 로컬 고정 NTFS 드라이브에서는 **Tools → Edit files**를 켜면 모델이 프로젝트를 탐색하고 UTF-8 텍스트 파일의 변경을 제안할 수 있습니다. 승인하면 Workspace에 바로 반영되므로 경로와 변경 내용을 먼저 확인합니다.
 
 | 동작 | 의미 |
 | --- | --- |

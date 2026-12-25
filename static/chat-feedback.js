@@ -70,7 +70,7 @@ function recoveryActions(code) {
   if (code === 'provider_content_filtered') return ['question', 'usage', 'connections'];
   if (['provider_response_incomplete', 'provider_response_empty'].includes(code)) return ['question', 'usage'];
   if (code === 'context_preflight_blocked') return ['question', 'limits'];
-  if (code === 'approval_unavailable') return ['workspace'];
+  if (['approval_unavailable', 'edit_approval_unavailable', 'project_write_platform_unsupported'].includes(code)) return ['workspace'];
   if (code.startsWith('attachment_')) return ['attachments', 'connections'];
   if (code === 'context_recovery_unavailable') return ['question', 'usage'];
   return [];
@@ -101,6 +101,8 @@ export function describeRequestError(payload, fallback = 'Request failed.', stat
     : code === 'work_context_unavailable' ? 'Saved work unavailable'
     : code === 'work_run_paused' ? 'Conversation paused'
     : code === 'work_run_waiting_approval' ? 'Conversation waiting for approval'
+    : code === 'project_write_platform_unsupported' ? 'Edit files unavailable'
+    : code === 'edit_approval_unavailable' ? 'File change approval unavailable'
     : code === 'approval_unavailable' ? 'Read approval unavailable'
     : code === 'approval_not_stale' ? 'No Workspace change detected'
     : code === 'approval_conflict' ? 'Pending approval changed'

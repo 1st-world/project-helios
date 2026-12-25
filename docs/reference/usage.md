@@ -160,14 +160,16 @@ Adjust these defaults under **Settings → Context & attachments → Attachment 
 
 ## Work tools
 
-### Explore project
+### Explore project and Edit files
 
 Connect a Workspace and enable **Tools → Explore project** to allow read-only exploration for that conversation. The switch stays active across replies and restarts until you turn it off, change or disconnect the Workspace folder, or change **Automatic reading** options (new chats start with **Tools** off). Regeneration and post-edit replies use the active selection.
+
+Enable **Tools → Edit files** to let the model select UTF-8 text files to edit, create, delete, or rename within existing folders on a fixed local NTFS drive on Windows. The same conversation and reset rules apply. **Explore project** stays on while editing is enabled and returns to your previous choice when you turn editing off. Review each change or group before approving it. Approval writes directly to the Workspace.
 
 - **Asking efficiently**: Include the Workspace-relative path when reading a specific file, or give a filename (or partial terms, such as `script` or `scrp` under `static/`) to search allowed folders. Subsequent turns can cite saved observations, or re-enable **Explore project** (or attach the file) to read current contents.
 - **Tools → Settings**: **Apply** sets defaults for new runs across chats until you reload the page. Resumed runs keep their original settings. All fields in **Run limits & targets** are optional. The model call limit includes the final answer call. Helios checks active time and cost targets between steps. Memory summaries have separate limits and accounting.
 - **Read approval**: **Automatic** is the default. With **Ask before each read**, the run waits at each eligible folder listing, search, or file read. Review the action and its scope next to **Work process**. **Approve read** authorizes that action once. **Deny read** skips it and the remaining actions in the same model response, then continues if the earlier evidence is still valid. **Discard run** ends the attempt. The pending decision survives reloads and the composer stays locked until the wait ends. If the target changes before dispatch, review the updated decision before approving again. The waiting time is excluded from active time.
-- **On Workspace changes**: When earlier results become outdated, **Refresh evidence** (the default) rechecks affected sources and continues. **Pause for review** waits for you to resume. **Ask before each read** requires this pause. Resume then refreshes only the overview and each new read requires approval.
+- **On Workspace changes**: When earlier results become outdated, **Refresh evidence** (the default) rechecks affected sources and continues. **Pause for review** waits for you to resume. **Ask before each read** requires this pause. Resume then refreshes only the overview and each new read requires approval. With **Edit files**, a conflict that prevents an approved change from starting also pauses work. Choose **Refresh and replan** to let the model reconsider verified unexecuted changes within the same refresh limit. New proposals require fresh approval.
 - **Automatic refresh limit**: Set a positive whole number of automatic refreshes per run (default 1). If another refresh is needed after the limit, work pauses and **Work process** shows the count and limit. **Resume** refreshes once without using or resetting the automatic allowance. Automatic refreshes and manual resumes can both lead to additional paid model calls.
 - **Stop**: Ends further work while keeping incurred usage and saved records.
 

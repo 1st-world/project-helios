@@ -11,7 +11,7 @@ const fields = [
   ['work-tools-cost-target', 'cost_goal_usd']
 ];
 
-export function createWorkToolSettings({ getWorkspace, isGenerating }) {
+export function createWorkToolSettings({ getWorkspace, isGenerating, editsEnabled = () => false }) {
   const dialog = $('#work-tools-settings-dialog');
   const form = $('#work-tools-settings-form');
   const approval = $('#work-tools-read-approval');
@@ -26,12 +26,16 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
   let automaticLimit = 1;
   let opener = null;
 
+  function effectivePolicy(value) {
+    return value === 'refresh_and_replan' && !editsEnabled() ? 'refresh_evidence' : value;
+  }
+
   function refreshEnabled() {
-    return approval.value !== 'ask' && draftPolicy === 'refresh_evidence';
+    return approval.value !== 'ask' && draftPolicy !== 'pause_for_review';
   }
 
   function hasChanges() {
-    if (approval.value !== readApproval || (approval.value !== 'ask' && draftPolicy !== changePolicy)) return true;
+    if (approval.value !== readApproval || (approval.value !== 'ask' && effectivePolicy(draftPolicy) !== effectivePolicy(changePolicy))) return true;
     if (refreshEnabled() && (refreshLimit.validity.badInput || refreshLimit.valueAsNumber !== automaticLimit)) return true;
     return fields.some(([id, key]) => {
       const input = $(`#${id}`);
@@ -44,28 +48,37 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
     $('#apply-work-tools-settings').disabled = isGenerating() || !hasChanges();
   }
 
+  function policyHint(ask, value) {
+    if (ask) return 'Work pauses when results become outdated. Reading again requires your approval.';
+    if (value === 'pause_for_review') return 'Pause when results become outdated. Resume to refresh and continue.';
+    if (value === 'refresh_and_replan') {
+      return 'Recheck results and replan changes blocked by conflicts. New proposals require approval. Additional model calls may incur charges.';
+    }
+    return editsEnabled()
+      ? 'Recheck outdated results. Conflicting file changes pause work. Additional model calls may incur charges.'
+      : 'Recheck outdated results and continue. Additional model calls may incur charges.';
+  }
+
   function updateState() {
     const busy = isGenerating();
+    const visiblePolicy = effectivePolicy(draftPolicy);
     for (const [id] of fields) $(`#${id}`).disabled = busy;
     approval.disabled = busy;
     const ask = approval.value === 'ask';
-    policy.value = ask ? 'pause_for_review' : draftPolicy;
+    $('#work-tools-replan').hidden = !editsEnabled();
+    policy.value = ask ? 'pause_for_review' : visiblePolicy;
     policy.disabled = busy || ask;
     const showRefreshLimit = refreshEnabled();
     refreshLimit.disabled = busy || !showRefreshLimit;
     const refreshRow = refreshLimit.closest('.work-tools-setting');
     if (refreshRow) refreshRow.hidden = !showRefreshLimit;
-    setText($('#work-tools-change-policy-hint'), ask
-      ? 'Work pauses when results become outdated. Reading again requires your approval.'
-      : showRefreshLimit
-        ? 'Recheck affected results and continue. Additional model calls may incur charges.'
-        : 'Pause when results become outdated. Resume to refresh and continue.');
+    setText($('#work-tools-change-policy-hint'), policyHint(ask, visiblePolicy));
     validation.refresh();
     updateApplyButton();
     const status = $('#work-tools-settings-status');
     const message = busy ? 'Settings are read-only while a response is being generated.' : '';
     setStatusMessage(status, message, 'info');
-    $('#work-tools-workspace').textContent = getWorkspace().root || 'No Workspace connected. Choose one from the sidebar to use Explore project.';
+    $('#work-tools-workspace').textContent = getWorkspace().root || 'No Workspace connected. Choose one from the sidebar to use project tools.';
   }
 
   function restoreDraft() {
@@ -134,7 +147,9 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
     applied = Object.fromEntries(fields.map(([id, key]) => [key, $(`#${id}`).valueAsNumber])
       .filter(([, value]) => Number.isFinite(value)));
     readApproval = approval.value;
-    if (readApproval !== 'ask') changePolicy = draftPolicy;
+    if (readApproval !== 'ask' && effectivePolicy(draftPolicy) !== effectivePolicy(changePolicy)) {
+      changePolicy = effectivePolicy(draftPolicy);
+    }
     if (refreshEnabled()) automaticLimit = refreshLimit.valueAsNumber;
     dialog.close();
     toast('Work tools settings applied.', 'success');
@@ -150,12 +165,12 @@ export function createWorkToolSettings({ getWorkspace, isGenerating }) {
   restoreDraft();
 
   function workspaceChangePolicy() {
-    return readApproval === 'ask' ? 'pause_for_review' : changePolicy;
+    return readApproval === 'ask' ? 'pause_for_review' : effectivePolicy(changePolicy);
   }
 
   function limits() {
     const goals = { ...applied };
-    if (workspaceChangePolicy() === 'refresh_evidence' && automaticLimit !== 1) goals.automatic_refresh_limit = automaticLimit;
+    if (workspaceChangePolicy() !== 'pause_for_review' && automaticLimit !== 1) goals.automatic_refresh_limit = automaticLimit;
     return goals;
   }
 

@@ -111,6 +111,7 @@ from services.project_retention import (
 )
 from services.project_access import ProjectReadError
 from services.project_change_set import ProjectChangeSet, project_review_fields, verify_project_change_set
+from services.project_write_windows import require_edit_volume
 from services.project_edit_tool import EDIT_PROJECT_FILES, pinned_edit_target, workspace_edit_granted
 from services.project_exploration import (
     RESUMED_INSTRUCTIONS, ExplorationError,
@@ -661,17 +662,18 @@ class ChatRequest(ContextRequestOptions):
             and self.explore_project != (EXPLORE_PROJECT in self.work_tools)
         ):
             raise ValueError("The Work tools choice disagrees with explore_project.")
-        if EXPLORE_PROJECT in self.requested_work_tools and (
+        uses_project = any(tool in (EXPLORE_PROJECT, EDIT_PROJECT_FILES) for tool in self.requested_work_tools)
+        if uses_project and (
             self.workspace_revision is None or self.workspace_session_id is None
             or self.recovery_id is not None
         ):
-            raise ValueError("Project exploration requires the current Workspace revision and session, and cannot reuse a recovery receipt.")
-        if self.exploration_limits is not None and EXPLORE_PROJECT not in self.requested_work_tools:
-            raise ValueError("Exploration limits require explicit project exploration.")
-        if self.project_read_approval == "ask" and EXPLORE_PROJECT not in self.requested_work_tools:
-            raise ValueError("Read approval requires explicit project exploration.")
-        if "workspace_change_policy" in self.model_fields_set and EXPLORE_PROJECT not in self.requested_work_tools:
-            raise ValueError("Workspace change handling requires project exploration.")
+            raise ValueError("Project tools require the current Workspace revision and session and cannot reuse a recovery receipt.")
+        if self.exploration_limits is not None and not uses_project:
+            raise ValueError("Exploration limits require a project tool.")
+        if self.project_read_approval == "ask" and not uses_project:
+            raise ValueError("Read approval requires a project tool.")
+        if "workspace_change_policy" in self.model_fields_set and not uses_project:
+            raise ValueError("Workspace change handling requires a project tool.")
         if self.expected_work_tools_revision is not None and (
             self.workspace_revision is None or self.workspace_session_id is None
             or self.recovery_id is not None
@@ -3180,6 +3182,17 @@ def work_tools_conflict(selection: WorkToolsSelection) -> HTTPException:
     })
 
 
+async def check_edit_volume(root: Path) -> None:
+    """Reject unsupported edit locations before saving a selection or starting paid work."""
+    try:
+        await run_local(require_edit_volume, root)
+    except (OSError, ProjectProposalError) as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": "project_write_platform_unsupported",
+            "message": "Edit files requires an accessible folder on a fixed local NTFS drive on Windows. Choose another Workspace or use Explore project alone.",
+        }) from exc
+
+
 @router.put("/api/work-tools/selection")
 async def update_work_tools_selection(payload: WorkToolsSelectionRequest):
     """Save a scoped choice without beginning any model or tool calls."""
@@ -3192,6 +3205,13 @@ async def update_work_tools_selection(payload: WorkToolsSelectionRequest):
     active_tools = resolve_requested_work_tools(payload.enabled)
     if active_tools.uses_workspace:
         require_selected_workspace(workspace)
+    if EDIT_PROJECT_FILES in active_tools.requested:
+        await check_edit_volume(workspace.root)
+        workspace = resolve_workspace(payload.conversation_id, payload.workspace_session_id)
+        require_workspace_revision(payload.workspace_revision, payload.workspace_session_id, workspace)
+        current = workspaces.work_tools(workspace)
+        if current.revision != payload.expected_revision:
+            raise work_tools_conflict(current)
     selection = current.with_enabled(payload.enabled)
     try:
         if not workspaces.set_work_tools(workspace, selection):
@@ -5209,6 +5229,9 @@ async def prepare_chat(
         + [source.path for source in payload.attachment_sources or [] if source.source == "workspace"]
     )
     if active_tools.uses_workspace:
+        editing = EDIT_PROJECT_FILES in active_tools.requested
+        if editing:
+            await check_edit_volume(request_workspace.root)
         try:
             await run_local(validate_project_policy, request_workspace, project_protected_paths())
         except ProjectReadError as exc:
@@ -5228,6 +5251,11 @@ async def prepare_chat(
         except ContextChangedError:
             resume_workspace = None
             logger.info("Pause is unavailable because the Workspace checkpoint could not be verified.")
+        if editing and resume_workspace is None:
+            raise HTTPException(status_code=409, detail={
+                "code": "edit_approval_unavailable",
+                "message": "Helios could not verify the Workspace for file changes. Check the folder or turn off Edit files.",
+            })
         if payload.project_read_approval == "ask" and resume_workspace is None:
             raise HTTPException(status_code=409, detail={
                 "code": "approval_unavailable",

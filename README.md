@@ -83,9 +83,11 @@ Use **Attach → Add files** to select files, then choose **Attach files** to ch
 
 File selection requires the native picker, while **Workspace** also accepts a manually entered path. See [supported attachment formats and local file limits](docs/reference/usage.md#supported-attachment-formats) for details.
 
-### Explore project and progress controls
+### Workspace tools and progress controls
 
 Connect a Workspace, enable **Tools → Explore project**, and send your question. The selection is saved for this conversation, and the model can use read-only tools when needed. Open **Work process** to inspect progress and saved results.
+
+On a fixed local NTFS drive on Windows, **Tools → Edit files** includes exploration and lets the model propose changes to UTF-8 text files. Review the paths and changes before approving. Approval writes directly to the Workspace.
 
 | Action | Behavior |
 | --- | --- |

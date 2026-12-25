@@ -65,7 +65,6 @@ export function createWorkRuns({
   onAction = () => {}, renderContent = render => render(), onPausedChange = () => {},
   onApprovalChange = () => {}, onSelectionChange = () => {}
 }) {
-  const choice = $('#explore-project');
   const tools = $('#work-tools');
   const switches = new Map([...tools.querySelectorAll('input[data-work-tool]')].map(input => {
     const description = document.getElementById(input.getAttribute('aria-describedby'));
@@ -175,11 +174,11 @@ export function createWorkRuns({
       if (!await pendingChoice.task) throw new Error('Could not confirm the Work tools selection. Review it before sending.');
     }
     const selected = { work_tools: [...savedChoice.enabled], expected_work_tools_revision: savedChoice.revision };
-    if (!savedChoice.enabled.includes('explore_project')) {
+    if (!savedChoice.enabled.some(id => id === 'explore_project' || id === 'edit_project_files')) {
       return selected;
     }
     const workspace = getWorkspace();
-    if (!workspace.root || workspace.revision == null || !workspace.sessionId) throw new Error('Choose a Workspace to use Explore project.');
+    if (!workspace.root || workspace.revision == null || !workspace.sessionId) throw new Error('Choose a Workspace to use project tools.');
     const goals = getLimits();
     if (Object.keys(goals).length) selected.exploration_limits = goals;
     if (getReadApproval() === 'ask') selected.project_read_approval = 'ask';
@@ -195,6 +194,7 @@ export function createWorkRuns({
       const ok = await previous.task;
       if (!ok || workScope() !== initialScope || !isCurrent()) return false;
     }
+    if (checked && id === 'explore_project' && savedChoice.enabled.includes('edit_project_files')) return true;
     if (checked === savedChoice.enabled.includes(id)) return true;
     const enabled = checked ? [...savedChoice.enabled, id] : savedChoice.enabled.filter(tool => tool !== id);
     const workspace = getWorkspace();
@@ -1370,18 +1370,18 @@ export function createWorkRuns({
     loadVisibleActivity(card);
   }
 
-  async function enableExplore(isCurrent = () => true) {
+  async function enableProjectTool(id, isCurrent = () => true) {
     if (busy || !isCurrent()) return false;
     if (!getWorkspace().root) {
       updateChoice();
       tools.open = false;
       const accepted = await showActionDialog({ title: 'Choose a workspace?',
-        description: 'Explore project needs a workspace to find and read project files. Would you like to choose one?',
+        description: `${switches.get(id).label} needs a workspace. Would you like to choose one?`,
         confirmLabel: 'Choose workspace' });
       if (!accepted || busy || !isCurrent() || !await chooseWorkspace() || busy || !isCurrent()) return false;
     }
     tools.open = false;
-    return saveSelection('explore_project', true, () => !busy && isCurrent());
+    return saveSelection(id, true, () => !busy && isCurrent());
   }
 
   tools.addEventListener('change', async event => {
@@ -1389,9 +1389,9 @@ export function createWorkRuns({
     const id = input.dataset?.workTool;
     if (switches.get(id)?.input !== input) return;
     if (pendingChoice || input.disabled) return updateChoice();
-    if (input === choice && choice.checked && !getWorkspace().root) {
+    if (input.checked && !getWorkspace().root) {
       const sessionId = getWorkspace().sessionId;
-      await enableExplore(() => getWorkspace().sessionId === sessionId);
+      await enableProjectTool(id, () => getWorkspace().sessionId === sessionId);
       updateChoice();
       if (getWorkspace().sessionId === sessionId) $('#work-tools-trigger').focus({ preventScroll: true });
     } else await saveSelection(id, input.checked);
@@ -1413,7 +1413,9 @@ export function createWorkRuns({
   refreshIcons();
 
   return {
-    selection, restoreSelection, show, prepareRender, restorePosition, enableExplore,
+    selection, restoreSelection, show, prepareRender, restorePosition,
+    editsEnabled: () => savedChoice.enabled.includes('edit_project_files'),
+    enableExplore: isCurrent => enableProjectTool('explore_project', isCurrent),
     refreshTimestamps() {
       cards.forEach(card => {
         card.resultMetadata?.refreshTimestamp();

@@ -35,7 +35,10 @@ const exploration = createWorkRuns({
   getWorkspaceChangePolicy: () => workToolSettings.workspaceChangePolicy(),
   proposalReview: createWorkProposalReview(),
   writeRecovery,
-  onSelectionChange: () => contextUsage.refresh({ force: true }),
+  onSelectionChange() {
+    workToolSettings.updateState();
+    contextUsage.refresh({ force: true });
+  },
   onAction(action, context) {
     if (action === 'work-settings') return workToolSettings.open({ focusLimits: true, returnFocus: context.returnFocus });
     if (action === 'prepare-request') return chat.prepareExploration(context);
@@ -83,7 +86,9 @@ const chat = createChat({
     contextUsage.refresh({ force: true });
   }
 });
-const workToolSettings = createWorkToolSettings({ getWorkspace: workspace.getWorkspaceInfo, isGenerating: chat.isGenerating });
+const workToolSettings = createWorkToolSettings({
+  getWorkspace: workspace.getWorkspaceInfo, isGenerating: chat.isGenerating, editsEnabled: exploration.editsEnabled
+});
 const usage = createUsage({ footer: chat.usageFooter, renderFooter: chat.renderUsageContent });
 usage.init();
 
