@@ -42,6 +42,15 @@ class Message:
     attachment_sources: list[dict] = field(default_factory=list)
     reasoning_summary: list[dict] = field(default_factory=list)
     client_message_id: str | None = None
+    turn_id: str | None = None
+
+    @staticmethod
+    def validate_turn_id(value: object) -> str:
+        """Accept only canonical, server-generated UUIDs for a saved turn."""
+        identity = UUID(value) if isinstance(value, str) else None
+        if identity is None or identity.version != 4 or str(identity) != value:
+            raise ValueError("Invalid user turn identifier.")
+        return str(identity)
 
     def to_dict(self) -> dict:
         """Serialize a message, omitting metadata that was not recorded."""
@@ -53,6 +62,10 @@ class Message:
         if self.attachment_sources:
             data["attachment_schema_version"] = ATTACHMENT_REFERENCE_VERSION
             data["attachment_sources"] = deepcopy(self.attachment_sources)
+        if self.turn_id is not None:
+            if self.role != "user":
+                raise ValueError("Only user messages can identify a turn.")
+            data["turn_id"] = self.validate_turn_id(self.turn_id)
         if self.client_message_id is not None:
             data["client_message_id"] = self.client_message_id
         if self.reasoning_summary:
@@ -129,6 +142,11 @@ class Message:
             source.model_dump(mode="json", exclude_none=True)
             for source in ATTACHMENT_SOURCES.validate_python(sources)
         ]
+        turn_id = None
+        if "turn_id" in data:
+            if role != "user":
+                raise ValueError("Only user messages can identify a turn.")
+            turn_id = cls.validate_turn_id(data["turn_id"])
         client_message_id = data.get("client_message_id")
         if client_message_id is not None and (
             role != "user" or not isinstance(client_message_id, str)
@@ -160,4 +178,5 @@ class Message:
             attachment_sources=sources,
             reasoning_summary=summary,
             client_message_id=client_message_id,
+            turn_id=turn_id,
         )

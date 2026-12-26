@@ -13,6 +13,7 @@ from typing import TypeGuard
 
 from models.attachment import ATTACHMENT_SOURCES
 from models.conversation import Conversation
+from models.message import Message
 from services.json_storage import decode_storage_json
 from services.work_run_store import (
     ACTIVE_STATES, DORMANT_DEADLINES, DORMANT_STATES, WorkContextUnavailableError, WorkRunStore,
@@ -46,6 +47,7 @@ class UserReference:
     index: int
     created_at: str
     content_sha256: str
+    turn_id: str | None = None
 
 
 @dataclass
@@ -65,7 +67,7 @@ class Transcript:
         for index, message in enumerate(conversation.messages):
             if message.role == "user":
                 digest = sha256(message.content.encode("utf-8")).hexdigest()
-                transcript.users.add(UserReference(index, message.created_at.isoformat(), digest))
+                transcript.users.add(UserReference(index, message.created_at.isoformat(), digest, message.turn_id))
             elif message.role == "assistant" and (message.run_id is not None or message.usage_call_id is not None):
                 if isinstance(message.run_id, str):
                     transcript.answer_positions.setdefault(message.run_id, []).append(index)
@@ -174,7 +176,8 @@ def source_reference(run: dict, snapshot: dict) -> RunSource:
         raise ValueError("Invalid work source turn.")
     return RunSource(
         run["conversation_id"], run["base_version"],
-        UserReference(source["user_index"], source["created_at"], source["content_sha256"]),
+        UserReference(source["user_index"], source["created_at"], source["content_sha256"],
+                      Message.validate_turn_id(source["turn_id"]) if "turn_id" in source else None),
         run["status"],
     )
 

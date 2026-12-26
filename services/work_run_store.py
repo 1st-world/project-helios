@@ -125,6 +125,22 @@ def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
+def _validate_turn_binding(run: dict) -> None:
+    """Keep a recorded turn and the branch replacement index inseparable."""
+    source = run.get("snapshot", {}).get("source_message")
+    if not isinstance(source, dict) or "turn_id" not in source:
+        return
+    Message.validate_turn_id(source["turn_id"])
+    index = source.get("user_index")
+    if type(index) is not int or index < 0:
+        raise ValueError("Invalid work turn index.")
+    if run.get("kind") == "regeneration":
+        if type(run.get("user_index")) is not int or run["user_index"] != index:
+            raise ValueError("Regeneration target does not match its source turn.")
+    elif run.get("kind") != "explore" or run.get("user_index") is not None:
+        raise ValueError("Invalid work turn binding.")
+
+
 def _workspace_name(run: dict) -> str | None:
     """Identify the saved Workspace without exposing an absolute host path."""
     root = run.get("snapshot", {}).get("workspace", {}).get("root")
@@ -548,6 +564,7 @@ class WorkRunStore:
                     resume_attachment_sources=context.get("attachment_sources") or [],
                 )
         captured = data.get("snapshot", {})
+        _validate_turn_binding(data)
         if "proposal_target" in captured:
             raise ValueError("Proposal targets require a verified file revision.")
         if proposal_target is not None:
@@ -624,6 +641,7 @@ class WorkRunStore:
             snapshot = data.get("snapshot", {})
             if not isinstance(snapshot, dict):
                 raise ValueError
+            _validate_turn_binding(data)
             goals = snapshot.get("goals", {})
             if not isinstance(goals, dict):
                 raise ValueError
@@ -3127,7 +3145,8 @@ class WorkRunStore:
                 or link["assistant_index"] != index + 1):
             return False
         user = messages[index]
-        return (user.created_at.isoformat() == source.get("created_at")
+        return (("turn_id" not in source or user.turn_id == source["turn_id"])
+                and user.created_at.isoformat() == source.get("created_at")
                 and sha256(user.content.encode("utf-8")).hexdigest() == source.get("content_sha256"))
 
     def _proposal_row(self, run: dict, revision: int | None = None) -> tuple | None:
@@ -3230,16 +3249,14 @@ class WorkRunStore:
         ]
         if len(answers) > 1:
             return empty
-        if answers:
+        source = run.get("snapshot", {}).get("source_message")
+        if answers and (not isinstance(source, dict) or "turn_id" not in source):
+            # Older replies can be linked by their unique run ID alone.
             index = answers[0]
             return {
-                "user_index": (
-                    index - 1 if index > 0 and messages[index - 1].role == "user"
-                    else None
-                ),
+                "user_index": index - 1 if index > 0 and messages[index - 1].role == "user" else None,
                 "assistant_index": index,
             }
-        source = run.get("snapshot", {}).get("source_message")
         if not isinstance(source, dict):
             return empty
         index = source.get("user_index")
@@ -3247,12 +3264,15 @@ class WorkRunStore:
             return empty
         message = messages[index]
         if (message.role != "user"
+                or source.get("turn_id") != message.turn_id
                 or source.get("created_at") != message.created_at.isoformat()
                 or source.get("content_sha256") != sha256(
                     message.content.encode("utf-8")
                 ).hexdigest()):
             return empty
-        return {"user_index": index, "assistant_index": None}
+        if answers and answers[0] != index + 1:
+            return empty
+        return {"user_index": index, "assistant_index": answers[0] if answers else None}
 
     def activity(self, run_id: str, *, offset: int = 0, limit: int = 30) -> dict:
         """Page ordered model and tool facts without returning opaque model content."""

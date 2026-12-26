@@ -302,9 +302,13 @@ Exit code `0` means the check finished without a blocking finding, `1` means inv
 
 #### Checkpoint ownership inventory
 
+The server assigns a `turn_id` to each new user message. Editing issues a new ID even for identical text. Regeneration keeps the turn ID. Each Work tools attempt has a distinct run ID and records the starting conversation version. Approvals, Resume, replanning, and model handoffs stay within the same run. These links alone cannot restore files.
+
+Reading an older conversation leaves missing turn IDs untouched. Regenerating an older prompt with Work tools saves its ID before execution without advancing the conversation version. The ID survives a failed attempt. Before saving a reply for a run with a turn ID, Helios rechecks the source prompt. A mismatched regeneration index prevents branch replacement.
+
 Run `python -m services.checkpoint_inventory` from the project root for JSON counts of readable conversations, run links, write receipts, and retained originals. If the database cannot be read consistently, retry when the app is idle.
 
-- `adopted` requires a matching prompt position, timestamp, and content digest, followed immediately by the only answer referencing that run. `source_only` matches just the prompt. `answer_only` identifies a reply whose run lacks the original prompt reference.
+- `adopted` requires a matching prompt position, timestamp, content digest, and turn ID (when recorded), followed immediately by the only answer referencing that run. `source_only` matches just the prompt. `answer_only` identifies a reply whose run lacks the original prompt reference.
 - Current write receipts are checked against committed execution segments and approvals. Inverse operations trace back to the original write. Older receipts count as `legacy_unverified`.
 - The inventory leaves storage formats and retention unchanged. It opens no Workspace files and creates no checkpoints. Counts alone cannot establish physical custody or authorize restoration or deletion.
 

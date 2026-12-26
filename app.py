@@ -5543,6 +5543,8 @@ async def prepare_chat(
             conversation, "user", user_prompt, attachment_sources=saved_attachment_sources,
             client_message_id=str(payload.client_message_id) if payload.client_message_id else None,
         )
+    elif exploration_tools:
+        user_message = runtime.conversation_manager.ensure_work_turn(conversation, payload.regenerate_message_index)
     else:
         user_message = conversation.messages[payload.regenerate_message_index]
     turn_messages = conversation.messages
@@ -5684,6 +5686,7 @@ async def prepare_chat(
                     user_index=payload.regenerate_message_index,
                     snapshot={
                         "source_message": {
+                            "turn_id": user_message.turn_id,
                             "user_index": source_user_index,
                             "created_at": user_message.created_at.isoformat(),
                             "content_sha256": sha256(

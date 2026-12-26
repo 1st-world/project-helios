@@ -7,6 +7,7 @@ No Workspace paths are opened and journal custody is not proof of physical file 
 import json
 import sqlite3
 from collections import Counter, defaultdict
+from dataclasses import replace
 from pathlib import Path
 
 from config import PROJECT_ROOT
@@ -37,13 +38,19 @@ def _branch(run: dict, references: StorageReferences) -> str:
         return "unknown_source"
     if branch.version > transcript.version:
         return "ambiguous"
-    if branch.source not in transcript.users:
-        return "ambiguous" if positions else "source_detached"
     if not positions:
-        return "source_only"
+        return "source_only" if branch.source in transcript.users else "source_detached"
     if positions != [branch.source.index + 1] or run["status"] != "completed":
         return "ambiguous"
-    return "adopted"
+    if branch.source in transcript.users:
+        return "adopted"
+    # A failed regeneration can add a turn ID while leaving the original answer intact.
+    if branch.source.turn_id is None and any(
+        replace(user, turn_id=None) == branch.source
+        for user in transcript.users if user.index == branch.source.index
+    ):
+        return "adopted"
+    return "ambiguous"
 
 
 def _segments(db: sqlite3.Connection, run: dict) -> set[str]:

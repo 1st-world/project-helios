@@ -58,6 +58,8 @@ Microsoft의 [Foundry REST 참조](https://learn.microsoft.com/en-us/rest/api/mi
 
 `POST /api/chat`은 새 질문을 보내거나 `regenerate_message_index`(동시 분기 편집을 막는 선택적 `expected_conversation_version` 포함)를 지정해 답변을 재생성합니다. `recovery_id`와 `operation_id`를 함께 전달하면 일회성 컨텍스트 복구 재시도를 요청하며, 선택적인 `context_preflight_mode`, `context_input_budget`, `context_input_budget_mode`로 해당 요청의 전송 전 입력 검사를 재정의할 수 있습니다.
 
+저장된 사용자 메시지의 선택적 `turn_id`는 서버가 발급하는 UUID입니다. 메시지 편집 시 새로 발급하며, 답변 재생성 시 유지합니다. 이전 메시지에는 없을 수 있습니다. 요청의 `client_message_id`와 독립적입니다.
+
 `POST /api/chat`이 SSE 스트림을 열면 `start`, `context_policy`, `context_warning`(경고 발생 시), `history_attachments`(이전 사본 복원 시), `memory_preparation`(`stream_preparation: true` 지정 시), `call_context`(`report_input_context: true` 지정 시), `delta`, `reasoning_summary`, `work_progress`, `work_output`, `work_usage`, `usage`, `paused`, `done`, `error` 이벤트를 보낼 수 있습니다.
 
 ## 컨텍스트 사용량 추정 API

@@ -58,6 +58,8 @@ The API can update the next-response choice during active or paused work without
 
 `POST /api/chat` starts a new turn or a branch regeneration when `regenerate_message_index` is supplied (together with optional `expected_conversation_version` to reject concurrent branch edits). Supplying `recovery_id` and `operation_id` together requests a verified one-time context recovery retry, and optional `context_preflight_mode`, `context_input_budget`, and `context_input_budget_mode` override context preflight behavior for that request.
 
+A saved user message can include a server-issued `turn_id` UUID. Editing the message replaces it. Regenerating the answer preserves it. Older messages may omit it. This identifier is independent of the caller's `client_message_id`.
+
 When `POST /api/chat` opens an SSE stream, events include `start`, `context_policy`, `context_warning` (when warning triggers), `history_attachments` (when older copies are restored), `memory_preparation` (with `stream_preparation: true`), `call_context` (with `report_input_context: true`), `delta`, `reasoning_summary`, `work_progress`, `work_output`, `work_usage`, `usage`, `paused`, `done`, and `error`.
 
 ## Context usage estimate API

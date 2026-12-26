@@ -87,6 +87,9 @@ class Conversation:
         if "profile_revision" in data and "profile_id" not in data:
             raise ValueError("Conversation profile selection is incomplete.")
         messages = [Message.from_dict(message) for message in messages_data]
+        turns = [message.turn_id for message in messages if message.turn_id is not None]
+        if len(set(turns)) != len(turns):
+            raise ValueError("Duplicate user turn identifier.")
         if (
             summarized_message_count < 0
             or summarized_message_count > len(messages)

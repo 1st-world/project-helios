@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import RLock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from models.conversation import Conversation
 from models.message import Message
@@ -316,6 +316,19 @@ class ConversationManager:
         self._notify_attachments(released)
         return True
 
+    def ensure_work_turn(self, conversation: Conversation, index: int) -> Message:
+        """Persist a legacy prompt identity before any work can outlive regeneration."""
+        self._require_active(conversation)
+        if not 0 <= index < len(conversation.messages) or conversation.messages[index].role != "user":
+            raise ValueError("Invalid work turn.")
+        message = conversation.messages[index]
+        if message.turn_id is None:
+            message = replace(message, turn_id=str(uuid4()))
+            messages = conversation.messages.copy()
+            messages[index] = message
+            self._commit_changes(conversation, advance_version=False, messages=messages)
+        return message
+
     def edit_user_message(
         self, conversation_id: str, message_index: int, content: str
     ) -> Conversation | None:
@@ -333,7 +346,7 @@ class ConversationManager:
             raise ValueError("Message cannot be empty.")
         # An edit invalidates all later replies and any memory that may include them.
         messages = conversation.messages[:message_index] + [
-            replace(message, content=cleaned_content)
+            replace(message, content=cleaned_content, turn_id=str(uuid4()))
         ]
         changes = {"messages": messages}
         if conversation.summarized_message_count > message_index:
@@ -521,6 +534,7 @@ class ConversationManager:
             attachment_sources=attachment_sources or [],
             reasoning_summary=reasoning_summary or [],
             client_message_id=client_message_id,
+            turn_id=str(uuid4()) if role == "user" else None,
         )
         title = conversation.title
         if role == "user" and conversation.title == "New conversation":
@@ -544,6 +558,12 @@ class ConversationManager:
                 or conversation.messages is not expected_messages
                 or run["status"] != "ready"):
             raise ValueError("Conversation or work run changed before adoption.")
+        source = run.get("snapshot", {}).get("source_message")
+        if isinstance(source, dict) and "turn_id" in source:
+            target = run["user_index"] if run["kind"] == "regeneration" else len(expected_messages) - 1
+            link = run_store.message_link(run, expected_messages)
+            if link["user_index"] != target or link["assistant_index"] is not None:
+                raise ValueError("The work run no longer matches the original user turn.")
         answer = run_store.answer(run_id)
         summary = run_store.reasoning_summary(run_id)
         # A completed orphan is retained if the later JSON write fails or is interrupted.
