@@ -24,7 +24,7 @@ from services.context_budget import ContextChangedError
 from services.json_storage import decode_storage_json
 from services.project_change_set import ProjectChangeSet, project_review_fields
 from services.project_checkpoint import CheckpointEntry
-from services.project_checkpoint_store import CHECKPOINT_TABLE, initialize_checkpoints
+from services.project_checkpoint_store import CHECKPOINT_TABLE, initialize_checkpoints, validate_checkpoint_release
 from services.project_edit_tool import (
     VerifiedEditRead, edit_base_reference, edit_read_replay, parse_model_change, pinned_edit_target,
     recorded_change_arguments, recorded_edit_base_ref, recorded_workspace_edit_grant, workspace_edit_granted,
@@ -655,6 +655,9 @@ class WorkRunStore:
             if not isinstance(snapshot, dict):
                 raise ValueError
             _validate_turn_binding(data)
+            if "checkpoint_release" in data and status not in TERMINAL_STATES:
+                raise ValueError("Unfinished work cannot release a file checkpoint.")
+            validate_checkpoint_release(data)
             goals = snapshot.get("goals", {})
             if not isinstance(goals, dict):
                 raise ValueError

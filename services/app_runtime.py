@@ -20,6 +20,7 @@ from services.attachment_picker_service import AttachmentPickerService
 from services.attachment_preview_cache import AttachmentPreviewCache
 from services.attachment_service import AttachmentService
 from services.attachment_store import AttachmentStore
+from services.checkpoint_references import CheckpointReferences
 from services.context_budget import ContextBudget
 from services.context_recovery import ContextRecoveryRegistry
 from services.conversation_profiles import ConversationProfiles
@@ -90,6 +91,12 @@ class AppRuntime:
         self.work_run_store = WorkRunStore(self.databases[WORK_RUNS])
         resources.callback(self.work_run_store.close)
         self.conversation_manager.recover_project_proposals = self.work_run_store.recover_project_proposals
+        references = CheckpointReferences(self.work_run_store, self.conversation_manager)
+        self.conversation_manager.checkpoint_references = references
+        try:
+            references.retry()
+        except sqlite3.Error:
+            logger.warning("Could not reconcile pending file checkpoint releases.")
         self.conversation_profiles = ConversationProfiles(
             self.conversation_manager, self.profile_service, self.work_run_store,
         )

@@ -68,6 +68,39 @@ def _owner(run: dict) -> tuple[str, int]:
     return turn, version
 
 
+def release_checksum(run: dict, release: dict) -> str:
+    """Bind the branch decision to the same run, source turn and starting revision."""
+    fields = [
+        "branch-release-v1", run["conversation_id"], run["id"], _owner(run),
+        release["state"], release["version"], release["length"], release["prefix"], release["adopted"],
+    ]
+    return sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+
+_RELEASE_FIELDS = frozenset({"state", "version", "length", "prefix", "adopted", "checksum"})
+_TERMINAL_RELEASE_STATES = frozenset({"completed", "failed", "cancelled", "interrupted", "stopped"})
+
+
+def validate_checkpoint_release(run: dict) -> None:
+    """Reject incomplete or transplanted release records before any cleanup decision."""
+    if "checkpoint_release" not in run:
+        return
+    release = run["checkpoint_release"]
+    if (not isinstance(release, dict) or set(release) != _RELEASE_FIELDS
+            or type(run.get("file_checkpoint_version")) is not int or run["file_checkpoint_version"] != 1
+            or type(run.get("base_version")) is not int
+            or run.get("status") not in _TERMINAL_RELEASE_STATES
+            or release.get("state") not in ("pending", "released")
+            or type(release.get("adopted")) is not bool
+            or (release["adopted"] and run.get("status") != "completed")
+            or type(release.get("version")) is not int or release["version"] <= run["base_version"]
+            or type(release.get("length")) is not int or release["length"] < 1
+            or not isinstance(release.get("prefix"), str) or len(release["prefix"]) != 64
+            or any(character not in "0123456789abcdef" for character in release["prefix"])
+            or release.get("checksum") != release_checksum(run, release)):
+        raise ValueError("Invalid file checkpoint release.")
+
+
 def _decode(journal: ProjectWriteJournal, row: tuple, run: dict | None) -> tuple[ProjectWriteAttempt, CheckpointEntry]:
     """Verify private bytes against the journal even after the original run has gone."""
     run_id, key, identity, turn, version, data, security, modified, checksum = row
@@ -160,6 +193,19 @@ def reserve_checkpoint(
             raise ProjectProposalError("project_write_journal_unavailable")
 
 
+def _stored_owner(db: sqlite3.Connection, run_id: str) -> dict | None:
+    """Distinguish an absent owner from corrupt metadata before checking or releasing originals."""
+    owner = db.execute("SELECT conversation_id, status, data FROM work_runs WHERE id=?", (run_id,)).fetchone()
+    if owner is None:
+        return None
+    run = decode_storage_json(owner[2])
+    if (not isinstance(run, dict) or run.get("id") != run_id
+            or run.get("conversation_id") != owner[0] or run.get("status") != owner[1]):
+        raise ValueError("Invalid checkpoint owner.")
+    validate_checkpoint_release(run)
+    return run
+
+
 def checkpoint_keys_for_release(journal: ProjectWriteJournal, root: ProjectWriteAttempt) -> set[str]:
     """Verify every original a receipt deletion would cascade, even after owner removal."""
     rows = journal.connection.execute(
@@ -168,11 +214,13 @@ def checkpoint_keys_for_release(journal: ProjectWriteJournal, root: ProjectWrite
     keys = set()
     try:
         for row in rows:
-            attempt, entry = _decode(journal, row, None)
+            if not keys:
+                run = _stored_owner(journal.connection, root.run_id)
+            attempt, entry = _decode(journal, row, run)
             if attempt != root or root.status not in {"applied", "needs_recovery"}:
                 raise ValueError("Invalid checkpoint owner.")
             keys.add(entry.base.path.casefold())
-    except (KeyError, ValueError, TypeError, OverflowError):
+    except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
         raise ProjectProposalError("project_write_journal_unavailable") from None
     return keys
 
@@ -184,10 +232,7 @@ def check_checkpoint_storage(journal: ProjectWriteJournal, *, deep: bool) -> Non
     seen = set()
     for row in db.execute(query if deep else query + " LIMIT 0"):
         check_local_cancelled()
-        owner = db.execute("SELECT data FROM work_runs WHERE id=?", (row[0],)).fetchone()
-        run = decode_storage_json(owner[0]) if owner else None
-        if owner and not isinstance(run, dict):
-            raise ValueError("Invalid checkpoint owner.")
+        run = _stored_owner(db, row[0])
         attempt, _ = _decode(journal, row, run)
         seen.add((row[0], row[1]))
         if attempt.status not in {"pending", "needs_recovery", "applied"}:

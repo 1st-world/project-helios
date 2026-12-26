@@ -18,6 +18,7 @@ from models.message import Message
 from models.work_tools import WorkToolsSelection
 from models.workspace import WorkspaceBinding
 from services.attachment_errors import AttachmentReferencesUnavailableError
+from services.checkpoint_references import CheckpointReferences
 from services.project_access import signature
 from services.project_proposal import ProjectProposalError
 from services.work_run_store import WorkRunStore
@@ -52,6 +53,7 @@ class ConversationManager:
         self._references_available = True
         self.on_attachments_released: Callable[[set[str]], None] | None = None
         self.recover_project_proposals: Callable[[str, list[Message]], None] | None = None
+        self.checkpoint_references: CheckpointReferences | None = None
         self._load()
 
     def _path_for(self, conversation_id: str) -> Path:
@@ -279,6 +281,11 @@ class ConversationManager:
         """Return the transcript path and the revision last loaded or saved by Helios."""
         return self._path_for(conversation_id), self._file_revisions.get(conversation_id)
 
+    def matches_saved_transcript(self, conversation: Conversation) -> bool:
+        """Require a stable file revision before confirming a branch replacement."""
+        path, revision = self.saved_transcript(conversation.id)
+        return self.is_active(conversation) and revision is not None and self._file_revision(path) == revision
+
     def get_or_create(self, conversation_id: str | None) -> Conversation:
         """Return the requested conversation when found, otherwise create one."""
         return (
@@ -351,9 +358,27 @@ class ConversationManager:
         changes = {"messages": messages}
         if conversation.summarized_message_count > message_index:
             changes.update(memory_summary="", summarized_message_count=0)
-        self._recover_proposals_before_branch_change(conversation)
-        self._commit_changes(conversation, **changes)
+        self._replace_branch(conversation, changes)
         return conversation
+
+    def _replace_branch(self, conversation: Conversation, changes: dict) -> None:
+        """Keep both old and new branch evidence across the atomic transcript save."""
+        self._recover_proposals_before_branch_change(conversation)
+        references = self.checkpoint_references
+        prepared = False
+        if references is not None:
+            try:
+                prepared = references.prepare(conversation, changes["messages"])
+            except sqlite3.Error:
+                logger.warning("Retaining file checkpoints after a failed branch review for %s", conversation.id)
+        try:
+            self._commit_changes(conversation, **changes)
+        finally:
+            if prepared:
+                try:
+                    references.reconcile(conversation)
+                except sqlite3.Error:
+                    logger.warning("File checkpoint release remains pending for %s", conversation.id)
 
     def _recover_proposals_before_branch_change(self, conversation: Conversation) -> None:
         """Give interrupted review publication one last check against the intact branch."""
@@ -478,8 +503,7 @@ class ConversationManager:
         # Summaries may have advanced in the background while the reply streamed.
         if conversation.summarized_message_count > user_index:
             changes.update(memory_summary="", summarized_message_count=0)
-        self._recover_proposals_before_branch_change(conversation)
-        self._commit_changes(conversation, **changes)
+        self._replace_branch(conversation, changes)
         return message
 
     def add_message(
