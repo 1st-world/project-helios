@@ -56,6 +56,7 @@ class Transcript:
     version: int
     users: set[UserReference] = field(default_factory=set)
     replies: list[tuple[str | None, object]] = field(default_factory=list)
+    answer_positions: dict[str, list[int]] = field(default_factory=dict)
 
     @classmethod
     def from_conversation(cls, path: str, conversation: Conversation) -> "Transcript":
@@ -66,6 +67,8 @@ class Transcript:
                 digest = sha256(message.content.encode("utf-8")).hexdigest()
                 transcript.users.add(UserReference(index, message.created_at.isoformat(), digest))
             elif message.role == "assistant" and (message.run_id is not None or message.usage_call_id is not None):
+                if isinstance(message.run_id, str):
+                    transcript.answer_positions.setdefault(message.run_id, []).append(index)
                 transcript.replies.append((message.run_id, message.usage_call_id))
         return transcript
 
@@ -79,8 +82,8 @@ class Run:
 
 
 @dataclass(frozen=True)
-class DormantBranch:
-    """Retain the branch authority of an unexpired work continuation."""
+class RunSource:
+    """Identify the saved source turn and branch revision of a work run."""
 
     owner: str
     version: int
@@ -94,7 +97,7 @@ class WorkReferences:
 
     runs: dict[str, Run | None] = field(default_factory=dict)
     calls: dict[str, str] = field(default_factory=dict)
-    dormant: list[DormantBranch] = field(default_factory=list)
+    dormant: list[RunSource] = field(default_factory=list)
     uploads: set[str] = field(default_factory=set)
     findings: set[Finding] = field(default_factory=set)
 
@@ -159,8 +162,8 @@ def _upload_ids(sources: object) -> set[str]:
             if source.source == "upload"}
 
 
-def _source_reference(run: dict, snapshot: dict) -> DormantBranch:
-    """Read the branch revision and exact source turn of a dormant run."""
+def source_reference(run: dict, snapshot: dict) -> RunSource:
+    """Read the saved branch revision and source turn without applying expiry."""
     source = snapshot.get("source_message")
     if (not isinstance(source, dict) or type(source.get("user_index")) is not int
             or source["user_index"] < 0 or not _identifier(source.get("created_at"))
@@ -168,8 +171,8 @@ def _source_reference(run: dict, snapshot: dict) -> DormantBranch:
             or len(source["content_sha256"]) != 64
             or any(character not in "0123456789abcdef" for character in source["content_sha256"])
             or type(run.get("base_version")) is not int or run["base_version"] < 0):
-        raise ValueError("Invalid dormant source turn.")
-    return DormantBranch(
+        raise ValueError("Invalid work source turn.")
+    return RunSource(
         run["conversation_id"], run["base_version"],
         UserReference(source["user_index"], source["created_at"], source["content_sha256"]),
         run["status"],
@@ -237,7 +240,7 @@ def _check_continuation(
                         or data.get("approval") != {**approval, **member, "decision": None, "decided_at": None}):
                     raise ValueError("A change group requires each ordered unclaimed tool step.")
     if dormant:
-        result.dormant.append(_source_reference(run, snapshot))
+        result.dormant.append(source_reference(run, snapshot))
     if not separated and "resume_context" not in snapshot:
         if dormant:
             raise ValueError("Dormant work input is not linked.")

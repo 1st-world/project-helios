@@ -3310,7 +3310,9 @@ class WorkRunStore:
                         pass
                 if approval is not None:
                     try:
-                        attempt = self._activity_write_attempt(run, segment_id, response_id, call_id, name, approval)
+                        attempt = self._activity_write_attempt(
+                            self.write_journal, run, segment_id, response_id, call_id, name, approval,
+                        )
                         write_result = attempt.public_result() if attempt is not None else None
                     except ProjectProposalError:
                         write_result = {"status": "unavailable"}
@@ -3347,7 +3349,14 @@ class WorkRunStore:
 
     def write_attempt(self, run: dict, segment_id: str, response_id: str, call_id: str) -> ProjectWriteAttempt | None:
         """Resolve a recovery request through its exact historical approval step."""
-        row = self.connection.execute(
+        return self.read_write_attempt(self.write_journal, run, segment_id, response_id, call_id)
+
+    @classmethod
+    def read_write_attempt(
+        cls, journal: ProjectWriteJournal, run: dict, segment_id: str, response_id: str, call_id: str,
+    ) -> ProjectWriteAttempt | None:
+        """Verify a historical approval without starting recovery or opening a writable store."""
+        row = journal.connection.execute(
             "SELECT json_extract(data, '$.name'), "
             "json_object('approval', json_extract(data, '$.approval'), 'arguments', json_extract(data, '$.arguments')) "
             "FROM tool_steps WHERE run_id=? AND segment_id=? AND response_id=? AND call_id=? "
@@ -3357,10 +3366,12 @@ class WorkRunStore:
         ).fetchone()
         if row is None:
             return None
-        return self._activity_write_attempt(run, segment_id, response_id, call_id, *row)
+        return cls._activity_write_attempt(journal, run, segment_id, response_id, call_id, *row)
 
+    @classmethod
     def _activity_write_attempt(
-        self, run: dict, segment_id: str, response_id: str, call_id: str, name: str, raw_claim: str,
+        cls, journal: ProjectWriteJournal, run: dict, segment_id: str, response_id: str,
+        call_id: str, name: str, raw_claim: str,
     ) -> ProjectWriteAttempt | None:
         """Bind a verified journal receipt to the exact historical approval."""
         try:
@@ -3371,7 +3382,7 @@ class WorkRunStore:
                     or (approval["segment_id"], approval["response_id"], approval["call_id"])
                     != (segment_id, response_id, call_id)):
                 raise ValueError("Invalid historical write approval.")
-            attempt = self.write_journal.previous(
+            attempt = journal.previous(
                 run["id"], run["conversation_id"], response_id, call_id, execution_revision + 1,
             )
             if attempt is None:
@@ -3388,7 +3399,7 @@ class WorkRunStore:
                     or review != {"revision": attempt.review_revision, "sha256": attempt.review_sha256}
                     or not isinstance(name, str) or not isinstance(claim["arguments"], str)
                     or (expected_kind != attempt.kind and not legacy_edit)
-                    or ("members" in approval and self._approval_group_members(approval) is None)
+                    or ("members" in approval and cls._approval_group_members(approval) is None)
                     or ((attempt.kind != "edit" or "members" in approval) and not recorded_workspace_edit_grant(snapshot, name))
                     or approval["fingerprint"] != intent.fingerprint({"name": name, "arguments": claim["arguments"]})):
                 raise ValueError("The write receipt does not match the historical approval.")

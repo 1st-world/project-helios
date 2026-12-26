@@ -300,6 +300,14 @@ Deep diagnostics also compare saved replies with their work runs, paused and app
 
 Exit code `0` means the check finished without a blocking finding, `1` means invalid data, an unsupported schema, or a missing required reference, and `2` means a check was deferred with no blocking finding confirmed. The JSON `complete` flag indicates whether any checks were deferred, even when a problem is confirmed.
 
+#### Checkpoint ownership inventory
+
+Run `python -m services.checkpoint_inventory` from the project root for JSON counts of readable conversations, run links, write receipts, and retained originals. If the database cannot be read consistently, retry when the app is idle.
+
+- `adopted` requires a matching prompt position, timestamp, and content digest, followed immediately by the only answer referencing that run. `source_only` matches just the prompt. `answer_only` identifies a reply whose run lacks the original prompt reference.
+- Current write receipts are checked against committed execution segments and approvals. Inverse operations trace back to the original write. Older receipts count as `legacy_unverified`.
+- The inventory leaves storage formats and retention unchanged. It opens no Workspace files and creates no checkpoints. Counts alone cannot establish physical custody or authorize restoration or deletion.
+
 ### Offline attachment recovery
 
 The managed [preview](api.md#preview-attachment-recovery) and [apply](api.md#create-a-recovery-copy) APIs use the same recovery engine as the standalone command. The launcher verifies backups after the worker shuts down and temporarily saves the latest preview in `.cache/storage-maintenance/last-recovery-preview.json`. Applying the preview compares the active attachment records and affected files with the reviewed plan while copying other stores from the consistent state at apply time. A retryable output error keeps the preview, and recovery retires it once the copy record and restart outcome are saved or when a newer, complete deep check rules out attachment damage.

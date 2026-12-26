@@ -41,6 +41,20 @@ SQLITE_TABLES = {
 }
 
 
+def require_work_tables(version: str, tables: set[str]) -> None:
+    """Require the same work tables for diagnostics and checkpoint attribution."""
+    if not SQLITE_TABLES[WORK_RUNS] <= tables:
+        raise ValueError("Missing work run or step tables.")
+    if version != "0.1" and "work_execution_segments" not in tables:
+        raise ValueError("Missing execution segments.")
+    if version not in {"0.1", "0.2"} and "work_segment_contexts" not in tables:
+        raise ValueError("Missing segment contexts.")
+    if version not in {"0.1", "0.2", "0.3"} and "work_resume_contexts" not in tables:
+        raise ValueError("Missing resume contexts.")
+    if version not in {"0.1", "0.2", "0.3", "0.4"} and JOURNAL_TABLE not in tables:
+        raise ValueError("Missing write journal.")
+
+
 class SQLiteSidecarsPresent(OSError):
     """Defer a database check while journal or WAL files may affect its contents."""
 
@@ -178,6 +192,9 @@ class StorageScan:
             location = f"{name}/{path.name}"
             try:
                 with self.stable(path) as info:
+                    if self.references is not None:
+                        # A malformed transcript can be repaired before cross-store checks finish.
+                        self.reference_stamps[path] = info
                     data = decode_storage_json(path.read_text(encoding="utf-8"))
                     if not isinstance(data, dict) or str(UUID(data["id"])) + ".json" != path.name:
                         raise ValueError("Invalid conversation identity.")
@@ -200,7 +217,6 @@ class StorageScan:
                 self.unavailable(location)
                 continue
             if self.references is not None:
-                self.reference_stamps[path] = info
                 self.references.conversations[conversation.id] = transcript
             readable += 1
             if invalid_memory:
@@ -323,10 +339,9 @@ class StorageScan:
         if not SQLITE_TABLES[name] <= tables:
             return "invalid_data", None
         if name == WORK_RUNS:
-            if ((version != "0.1" and "work_execution_segments" not in tables)
-                    or (version not in {"0.1", "0.2"} and "work_segment_contexts" not in tables)
-                    or (version not in {"0.1", "0.2", "0.3"} and "work_resume_contexts" not in tables)
-                    or (version in {"0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", current} and JOURNAL_TABLE not in tables)):
+            try:
+                require_work_tables(version, tables)
+            except ValueError:
                 return "invalid_data", None
             db.execute("SELECT id, conversation_id, status, data FROM work_runs LIMIT 0")
             if version in {"0.6", "0.7", "0.8", "0.9", "0.10", "0.11", current}:
