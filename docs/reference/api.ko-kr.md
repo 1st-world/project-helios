@@ -329,6 +329,8 @@ Workspace 범위의 편집 검토는 현재 구간의 저장된 목록 지문과
 
 대기 중인 개별 파일 변경 또는 변경 묶음을 결정하려면 [승인 요청](#읽기-승인) 필드와 `expected_proposal_revision`을 `POST /api/work-runs/{run_id}/approval`에 보냅니다. 오래되었거나 이미 처리된 결정은 `approval_conflict`를 반환합니다. 승인하면 쓰기 전에 정확한 기준 리비전과 검토 자료를 확인합니다. 입력으로 직접 선택한 Workspace 파일은 같은 실행의 변경 대상이 될 수 없습니다(`project_write_selected_input`). 이름 변경에서는 원본과 새 경로 모두 이 규칙을 따릅니다. 사전 검사에 실패하면 HTTP `409`를 반환하고 승인 대기 상태를 유지합니다. 승인한 대상의 처리 중인 예약(`project_write_target_busy`) 또는 미확정 복구로 인한 쓰기 제한(`project_write_recovery_required`)도 이에 해당합니다. 스트림은 첫 배치 전에 저널 예약 및 묶음을 다시 검사합니다. 거절하면 검토한 동작마다 거절 결과를 기록하고 같은 응답의 이후 미검토 호출을 건너뜁니다.
 
+승인 스트림에서 `project_checkpoint_unavailable` 오류가 발생하면 파일 체크포인트를 저장하지 못해 해당 변경을 적용하지 않은 것입니다. 묶음에서 앞서 적용한 변경은 유지합니다.
+
 같은 리비전 쌍과 `decision: "reassess"`로 범위 기반 변경안을 다시 검토하도록 요청할 수 있습니다. 같은 실행에서 이미 적용한 변경은 저널과 실행 기록이 일치해야 합니다. 읽기 승인에는 사용할 수 없습니다. 저장된 Workspace 목록 지문과 차이가 없으면 HTTP `409`(`approval_not_stale`), 갱신한 입력이 한도를 넘으면 HTTP `413`(`resume_refresh_input_blocked`)을 반환합니다. 저장 입력을 불러오거나 갱신할 수 없으면 HTTP `409`(`resume_evidence_changed`)와 `evidence_issue: "saved_input_unavailable"`을 반환합니다. 사전 검사 실패 시 검토는 대기 상태로 남습니다.
 
 요청을 수락하면 `start` 이벤트에 `workspace_refreshed: true`를 포함합니다. 기존 변경안과 같은 응답의 남은 호출은 실행하지 않고 `superseded`로 기록합니다. 재검토는 추가 Provider 호출과 비용을 발생시킬 수 있습니다. 새 변경안은 별도로 승인해야 합니다.
@@ -357,7 +359,7 @@ Workspace 범위의 편집 검토는 현재 구간의 저장된 목록 지문과
 | `GET /api/workspace/write-recoveries/{attempt_id}` | 공통 복구 계약으로 정확한 쓰기 기록을 검토. |
 | `POST /api/workspace/write-recoveries/{attempt_id}` | 검토한 결정 또는 요건을 충족한 종결 기록의 명시적 정리를 요청. |
 
-선택한 Workspace를 사용하는 경로는 `workspace_session_id`, `workspace_revision`과 선택 매개변수 `conversation_id`를 받습니다. 목록은 `offset`, `limit`(기본값 `20`, 최댓값 `50`), `include_resolved`(기본값 `false`)를 받습니다. 각 쓰기 기록의 `id`, `result` 및 `null`일 수 있는 `owner`로 구성된 `items`와 `next_offset`, `unverifiable_records`를 반환합니다. 개별 검토는 공통 필드에 `id`와 `owner`를 추가합니다. 목록, 검토 및 결정 응답에서 로컬 역방향 변경의 `result`에는 해당 `id`, `undo_of`와 승인한 검토 `revision`이 포함됩니다. 과거 소유 기록이 없고 보관 원본과 관련 없는 연결 기록 전체가 종결된 경우 `forget`을 제공할 수 있습니다. 이 결정은 기록만 제거하며 `id`와 `forgotten`을 반환합니다. 보관 원본과 연결된 기록은 [보관 원본 검토](#workspace-보관-원본)에서 정리합니다.
+선택한 Workspace를 사용하는 경로는 `workspace_session_id`, `workspace_revision`과 선택 매개변수 `conversation_id`를 받습니다. 목록은 `offset`, `limit`(기본값 `20`, 최댓값 `50`), `include_resolved`(기본값 `false`)를 받습니다. 각 쓰기 기록의 `id`, `result` 및 `null`일 수 있는 `owner`로 구성된 `items`와 `next_offset`, `unverifiable_records`를 반환합니다. 개별 검토는 공통 필드에 `id`와 `owner`를 추가합니다. 목록, 검토 및 결정 응답에서 로컬 역방향 변경의 `result`에는 해당 `id`, `undo_of`와 승인한 검토 `revision`이 포함됩니다. 과거 소유 기록이 없고 보관 원본과 관련 없는 연결 기록 전체가 종결된 경우 `forget`을 제공할 수 있습니다. 이때 해당 연결 기록만 참조하던 종결된 체크포인트 기록도 함께 정리합니다. `id`와 제거한 전체 쓰기 기록 수인 `forgotten`을 반환하며 파일은 변경하지 않습니다. 보관 원본과 연결된 기록은 [보관 원본 검토](#workspace-보관-원본)에서 정리합니다.
 
 해당 Workspace에 속하는 시도가 없으면 HTTP `404`, 검토 내용이 바뀌었거나 해당 동작을 할 수 없으면 HTTP `409`를 반환합니다. 저널 오류로 검토 자료를 불러오거나 복구 결과를 확인할 수 없으면 `project_write_journal_unavailable` 코드와 HTTP `503`을 반환합니다. 결정을 다시 시도하기 전에 복구 검토를 새로 불러와 저장된 상태를 확인합니다. 성공 응답과 해당 오류 응답에 `Cache-Control: no-store`를 적용합니다. 이러한 동작은 Provider를 호출하지 않습니다.
 
@@ -396,7 +398,7 @@ Workspace 범위의 편집 검토는 현재 구간의 저장된 목록 지문과
 | `discard` | `revision` | 검증한 원본을 제거하기 전에 명시적 요청을 기록합니다. 현재 대상 파일을 보존합니다. 검증한 원본이 이미 제거되었어도 대기 중인 정리를 재시도할 수 있습니다. |
 | `restore` | `restore_review.revision` | 현재 Workspace에서 검증된 원본을 비어 있는 이름으로 복원합니다. 갱신된 검토 및 정확한 로컬 `result`를 반환합니다. 이미 예약한 리비전을 다시 제출하면 해당 결과를 조회합니다. |
 | `recheck` | `revision` | 중단된 복원의 관찰 결과를 기록합니다. 파일을 이동하지 않으며 현재 Workspace 권한이 일치할 때 사용할 수 있습니다. |
-| `forget` | `revision` | 원래 소유 기록이 삭제되고 모든 보존 의무가 해결된 연결 쓰기 기록 전체를 제거합니다. `id`와 제거한 기록 수인 `forgotten`을 반환합니다. 파일은 변경하지 않습니다. |
+| `forget` | `revision` | 원래 소유 기록이 삭제되고 모든 보존 의무가 해결된 연결 쓰기 기록 전체를 제거합니다. `id`와 함께 정리된 체크포인트 기록을 포함한 전체 쓰기 기록 수(`forgotten`)를 반환합니다. 파일은 변경하지 않습니다. |
 
 `forget`을 제외한 결정은 갱신된 검토를 반환합니다. 경쟁 파일이 있으면 복원을 차단하고 해당 파일을 보존합니다. 종결된 보존 기록은 요건을 충족하는 검토에서 명시적으로 정리할 때까지 조회할 수 있습니다. 읽을 수 없는 소유 기록은 삭제된 것으로 간주하지 않습니다. 원본이 없거나 해당 Workspace에 속하지 않으면 HTTP `404`, 권한이 변경됐거나 해당 동작을 할 수 없으면 HTTP `409`, 저널 오류가 발생하면 `project_write_journal_unavailable` 코드와 HTTP `503`을 반환합니다. 성공 응답과 해당 오류 응답에는 `Cache-Control: no-store`를 적용합니다. 이러한 동작은 Provider를 호출하지 않습니다.
 

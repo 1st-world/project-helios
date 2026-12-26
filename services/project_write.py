@@ -207,7 +207,7 @@ async def publish_claimed_project_edit(
         require_checkpoint_capture(edit.proposal, writer.checkpoint_entries, security)
         attempt, acquired = store.begin_project_write(
             **claim, staged_sha256=edit.proposal.result_sha256, staged_identity=identity, artifact_id=artifact_id,
-            security_sha256=security, expected_proposal=edit.proposal,
+            security_sha256=security, expected_proposal=edit.proposal, checkpoint_entries=writer.checkpoint_entries,
         )
         if not acquired:
             return attempt
@@ -303,6 +303,7 @@ async def publish_claimed_project_change(
         check_authority()
         require_checkpoint_capture(proposal, writer.checkpoint_entries, security)
         attempt, acquired = reserve(staged_sha256=result_sha256, staged_identity=identity,
+                                    checkpoint_entries=writer.checkpoint_entries,
                                     artifact_id=artifact_id, security_sha256=security)
         if (attempt.kind != kind or attempt.base != proposal.base or attempt.result_sha256 != result_sha256
                 or attempt.destination != destination

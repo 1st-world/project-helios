@@ -2296,8 +2296,12 @@ async def continue_work_run(
                             yield f"data: {json.dumps(skipped)}\n\n"
                             break
                         except (ProjectProposalError, ProjectReadError) as exc:
-                            raise ExplorationError(exc.code, "The approved file change could not finish. Check the Workspace and work activity.",
-                                                   stopped=True) from None
+                            message = (
+                                "Helios could not save the file checkpoint. This change was not applied. Check local storage."
+                                if exc.code == "project_checkpoint_unavailable" else
+                                "The approved file change could not finish. Check the Workspace and work activity."
+                            )
+                            raise ExplorationError(exc.code, message, stopped=True) from None
                         check_write_claim()
                         failed = attempt.status != "applied"
                         result = attempt.model_result()

@@ -18,6 +18,8 @@ from uuid import uuid4
 from services.json_storage import decode_storage_json
 from services.project_access import PROJECT_WRITE_ARTIFACT_ID, ProjectReadError
 from services.project_change_set import read_project_target_revision, read_project_vacant_revision
+from services.project_checkpoint import CheckpointEntry
+from services.project_checkpoint_store import checkpoint_keys_for_release, reserve_checkpoint
 from services.project_proposal import PreparedProjectCreate, PreparedProjectDelete, PreparedProjectProposal, PreparedProjectRename, ProjectProposalError, require_change_target
 from services.project_target import (
     ProjectRecoveryEntry, ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision, ProjectVacantRevision,
@@ -798,7 +800,7 @@ class ProjectWriteJournal:
     def record(
         self, run: dict, response_id: str, call_id: str, proposal: PreparedProjectProposal | PreparedProjectCreate | PreparedProjectDelete | PreparedProjectRename, *,
         review: dict, staged_sha256: str | None, staged_identity: tuple | None, artifact_id: str | None = None,
-        security_sha256: str | None = None,
+        security_sha256: str | None = None, checkpoint_entries: tuple[CheckpointEntry, ...] = (),
     ) -> ProjectWriteAttempt:
         """Reserve one publication within the caller's approved and locked transaction."""
         if not self.connection.in_transaction:
@@ -852,7 +854,13 @@ class ProjectWriteJournal:
             **({"kind": "rename", "destination_key": destination_key,
                 "destination": asdict(proposal.destination)} if renaming else {}),
         }
-        return self._insert_attempt(binding, evidence, destination_key=destination_key)
+        attempt = self._insert_attempt(binding, evidence, destination_key=destination_key)
+        if run.get("file_checkpoint_version") == 1:
+            try:
+                reserve_checkpoint(self, run, attempt, proposal, checkpoint_entries)
+            except sqlite3.Error:
+                raise ProjectProposalError("project_checkpoint_unavailable") from None
+        return attempt
 
     def unfinished(self) -> list[str]:
         """List recoverable attempts whose run can no longer be publishing a file."""
@@ -972,6 +980,10 @@ class ProjectWriteJournal:
             """Check all linked retries and restoration descendants before removing any record."""
             if parent.id in identities or self.has_live_run(parent):
                 return False
+            if parent.undo_of is not None and self.connection.execute(
+                "SELECT 1 FROM work_checkpoint_entries WHERE attempt_id=?", (parent.id,),
+            ).fetchone():
+                raise ProjectProposalError("project_write_journal_unavailable")
             if not allow_retained and _retained_deletion(parent):
                 return False
             accepted = parent.status == "needs_recovery" and parent.acknowledged_at is not None
@@ -1012,19 +1024,61 @@ class ProjectWriteJournal:
         )}
         if dispatch_ids != set(identities):
             raise ProjectProposalError("project_write_journal_unavailable")
+        if self._checkpoint_retained_for_siblings(root):
+            return ()
         return tuple(identities)
 
-    def forget_resolved_family(self, attempt: ProjectWriteAttempt, expected_family: tuple[str, ...], *, allow_retained: bool = True) -> int:
-        """Delete an explicitly released family in one transaction after revalidating every receipt."""
+    def _checkpoint_retained_for_siblings(self, root: ProjectWriteAttempt) -> bool:
+        """Keep a first-state receipt while another forward write still uses either entry."""
+        owned = checkpoint_keys_for_release(self, root)
+        if not owned:
+            return False
+        for (other_id,) in self.connection.execute(
+            "SELECT id FROM work_project_writes WHERE run_id=? AND undo_of IS NULL "
+            "AND status IN ('pending', 'applied', 'needs_recovery') AND id<>?",
+            (root.run_id, root.id),
+        ):
+            other = self.get(other_id)
+            if any(path.casefold() in owned for path in other.affected_paths):
+                return True
+        return False
+
+    def forget_resolved_family(
+        self, attempt: ProjectWriteAttempt, expected_family: tuple[str, ...], *, allow_retained: bool = True,
+    ) -> int:
+        """Remove a reviewed family and release only its now-unused checkpoint owners."""
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             identities = self.resolved_family(attempt, allow_retained=allow_retained)
             if not identities or identities != expected_family:
                 raise ProjectProposalError("project_write_recovery_changed")
-            self.connection.executemany(
-                "DELETE FROM work_project_writes WHERE id=?", [(identity,) for identity in reversed(identities)],
-            )
-            return len(identities)
+            pending = [identities]
+            removed = 0
+            while pending:
+                family = pending.pop()
+                root = self.get(family[0])
+                self.connection.executemany(
+                    "DELETE FROM work_project_writes WHERE id=?", [(identity,) for identity in reversed(family)],
+                )
+                removed += len(family)
+                if root.status not in {"applied", "needs_recovery"}:
+                    continue
+                # A rename can release first states on two paths, including another rename's source.
+                for path in root.affected_paths:
+                    owner = self.connection.execute(
+                        "SELECT attempt_id FROM work_checkpoint_entries WHERE run_id=? AND path_key=?",
+                        (root.run_id, path.casefold()),
+                    ).fetchone()
+                    if owner:
+                        source = self.get(owner[0])
+                        if (source.run_id != root.run_id or source.conversation_id != root.conversation_id
+                                or source.undo_of is not None or source.status != "applied"
+                                or path.casefold() not in {item.casefold() for item in source.affected_paths}):
+                            raise ProjectProposalError("project_write_journal_unavailable")
+                        released = self.resolved_family(source, allow_retained=False)
+                        if released and released not in pending:
+                            pending.append(released)
+            return removed
 
     def forget_resolved(self, owner_id: str, *, conversation: bool = False) -> None:
         """Remove settled history while keeping retained-original decisions independently replayable."""
@@ -1032,7 +1086,8 @@ class ProjectWriteJournal:
             raise ProjectProposalError("project_write_journal_unavailable")
         owner_column = "conversation_id" if conversation else "run_id"
         rows = self.connection.execute(
-            f"SELECT id FROM work_project_writes WHERE {owner_column}=? AND undo_of IS NULL", (owner_id,),
+            f"SELECT id FROM work_project_writes WHERE {owner_column}=? AND undo_of IS NULL ORDER BY rowid DESC",
+            (owner_id,),
         ).fetchall()
         for (identity,) in rows:
             try:
@@ -1057,6 +1112,8 @@ class ProjectWriteJournal:
                 "UPDATE work_project_writes SET status=?, checked_at=?, reason=? WHERE id=?",
                 (outcome, _utc(), reason, attempt.id),
             )
+            if outcome in {"unchanged", "conflicted"}:
+                self.connection.execute("DELETE FROM work_checkpoint_entries WHERE attempt_id=?", (attempt.id,))
             return self.get(attempt.id)
 
     def require_recovery_acknowledgement(

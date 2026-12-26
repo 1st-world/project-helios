@@ -23,6 +23,8 @@ from models.reasoning import extract_reasoning_summary
 from services.context_budget import ContextChangedError
 from services.json_storage import decode_storage_json
 from services.project_change_set import ProjectChangeSet, project_review_fields
+from services.project_checkpoint import CheckpointEntry
+from services.project_checkpoint_store import CHECKPOINT_TABLE, initialize_checkpoints
 from services.project_edit_tool import (
     VerifiedEditRead, edit_base_reference, edit_read_replay, parse_model_change, pinned_edit_target,
     recorded_change_arguments, recorded_edit_base_ref, recorded_workspace_edit_grant, workspace_edit_granted,
@@ -49,8 +51,8 @@ from services.work_resume_evidence import (
     WORKSPACE_CHANGE_POLICIES, WorkspaceEvidenceChanged, observation_depends_on_write, workspace_write_boundaries,
 )
 
-WORK_RUN_SCHEMA_VERSION = "0.12"
-OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11"}
+WORK_RUN_SCHEMA_VERSION = "0.13"
+OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12"}
 ACTIVE_STATES = {"preparing", "model", "tools", "ready"}
 TERMINAL_STATES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
 DORMANT_DEADLINES = {"paused": "pause_expires_at", "waiting_approval": "approval_expires_at"}
@@ -128,6 +130,11 @@ def _json(value: object) -> str:
 def _validate_turn_binding(run: dict) -> None:
     """Keep a recorded turn and the branch replacement index inseparable."""
     source = run.get("snapshot", {}).get("source_message")
+    if "file_checkpoint_version" in run and (
+        type(run["file_checkpoint_version"]) is not int or run["file_checkpoint_version"] != 1
+        or not isinstance(source, dict) or "turn_id" not in source
+    ):
+        raise ValueError("Invalid file checkpoint binding.")
     if not isinstance(source, dict) or "turn_id" not in source:
         return
     Message.validate_turn_id(source["turn_id"])
@@ -201,13 +208,15 @@ class WorkRunStore:
                 ).fetchone()
                 if row is None or row[0] not in OLDER_WORK_RUN_SCHEMAS | {WORK_RUN_SCHEMA_VERSION}:
                     raise ValueError("Unsupported work run schema.")
+                if row[0] == WORK_RUN_SCHEMA_VERSION and CHECKPOINT_TABLE not in existing:
+                    raise ValueError("Missing checkpoint storage.")
                 if (row[0] != "0.1"
                         and "work_execution_segments" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if (row[0] in {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", WORK_RUN_SCHEMA_VERSION}
+                if (row[0] in {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", WORK_RUN_SCHEMA_VERSION}
                         and "work_segment_contexts" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if row[0] in {"0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", WORK_RUN_SCHEMA_VERSION} and JOURNAL_TABLE not in existing:
+                if row[0] in {"0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", WORK_RUN_SCHEMA_VERSION} and JOURNAL_TABLE not in existing:
                     raise ValueError("Unsupported work run schema.")
             self.connection.executescript(
                 "BEGIN IMMEDIATE;"
@@ -266,6 +275,7 @@ class WorkRunStore:
                     ProjectWriteJournal.add_recovery_acceptance(self.connection)
                 self.connection.execute(f"SELECT {JOURNAL_COLUMNS} FROM {JOURNAL_TABLE} LIMIT 0")
                 ProjectWriteJournal.ensure_indexes(self.connection)
+                initialize_checkpoints(self.connection)
                 self.connection.execute(
                     "UPDATE work_metadata SET value=? WHERE key='schema_version'",
                     (WORK_RUN_SCHEMA_VERSION,),
@@ -565,6 +575,9 @@ class WorkRunStore:
                 )
         captured = data.get("snapshot", {})
         _validate_turn_binding(data)
+        if (isinstance(captured.get("source_message"), dict) and "turn_id" in captured["source_message"]
+                and workspace_edit_granted(captured)):
+            data["file_checkpoint_version"] = 1
         if "proposal_target" in captured:
             raise ValueError("Proposal targets require a verified file revision.")
         if proposal_target is not None:
@@ -3069,6 +3082,7 @@ class WorkRunStore:
         expected_conversation_version: int, expected_execution_revision: int,
         staged_sha256: str | None, staged_identity: tuple | None, artifact_id: str | None = None,
         security_sha256: str | None = None, expected_proposal: PreparedProjectOperation | None = None,
+        checkpoint_entries: tuple[CheckpointEntry, ...] = (),
     ) -> tuple[ProjectWriteAttempt, bool]:
         """Commit the approved attempt before publication and report repeated calls without reauthorizing them."""
         if type(expected_execution_revision) is not int:
@@ -3093,7 +3107,7 @@ class WorkRunStore:
             if project_operation_kind(proposal) != kind or (expected_proposal is not None and proposal != expected_proposal):
                 raise ProjectProposalError("proposal_revision_changed")
             attempt = self.write_journal.record(
-                run, response_id, call_id, proposal, review=review,
+                run, response_id, call_id, proposal, review=review, checkpoint_entries=checkpoint_entries,
                 staged_sha256=staged_sha256, staged_identity=staged_identity, artifact_id=artifact_id, security_sha256=security_sha256,
             )
         return attempt, True

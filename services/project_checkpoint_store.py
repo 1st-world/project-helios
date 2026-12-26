@@ -1,0 +1,203 @@
+"""Keep private first-entry captures in the write journal's SQLite transaction.
+
+A receipt supplies the immutable revision and the only authoritative publication
+outcome. Neither pending nor uncertain writes are usable as confirmed changes.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import replace
+from hashlib import sha256
+from typing import TYPE_CHECKING
+
+from models.message import Message
+from services.json_storage import decode_storage_json
+from services.local_work import check_local_cancelled
+from services.project_checkpoint import (
+    MAX_SECURITY_DESCRIPTOR_BYTES, CheckpointEntry, checkpoint_additions, require_checkpoint_capture,
+)
+from services.project_proposal import PreparedProjectOperation, ProjectProposalError
+from services.project_target import MAX_TARGET_BYTES
+
+if TYPE_CHECKING:
+    from services.project_write_journal import ProjectWriteAttempt, ProjectWriteJournal
+
+
+CHECKPOINT_TABLE = "work_checkpoint_entries"
+CHECKPOINT_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS work_checkpoint_entries (
+    run_id TEXT NOT NULL, path_key TEXT NOT NULL,
+    attempt_id TEXT NOT NULL REFERENCES work_project_writes(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL, base_version INTEGER NOT NULL CHECK(base_version >= 0),
+    content BLOB, security BLOB, modified_ns TEXT, checksum TEXT NOT NULL,
+    PRIMARY KEY (run_id, path_key),
+    CHECK ((content IS NULL AND security IS NULL AND modified_ns IS NULL) OR
+           (typeof(content) = 'blob' AND length(content) <= {MAX_TARGET_BYTES}
+            AND typeof(security) = 'blob' AND length(security) BETWEEN 1 AND {MAX_SECURITY_DESCRIPTOR_BYTES}
+            AND modified_ns IS NOT NULL))
+)
+"""
+_COLUMNS = "run_id, path_key, attempt_id, turn_id, base_version, content, security, modified_ns, checksum"
+
+
+def initialize_checkpoints(db: sqlite3.Connection) -> None:
+    """Create storage after any legacy journal rebuild, within the schema transaction."""
+    db.execute(CHECKPOINT_SCHEMA)
+    db.execute("CREATE INDEX IF NOT EXISTS work_checkpoint_attempt ON work_checkpoint_entries(attempt_id)")
+    db.execute(f"SELECT {_COLUMNS} FROM work_checkpoint_entries LIMIT 0")
+
+
+def _checksum(attempt: ProjectWriteAttempt, turn: str, version: int, entry: CheckpointEntry) -> str:
+    """Bind the owner and metadata to the sealed revision and original security digest."""
+    binding = [
+        "checkpoint-v1", attempt.conversation_id, turn, version, attempt.run_id, attempt.id,
+        attempt.segment_id, attempt.response_id, attempt.call_id, attempt.execution_revision,
+        entry.base.reference, entry.modified_ns, attempt.security_sha256,
+    ]
+    return sha256(json.dumps(binding, separators=(",", ":")).encode()).hexdigest()
+
+
+def _owner(run: dict) -> tuple[str, int]:
+    """Require an explicit server-issued turn identity for new captures."""
+    turn = Message.validate_turn_id(run["snapshot"]["source_message"]["turn_id"])
+    version = run["base_version"]
+    if type(version) is not int or version < 0:
+        raise ValueError("Invalid checkpoint owner.")
+    return turn, version
+
+
+def _decode(journal: ProjectWriteJournal, row: tuple, run: dict | None) -> tuple[ProjectWriteAttempt, CheckpointEntry]:
+    """Verify private bytes against the journal even after the original run has gone."""
+    run_id, key, identity, turn, version, data, security, modified, checksum = row
+    attempt = journal.get(identity)
+    if (attempt.run_id != run_id or attempt.undo_of is not None or type(version) is not int or version < 0
+            or Message.validate_turn_id(turn) != turn or (run is not None and (
+                type(run.get("file_checkpoint_version")) is not int or run["file_checkpoint_version"] != 1
+                or run["id"] != run_id or run["conversation_id"] != attempt.conversation_id
+                or _owner(run) != (turn, version)))):
+        raise ValueError("Invalid checkpoint binding.")
+    base, = (base for base in (attempt.base, attempt.destination) if base and base.path.casefold() == key)
+    timestamp = None if modified is None else int(modified)
+    entry = CheckpointEntry(base, data, security, timestamp)
+    if ((timestamp is not None and str(timestamp) != modified)
+            or (security is not None and sha256(security).hexdigest() != attempt.security_sha256)
+            or checksum != _checksum(attempt, turn, version, entry)):
+        raise ValueError("Invalid checkpoint evidence.")
+    return attempt, entry
+
+
+def read_checkpoint_entry(journal: ProjectWriteJournal, run: dict, path: str) -> CheckpointEntry | None:
+    """Return only the first verified applied state, refusing ambiguous prior publication."""
+    entry = _confirmed_entry(journal, run, path)
+    if entry is not None and entry.base.path != path:
+        raise ProjectProposalError("proposal_scope_changed")
+    return entry
+
+
+def _confirmed_entry(journal: ProjectWriteJournal, run: dict, path: str) -> CheckpointEntry | None:
+    """Look up a folded entry key without changing the original spelling."""
+    row = journal.connection.execute(
+        f"SELECT {_COLUMNS} FROM work_checkpoint_entries WHERE run_id=? AND path_key=?",
+        (run["id"], path.casefold()),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        attempt, entry = _decode(journal, row, run)
+        if attempt.status != "applied":
+            raise ValueError("Unconfirmed checkpoint.")
+        return entry
+    except (KeyError, ValueError, TypeError, OverflowError):
+        raise ProjectProposalError("project_write_journal_unavailable") from None
+
+
+def reserve_checkpoint(
+    journal: ProjectWriteJournal, run: dict, attempt: ProjectWriteAttempt,
+    operation: PreparedProjectOperation, entries: tuple[CheckpointEntry, ...],
+) -> None:
+    """Reserve first states with the pending model receipt before any file is published."""
+    db = journal.connection
+    if not db.in_transaction or attempt.status != "pending" or attempt.undo_of is not None:
+        raise ProjectProposalError("project_write_journal_unavailable")
+    require_checkpoint_capture(operation, entries, attempt.security_sha256)
+    turn, version = _owner(run)
+    recorded = {}
+    for path, target in zip(attempt.affected_paths, (attempt.target_key, attempt.destination_key)):
+        prior = db.execute(
+            "SELECT id FROM work_project_writes WHERE run_id=? AND undo_of IS NULL "
+            "AND status IN ('applied', 'needs_recovery') AND (target_key=? OR destination_key=?) "
+            "ORDER BY rowid DESC LIMIT 1", (run["id"], target, target),
+        ).fetchone()
+        if prior is None:
+            if read_checkpoint_entry(journal, run, path) is not None:
+                raise ProjectProposalError("project_write_journal_unavailable")
+            continue
+        last = journal.get(prior[0])
+        if last.status != "applied":
+            raise ProjectProposalError("project_write_journal_unavailable")
+        original = _confirmed_entry(journal, run, path)
+        if original is None:
+            raise ProjectProposalError("project_write_journal_unavailable")
+        previous = last.destination if last.destination_key == target else last.base
+        # An approved removal can be followed by recreation with different NTFS casing.
+        if previous.path != path and not (
+            last.target_key == target and last.kind in {"delete", "rename"}
+            and previous.path.casefold() == path.casefold()
+        ):
+            raise ProjectProposalError("proposal_scope_changed")
+        recorded[path.casefold()] = replace(original.base, path=path)
+    for entry in checkpoint_additions(entries, recorded):
+        # NTFS timestamps can exceed SQLite's signed 64-bit nanosecond range.
+        modified = None if entry.modified_ns is None else str(entry.modified_ns)
+        result = db.execute(
+            f"INSERT INTO work_checkpoint_entries ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (run["id"], entry.base.path.casefold(), attempt.id, turn, version, entry.data,
+             entry.security, modified, _checksum(attempt, turn, version, entry)),
+        )
+        if result.rowcount != 1:
+            raise ProjectProposalError("project_write_journal_unavailable")
+
+
+def checkpoint_keys_for_release(journal: ProjectWriteJournal, root: ProjectWriteAttempt) -> set[str]:
+    """Verify every original a receipt deletion would cascade, even after owner removal."""
+    rows = journal.connection.execute(
+        f"SELECT {_COLUMNS} FROM work_checkpoint_entries WHERE attempt_id=?", (root.id,),
+    )
+    keys = set()
+    try:
+        for row in rows:
+            attempt, entry = _decode(journal, row, None)
+            if attempt != root or root.status not in {"applied", "needs_recovery"}:
+                raise ValueError("Invalid checkpoint owner.")
+            keys.add(entry.base.path.casefold())
+    except (KeyError, ValueError, TypeError, OverflowError):
+        raise ProjectProposalError("project_write_journal_unavailable") from None
+    return keys
+
+
+def check_checkpoint_storage(journal: ProjectWriteJournal, *, deep: bool) -> None:
+    """Verify captures without exposing their contents or requiring a surviving conversation."""
+    db = journal.connection
+    query = f"SELECT {_COLUMNS} FROM work_checkpoint_entries"
+    seen = set()
+    for row in db.execute(query if deep else query + " LIMIT 0"):
+        check_local_cancelled()
+        owner = db.execute("SELECT data FROM work_runs WHERE id=?", (row[0],)).fetchone()
+        run = decode_storage_json(owner[0]) if owner else None
+        if owner and not isinstance(run, dict):
+            raise ValueError("Invalid checkpoint owner.")
+        attempt, _ = _decode(journal, row, run)
+        seen.add((row[0], row[1]))
+        if attempt.status not in {"pending", "needs_recovery", "applied"}:
+            raise ValueError("Unexpected checkpoint state.")
+    if deep:
+        for run_id, identity in db.execute(
+            "SELECT w.run_id, w.id FROM work_project_writes w JOIN work_runs r ON w.run_id=r.id "
+            "WHERE w.undo_of IS NULL AND w.status IN ('pending','applied','needs_recovery') "
+            "AND CASE WHEN json_valid(r.data) THEN json_extract(r.data, '$.file_checkpoint_version') END = 1"
+        ):
+            check_local_cancelled()
+            if any((run_id, path.casefold()) not in seen for path in journal.get(identity).affected_paths):
+                raise ValueError("Missing checkpoint original.")

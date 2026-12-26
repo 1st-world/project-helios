@@ -116,7 +116,8 @@ def inventory(db: sqlite3.Connection, references: StorageReferences) -> dict:
     require_work_tables(version, tables)
     counts = {key: Counter() for key in ("runs", "receipt_owners", "outcomes", "originals")}
     report = {"schema": version, "conversations": len(references.conversations), **counts}
-    if version != WORK_RUN_SCHEMA_VERSION and "work_project_writes" in tables:
+    current_journal = version in {"0.12", WORK_RUN_SCHEMA_VERSION}
+    if not current_journal and "work_project_writes" in tables:
         count, = db.execute("SELECT count(*) FROM work_project_writes").fetchone()
         counts["receipt_owners"]["legacy_unverified"] = count
     reply_counts = Counter(
@@ -124,7 +125,7 @@ def inventory(db: sqlite3.Connection, references: StorageReferences) -> dict:
         for run_id, positions in transcript.answer_positions.items() for _ in positions
     )
     receipts = defaultdict(list)
-    if version == WORK_RUN_SCHEMA_VERSION:
+    if current_journal:
         for run_id, receipt in db.execute("SELECT run_id, id FROM work_project_writes"):
             receipts[run_id].append(receipt)
     protected = set()

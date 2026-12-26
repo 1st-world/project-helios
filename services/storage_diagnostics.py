@@ -17,7 +17,7 @@ from services.attachment_store import AttachmentStore
 from services.json_storage import SCHEMA_VERSION, JsonStorageError, decode_storage_json
 from services.local_work import check_local_cancelled, local_work_cancelled
 from services.profile_service import ProfileService
-from services.project_proposal import ProjectProposalError
+from services.project_checkpoint_store import CHECKPOINT_TABLE, check_checkpoint_storage
 from services.project_write_journal import (
     JOURNAL_COLUMNS, JOURNAL_TABLE, LEGACY_JOURNAL_COLUMNS, PRE_CLEANUP_JOURNAL_COLUMNS, PRE_DISCARD_JOURNAL_COLUMNS,
     PRE_ACCEPTANCE_JOURNAL_COLUMNS, PRE_RENAME_JOURNAL_COLUMNS, PRE_UNDO_JOURNAL_COLUMNS, ProjectWriteAttempt, ProjectWriteJournal,
@@ -45,6 +45,8 @@ def require_work_tables(version: str, tables: set[str]) -> None:
     """Require the same work tables for diagnostics and checkpoint attribution."""
     if not SQLITE_TABLES[WORK_RUNS] <= tables:
         raise ValueError("Missing work run or step tables.")
+    if version == WORK_RUN_SCHEMA_VERSION and CHECKPOINT_TABLE not in tables:
+        raise ValueError("Missing checkpoint storage.")
     if version != "0.1" and "work_execution_segments" not in tables:
         raise ValueError("Missing execution segments.")
     if version not in {"0.1", "0.2"} and "work_segment_contexts" not in tables:
@@ -344,14 +346,14 @@ class StorageScan:
             except ValueError:
                 return "invalid_data", None
             db.execute("SELECT id, conversation_id, status, data FROM work_runs LIMIT 0")
-            if version in {"0.6", "0.7", "0.8", "0.9", "0.10", "0.11", current}:
+            if version in {"0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", current}:
                 columns = {"0.6": PRE_CLEANUP_JOURNAL_COLUMNS, "0.7": PRE_DISCARD_JOURNAL_COLUMNS,
                            "0.8": PRE_RENAME_JOURNAL_COLUMNS, "0.9": PRE_UNDO_JOURNAL_COLUMNS,
                            "0.10": PRE_ACCEPTANCE_JOURNAL_COLUMNS, "0.11": PRE_ACCEPTANCE_JOURNAL_COLUMNS,
-                           current: JOURNAL_COLUMNS}[version]
+                           "0.12": JOURNAL_COLUMNS, current: JOURNAL_COLUMNS}[version]
                 query = f"SELECT {columns} FROM {JOURNAL_TABLE}"
                 rows = db.execute(query if self.deep else f"{query} LIMIT 0")
-                journal = ProjectWriteJournal(db, lambda _: False, legacy_acceptance=version != current)
+                journal = ProjectWriteJournal(db, lambda _: False, legacy_acceptance=version not in {"0.12", current})
                 try:
                     for row in rows:
                         check_local_cancelled()
@@ -363,11 +365,13 @@ class StorageScan:
                             row = (*row[:-2], None, None, *row[-2:])
                         elif version == "0.9":
                             row = (*row[:-2], None, *row[-2:])
-                        if version in {"0.10", "0.11", current}:
+                        if version in {"0.10", "0.11", "0.12", current}:
                             journal.get(row[0])
                         else:
                             ProjectWriteAttempt.from_row(row, legacy_acceptance=True)
-                except ProjectProposalError:
+                    if version == current:
+                        check_checkpoint_storage(journal, deep=self.deep)
+                except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
                     return "invalid_data", None
             elif version == "0.5":
                 db.execute(f"SELECT {LEGACY_JOURNAL_COLUMNS} FROM {JOURNAL_TABLE} LIMIT 0")
