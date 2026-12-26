@@ -15,6 +15,7 @@ from services.project_access import (
     PROJECT_WRITE_ARTIFACT_ID, PROJECT_WRITE_ARTIFACT_PREFIX, WORKSPACE_IGNORE_FILE,
     ProjectReadError, final_handle_path, is_link, signature,
 )
+from services.project_checkpoint import MAX_SECURITY_DESCRIPTOR_BYTES, CheckpointEntry
 from services.project_proposal import MAX_EDIT_BYTES, ProjectProposalError, require_change_target
 from services.project_target import (
     MAX_TARGET_BYTES, ProjectTargetConflict, ProjectTargetReader, ProjectTargetRevision, ProjectVacantRevision,
@@ -247,7 +248,7 @@ class _WindowsFiles:
 
     def security(self, file):
         """Read a bounded owner, group, discretionary ACL, and integrity label descriptor."""
-        descriptor = ctypes.create_string_buffer(64 * 1024)
+        descriptor = ctypes.create_string_buffer(MAX_SECURITY_DESCRIPTOR_BYTES)
         length = wintypes.DWORD()
         if (not self.get_security(self.handle(file), 0x17, descriptor, len(descriptor), ctypes.byref(length))
                 or not 0 < length.value <= len(descriptor)):
@@ -321,6 +322,12 @@ def require_edit_volume(root: Path) -> None:
 
 def _verify_open_file(file, path, expected, digest):
     """Verify the exact directory entry, locked file identity, and bounded bytes before use."""
+    info, _ = _read_verified_file(file, path, expected, digest)
+    return file_identity(info)
+
+
+def _read_verified_file(file, path, expected, digest):
+    """Return the same handle metadata and bytes used for the bounded digest check."""
     original = os.fstat(file.fileno())
     if (is_link(original) or not stat.S_ISREG(original.st_mode) or original.st_nlink != 1
             or (expected is not None and file_identity(original) != expected)
@@ -334,7 +341,7 @@ def _verify_open_file(file, path, expected, digest):
             or signature(os.fstat(file.fileno())) != signature(original)
             or signature(path.lstat()) != signature(original)):
         raise ProjectTargetConflict("file_changed")
-    return file_identity(original)
+    return original, data
 
 
 def _pin_parent(api, files, reader, base, *, traverse=False):
@@ -351,12 +358,12 @@ def _pin_parent(api, files, reader, base, *, traverse=False):
 def _open_plain_original(api, files, parent, target, base):
     """Hold an exact ordinary text file with supported NTFS metadata."""
     original = files.enter_context(api.file(parent, target.name, restore_times=True))
-    _verify_open_file(original, target, base.file_identity, base.content_sha256)
+    info, data = _read_verified_file(original, target, base.file_identity, base.content_sha256)
     attributes = base.file_identity[5]
     if (not attributes or attributes & ~SUPPORTED_FILE_ATTRIBUTES or base.path.casefold() == WORKSPACE_IGNORE_FILE):
         raise ProjectProposalError("project_write_metadata_unsupported")
     api.require_plain_data(original)
-    return original, api.security(original)
+    return original, CheckpointEntry(base, data, api.security(original), info.st_mtime_ns)
 
 
 def _verify_vacancy(reader, base):
@@ -392,6 +399,7 @@ class WindowsProjectRename:
         require_change_target(destination.path, b"")
         self.api = _WindowsFiles()
         self.files = ExitStack()
+        self.checkpoint_entries: tuple[CheckpointEntry, ...] = ()
         self.reader, self.base = reader, base
         self.destination_reader, self.destination = destination_reader, destination
         self.source_path = reader.root / base.path
@@ -403,6 +411,7 @@ class WindowsProjectRename:
 
     def __exit__(self, *error):
         """Release both directory chains and the original file handle."""
+        self.checkpoint_entries = ()
         return self.files.__exit__(*error)
 
     def pin_parents(self, *, publishing=False):
@@ -419,10 +428,11 @@ class WindowsProjectRename:
     def prepare(self) -> str:
         """Hold the approved source and verify the destination before reserving both names."""
         self.pin_parents(publishing=True)
-        self.original, security = _open_plain_original(self.api, self.files, self.source_parent, self.source_path, self.base)
+        self.original, entry = _open_plain_original(self.api, self.files, self.source_parent, self.source_path, self.base)
         self.destination_reader.verify_absence(self.destination)
         self.check_scope()
-        return sha256(security).hexdigest()
+        self.checkpoint_entries = (entry, CheckpointEntry(self.destination))
+        return sha256(entry.security).hexdigest()
 
     def _verify_original(self, file, path, attempt):
         """Confirm the exact original's identity, bytes, and supported security metadata."""
@@ -507,6 +517,7 @@ class WindowsProjectWrite:
         self.restoration_base: ProjectVacantRevision | None = None
         self.restoration_source_id: str | None = None
         self.files = ExitStack()
+        self.checkpoint_entries: tuple[CheckpointEntry, ...] = ()
         self.target = reader.root / base.path
         self.stage_path = self.target.with_name(f"{PROJECT_WRITE_ARTIFACT_PREFIX}{artifact_id}.stage")
         self.parked = self.target.with_name(f"{PROJECT_WRITE_ARTIFACT_PREFIX}{artifact_id}.original")
@@ -517,6 +528,7 @@ class WindowsProjectWrite:
 
     def __exit__(self, *error):
         """Close native handles and discard any stage that the journal did not adopt."""
+        self.checkpoint_entries = ()
         return self.files.__exit__(*error)
 
     def pin_parent(self):
@@ -532,7 +544,9 @@ class WindowsProjectWrite:
         if not isinstance(self.base, ProjectTargetRevision):
             raise ProjectProposalError("proposal_scope_changed")
         self.pin_parent()
-        self.original, self.original_security = _open_plain_original(self.api, self.files, self.parent, self.target, self.base)
+        self.original, entry = _open_plain_original(self.api, self.files, self.parent, self.target, self.base)
+        self.original_security = entry.security
+        self.checkpoint_entries = (entry,)
 
     def stage_edit(self, replacement, result_sha256):
         """Create and flush the replacement while holding the exact original file."""
@@ -568,6 +582,7 @@ class WindowsProjectWrite:
         security = self._plain_security_digest(self.stage)
         identity = _verify_open_file(self.stage, self.stage_path, None, result_sha256)
         self.reader.verify_absence(self.base)
+        self.checkpoint_entries = (CheckpointEntry(self.base),)
         return identity, security
 
     def _plain_security_digest(self, file) -> str:

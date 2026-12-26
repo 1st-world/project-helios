@@ -179,7 +179,7 @@ def _encode_operation(operation: PreparedProjectOperation) -> dict:
     return {"kind": "rename", **asdict(operation)}
 
 
-def _operation_entries(operation: PreparedProjectOperation) -> tuple[ProjectTargetRevision | ProjectVacantRevision, ...]:
+def project_operation_entries(operation: PreparedProjectOperation) -> tuple[ProjectTargetRevision | ProjectVacantRevision, ...]:
     """Require the expected present and absent evidence types for each operation."""
     if isinstance(operation, PreparedProjectCreate) and isinstance(operation.base, ProjectVacantRevision):
         return (operation.base,)
@@ -299,11 +299,11 @@ class ProjectChangeSet:
             raise ProjectProposalError("proposal_edit_limit")
         targets, files = set(), set()
         edits = edit_bytes = diff_rows = diff_bytes = 0
-        first = _operation_entries(self.operations[0])[0]
+        first = project_operation_entries(self.operations[0])[0]
         workspace, policy = first.workspace, first.policy
         expanded = any(not isinstance(operation, PreparedProjectProposal) for operation in self.operations)
         for operation in self.operations:
-            for base in _operation_entries(operation):
+            for base in project_operation_entries(operation):
                 if expanded:
                     _validate_current_entry(base)
                 # Previously saved edit-only reviews may describe distinct case-sensitive files.

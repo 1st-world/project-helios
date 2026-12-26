@@ -18,6 +18,7 @@ from services.context_budget import ContextChangedError
 from services.local_work import run_local
 from services.project_access import ProjectReadError
 from services.project_change_set import ProjectChangeSet, verify_project_change_set
+from services.project_checkpoint import require_checkpoint_capture
 from services.project_edit_tool import require_native_change_eligible
 from services.project_overview import build_project_overview
 from services.project_proposal import PreparedProjectCreate, PreparedProjectDelete, PreparedProjectOperation, PreparedProjectProposal, PreparedProjectRename, ProjectProposalError, verify_project_edit
@@ -202,9 +203,11 @@ async def publish_claimed_project_edit(
                 raise ProjectProposalError("project_write_target_unavailable") from None
         if check_authority is not None:
             check_authority()
+        security = sha256(writer.original_security).hexdigest()
+        require_checkpoint_capture(edit.proposal, writer.checkpoint_entries, security)
         attempt, acquired = store.begin_project_write(
             **claim, staged_sha256=edit.proposal.result_sha256, staged_identity=identity, artifact_id=artifact_id,
-            security_sha256=sha256(writer.original_security).hexdigest(), expected_proposal=edit.proposal,
+            security_sha256=security, expected_proposal=edit.proposal,
         )
         if not acquired:
             return attempt
@@ -298,6 +301,7 @@ async def publish_claimed_project_change(
             except OSError:
                 raise ProjectProposalError("project_write_target_unavailable") from None
         check_authority()
+        require_checkpoint_capture(proposal, writer.checkpoint_entries, security)
         attempt, acquired = reserve(staged_sha256=result_sha256, staged_identity=identity,
                                     artifact_id=artifact_id, security_sha256=security)
         if (attempt.kind != kind or attempt.base != proposal.base or attempt.result_sha256 != result_sha256
