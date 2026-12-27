@@ -94,7 +94,7 @@ def validate_checkpoint_release(run: dict) -> None:
             or type(run.get("file_checkpoint_version")) is not int or run["file_checkpoint_version"] != 1
             or type(run.get("base_version")) is not int
             or run.get("status") not in _TERMINAL_RELEASE_STATES
-            or release.get("state") not in ("pending", "released")
+            or release.get("state") not in ("pending", "released", "deleted")
             or type(release.get("adopted")) is not bool
             or (release["adopted"] and run.get("status") != "completed")
             or type(release.get("version")) is not int or release["version"] <= run["base_version"]
@@ -127,7 +127,7 @@ def _decode(
     if reclaimed is not None:
         if (attempt.status != "applied" or any(value is not None for value in (data, security, modified))
                 or not isinstance(reclaimed, str) or datetime.fromisoformat(reclaimed).tzinfo is None
-                or (run is not None and run.get("checkpoint_release", {}).get("state") != "released")
+                or (run is not None and run.get("checkpoint_release", {}).get("state") not in ("released", "deleted"))
                 or checksum != _reclaimed_checksum(row, base.reference, reclaimed)):
             raise ValueError("Invalid checkpoint reclamation.")
         return attempt, None
@@ -248,7 +248,7 @@ def checkpoint_keys_for_release(journal: ProjectWriteJournal, root: ProjectWrite
 def reclaim_checkpoint_entries(journal: ProjectWriteJournal, run: dict) -> int:
     """Reclaim detached first states only when every dependent publication is settled."""
     db = journal.connection
-    if (not db.in_transaction or run.get("checkpoint_release", {}).get("state") != "released"
+    if (not db.in_transaction or run.get("checkpoint_release", {}).get("state") not in ("released", "deleted")
             or _stored_owner(db, run["id"]) != run):
         raise ValueError("Unconfirmed checkpoint release.")
     required = set()

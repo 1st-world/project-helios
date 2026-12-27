@@ -3828,8 +3828,8 @@ class WorkRunStore:
         if run["status"] in DORMANT_STATES:
             self._notify_pause_changed()
 
-    def forget_conversation(self, conversation_id: str) -> None:
-        """Discard dormant checkpoints for a deleted conversation while retaining its history."""
+    def cancel_deleted_work(self, conversation_id: str) -> None:
+        """Release dormant work before evaluating file checkpoint ownership."""
         for row in self._protected_rows(conversation_id):
             try:
                 run = self._decode_saved_run(row)
@@ -3843,6 +3843,10 @@ class WorkRunStore:
                                 raise
             except WorkContextUnavailableError:
                 logger.warning("Skipped damaged unfinished work while forgetting conversation (run_id=%s)", row[0])
+
+    def forget_conversation(self, conversation_id: str) -> None:
+        """Discard dormant checkpoints for a deleted conversation while retaining its history."""
+        self.cancel_deleted_work(conversation_id)
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             self.write_journal.forget_resolved(conversation_id, conversation=True)

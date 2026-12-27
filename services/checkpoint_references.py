@@ -1,4 +1,4 @@
-"""Release file checkpoint references only after a verified transcript replacement.
+"""Release file checkpoint references after a verified transcript replacement or deletion.
 
 The transcript and work database commit independently. A pending record never
 authorizes cleanup, even when the previous transcript is no longer readable.
@@ -41,15 +41,16 @@ class CheckpointReferences:
         self.store = store
         self.manager = manager
 
-    def _runs(self, owner: str, *, state: str | None = None) -> Iterator[dict]:
+    def _runs(self, owner: str, *, state: str | None = None, include_reclaimed: bool = False) -> Iterator[dict]:
         """Read only checkpoint-bearing terminal runs without expiring or changing live work."""
         db = self.store.connection
         condition = (" AND CASE WHEN json_valid(r.data) THEN "
                      "json_extract(r.data, '$.checkpoint_release.state') END=?") if state else ""
+        remaining = "" if include_reclaimed else "AND c.reclaimed_at IS NULL"
         identities = db.execute(
             "SELECT id FROM work_runs r WHERE conversation_id=? "
             "AND EXISTS (SELECT 1 FROM work_checkpoint_entries c WHERE c.run_id=r.id "
-            f"AND c.reclaimed_at IS NULL){condition}", (owner, state) if state else (owner,),
+            f"{remaining}){condition}", (owner, state) if state else (owner,),
         ).fetchall()
         for identity, in identities:
             row = db.execute(f"{work_metadata_query()} WHERE id=?", (identity,)).fetchone()
@@ -87,7 +88,7 @@ class CheckpointReferences:
         proof = None
         with db:
             db.execute("BEGIN IMMEDIATE")
-            self._reconcile_locked(conversation)
+            self._reconcile_locked(conversation, conversation.version)
             for run in self._runs(conversation.id):
                 if "checkpoint_release" in run:
                     continue
@@ -110,7 +111,7 @@ class CheckpointReferences:
                 })
         return True
 
-    def _reconcile_locked(self, conversation: Conversation) -> None:
+    def _reconcile_locked(self, conversation: Conversation, saved_version: int) -> None:
         """Resolve pending release records inside an active write transaction."""
         messages = conversation.messages
         prefixes = {}
@@ -122,11 +123,11 @@ class CheckpointReferences:
             turn = run["snapshot"]["source_message"]["turn_id"]
             link = self.store.message_link(run, messages)
             # A later append or context update can advance the version after a failed save.
-            if (conversation.version >= version - 1 and link["user_index"] is not None
+            if (saved_version >= version - 1 and link["user_index"] is not None
                     and (link["assistant_index"] is not None) == release["adopted"]):
                 self._record(run, None)
                 continue
-            if (conversation.version < version or end > len(messages)
+            if (saved_version < version or end > len(messages)
                     or any(message.run_id == run["id"] for message in messages)
                     or (not release["adopted"] and any(message.turn_id == turn for message in messages))):
                 continue
@@ -142,20 +143,15 @@ class CheckpointReferences:
         db = self.store.connection
         with db:
             db.execute("BEGIN IMMEDIATE")
-            self._reconcile_locked(conversation)
+            self._reconcile_locked(conversation, conversation.version)
         self.reclaim(conversation)
 
     def reclaim(self, conversation: Conversation) -> None:
         """Retry each durable release independently while preserving restored or unreadable branches."""
         db = self.store.connection
         for run in self._runs(conversation.id, state="released"):
-            release = run["checkpoint_release"]
-            if (conversation.version < release["version"]
-                    or not self.manager.matches_saved_transcript(conversation)
-                    or any(message.run_id == run["id"] for message in conversation.messages)):
-                continue
-            turn = run["snapshot"]["source_message"]["turn_id"]
-            if not release["adopted"] and any(message.turn_id == turn for message in conversation.messages):
+            if (not self.manager.matches_saved_transcript(conversation)
+                    or not self._detached(run, conversation.messages, conversation.version)):
                 continue
             try:
                 with db:
@@ -165,15 +161,82 @@ class CheckpointReferences:
                 # The committed release and intact originals form the durable retry queue.
                 logger.warning("File checkpoint reclamation deferred for run %s", run["id"])
 
+    @staticmethod
+    def _detached(run: dict, messages: list[Message], version: int) -> bool:
+        """Require the released branch to remain absent from the last verified transcript."""
+        release = run["checkpoint_release"]
+        turn = run["snapshot"]["source_message"]["turn_id"]
+        return (version >= release["version"]
+                and not any(message.run_id == run["id"] for message in messages)
+                and (release["adopted"] or not any(message.turn_id == turn for message in messages)))
+
+    def confirm_deletion(self, conversation: Conversation) -> None:
+        """Record the verified unlink before attempting any destructive journal cleanup."""
+        owner = conversation.id
+        if not conversation.is_deleted or not self.manager.transcript_absent(owner):
+            return
+        db = self.store.connection
+        if not db.execute(
+            "SELECT 1 FROM work_runs r JOIN work_checkpoint_entries c ON r.id=c.run_id "
+            "WHERE r.conversation_id=? LIMIT 1", (owner,),
+        ).fetchone():
+            return
+        self.store.cancel_deleted_work(owner)
+        messages = conversation.messages
+        counts = Counter(message.turn_id for message in messages if message.role == "user")
+        proof = None
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            saved_version = conversation.version - 1
+            self._reconcile_locked(conversation, saved_version)
+            for run in self._runs(owner, include_reclaimed=True):
+                release = run.get("checkpoint_release")
+                turn = run["snapshot"]["source_message"]["turn_id"]
+                if release:
+                    if release["state"] == "released" and self._detached(run, messages, saved_version):
+                        self._record(run, {**release, "state": "deleted"})
+                    continue
+                link = self.store.message_link(run, messages)
+                adopted = link["assistant_index"] is not None
+                version = run.get("base_version")
+                if (type(version) is not int or not 0 <= version < conversation.version
+                        or counts[turn] != 1 or link["user_index"] is None
+                        or (adopted and run["status"] != "completed")):
+                    continue
+                if proof is None:
+                    proof = _fingerprint(messages, len(messages))
+                self._record(run, {
+                    "state": "deleted", "version": conversation.version, "length": len(messages),
+                    "prefix": proof, "adopted": adopted,
+                })
+        self.reclaim_deleted(owner, forget=True)
+
+    def reclaim_deleted(self, owner: str, *, forget: bool = False) -> None:
+        """Retry verified releases without consuming an explicit retained-record decision."""
+        db = self.store.connection
+        for run in self._runs(owner, state="deleted", include_reclaimed=forget):
+            try:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if not self.manager.transcript_absent(owner):
+                        return
+                    reclaim_checkpoint_entries(self.store.write_journal, run)
+                    if forget:
+                        self.store.write_journal.forget_resolved(run["id"])
+            except (sqlite3.Error, KeyError, ValueError, TypeError, OverflowError, RecursionError):
+                logger.warning("Deleted conversation cleanup deferred for run %s", run["id"])
+
     def retry(self) -> None:
         """Retry interrupted branch commits without inferring ownership from missing files."""
         owners = self.store.connection.execute(
             "SELECT DISTINCT conversation_id FROM work_runs r WHERE EXISTS "
-            "(SELECT 1 FROM work_checkpoint_entries c WHERE c.run_id=r.id AND c.reclaimed_at IS NULL) "
+            "(SELECT 1 FROM work_checkpoint_entries c WHERE c.run_id=r.id) "
             "AND CASE WHEN json_valid(data) THEN json_extract(data, '$.checkpoint_release.state') END "
-            "IN ('pending', 'released')"
+            "IN ('pending', 'released', 'deleted')"
         ).fetchall()
         for owner, in owners:
             conversation = self.manager.get(owner)
             if conversation is not None:
                 self.reconcile(conversation)
+            else:
+                self.reclaim_deleted(owner, forget=True)

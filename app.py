@@ -2582,9 +2582,12 @@ def retry_released_checkpoints(conversation_id: str) -> None:
     """Recheck branch eligibility after a durable decision without changing its result on failure."""
     manager = current_runtime().conversation_manager
     owner = manager.get(conversation_id)
-    if owner is not None and manager.checkpoint_references is not None:
+    if manager.checkpoint_references is not None:
         try:
-            manager.checkpoint_references.reclaim(owner)
+            if owner is None:
+                manager.checkpoint_references.reclaim_deleted(conversation_id)
+            else:
+                manager.checkpoint_references.reclaim(owner)
         except sqlite3.Error:
             logger.warning("File checkpoint reclamation deferred after a Workspace decision.")
 
@@ -3323,15 +3326,7 @@ def write_attempt_owner_removed(attempt: ProjectWriteAttempt) -> bool:
     runtime = current_runtime()
     manager = runtime.conversation_manager
     if manager.get(attempt.conversation_id) is None:
-        try:
-            path, _ = manager.saved_transcript(attempt.conversation_id)
-            try:
-                path.lstat()
-            except FileNotFoundError:
-                return path.parent.is_dir()
-        except (OSError, ValueError):
-            return False
-        return False
+        return manager.transcript_absent(attempt.conversation_id)
     return not runtime.work_run_store.has_saved_run(attempt.run_id)
 
 

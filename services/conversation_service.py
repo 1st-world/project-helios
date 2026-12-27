@@ -286,6 +286,20 @@ class ConversationManager:
         path, revision = self.saved_transcript(conversation.id)
         return self.is_active(conversation) and revision is not None and self._file_revision(path) == revision
 
+    def transcript_absent(self, conversation_id: str) -> bool:
+        """Reject reappearing transcripts, inaccessible storage and invalid owner paths."""
+        if self.get(conversation_id) is not None:
+            return False
+        try:
+            path, _ = self.saved_transcript(conversation_id)
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return path.parent.is_dir()
+        except (OSError, ValueError):
+            return False
+        return False
+
     def get_or_create(self, conversation_id: str | None) -> Conversation:
         """Return the requested conversation when found, otherwise create one."""
         return (
@@ -313,13 +327,22 @@ class ConversationManager:
         with self._reference_lock:
             if before_unlink is not None:
                 before_unlink()
-            self._path_for(conversation_id).unlink(missing_ok=True)
+            verified = self.matches_saved_transcript(conversation)
+            try:
+                self._path_for(conversation_id).unlink()
+            except FileNotFoundError:
+                verified = False
             self._conversations.pop(conversation_id)
             conversation.is_deleted = True
             conversation.version += 1
             released = self._index_attachments(conversation_id, set())
             self._attachment_references.pop(conversation_id, None)
             self._file_revisions.pop(conversation_id, None)
+        if verified and self.checkpoint_references is not None:
+            try:
+                self.checkpoint_references.confirm_deletion(conversation)
+            except sqlite3.Error:
+                logger.exception("Could not confirm file checkpoint deletion for %s", conversation_id)
         self._notify_attachments(released)
         return True
 

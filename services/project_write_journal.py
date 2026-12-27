@@ -1094,8 +1094,11 @@ class ProjectWriteJournal:
         if not self.connection.in_transaction:
             raise ProjectProposalError("project_write_journal_unavailable")
         owner_column = "conversation_id" if conversation else "run_id"
+        # Checkpoint-bearing runs need a verified deletion before any receipt can cascade.
+        guard = (" AND NOT EXISTS (SELECT 1 FROM work_checkpoint_entries c "
+                 "WHERE c.run_id=work_project_writes.run_id)") if conversation else ""
         rows = self.connection.execute(
-            f"SELECT id FROM work_project_writes WHERE {owner_column}=? AND undo_of IS NULL ORDER BY rowid DESC",
+            f"SELECT id FROM work_project_writes WHERE {owner_column}=? AND undo_of IS NULL{guard} ORDER BY rowid DESC",
             (owner_id,),
         ).fetchall()
         for (identity,) in rows:
