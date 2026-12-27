@@ -51,8 +51,8 @@ from services.work_resume_evidence import (
     WORKSPACE_CHANGE_POLICIES, WorkspaceEvidenceChanged, observation_depends_on_write, workspace_write_boundaries,
 )
 
-WORK_RUN_SCHEMA_VERSION = "0.13"
-OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12"}
+WORK_RUN_SCHEMA_VERSION = "0.14"
+OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13"}
 ACTIVE_STATES = {"preparing", "model", "tools", "ready"}
 TERMINAL_STATES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
 DORMANT_DEADLINES = {"paused": "pause_expires_at", "waiting_approval": "approval_expires_at"}
@@ -208,15 +208,15 @@ class WorkRunStore:
                 ).fetchone()
                 if row is None or row[0] not in OLDER_WORK_RUN_SCHEMAS | {WORK_RUN_SCHEMA_VERSION}:
                     raise ValueError("Unsupported work run schema.")
-                if row[0] == WORK_RUN_SCHEMA_VERSION and CHECKPOINT_TABLE not in existing:
+                if row[0] in {"0.13", WORK_RUN_SCHEMA_VERSION} and CHECKPOINT_TABLE not in existing:
                     raise ValueError("Missing checkpoint storage.")
                 if (row[0] != "0.1"
                         and "work_execution_segments" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if (row[0] in {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", WORK_RUN_SCHEMA_VERSION}
+                if (row[0] in {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13", WORK_RUN_SCHEMA_VERSION}
                         and "work_segment_contexts" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if row[0] in {"0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", WORK_RUN_SCHEMA_VERSION} and JOURNAL_TABLE not in existing:
+                if row[0] in {"0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13", WORK_RUN_SCHEMA_VERSION} and JOURNAL_TABLE not in existing:
                     raise ValueError("Unsupported work run schema.")
             self.connection.executescript(
                 "BEGIN IMMEDIATE;"
@@ -275,7 +275,7 @@ class WorkRunStore:
                     ProjectWriteJournal.add_recovery_acceptance(self.connection)
                 self.connection.execute(f"SELECT {JOURNAL_COLUMNS} FROM {JOURNAL_TABLE} LIMIT 0")
                 ProjectWriteJournal.ensure_indexes(self.connection)
-                initialize_checkpoints(self.connection)
+                initialize_checkpoints(self.connection, upgrade=schema_version == "0.13")
                 self.connection.execute(
                     "UPDATE work_metadata SET value=? WHERE key='schema_version'",
                     (WORK_RUN_SCHEMA_VERSION,),

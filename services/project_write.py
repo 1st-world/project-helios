@@ -748,27 +748,35 @@ async def decide_project_write_recovery(
 
 async def reconcile_interrupted_project_writes(
     journal: ProjectWriteJournal, workspace_for: Callable[[str], WorkspaceService | None], protected: list[Path],
-) -> None:
-    """Check interrupted attempts against a currently authorized Workspace and save the observed outcomes."""
+) -> set[str]:
+    """Reconcile interrupted writes and report owners whose checkpoint holds may have changed."""
+    changed = set()
     try:
         interrupted = journal.unfinished()
     except sqlite3.Error:
         logger.warning("Could not read interrupted Workspace write attempts.")
-        return
+        return changed
     for attempt_id in interrupted:
         try:
             attempt = journal.get(attempt_id)
-            await recheck_project_write(journal, attempt, lambda: workspace_for(attempt.conversation_id), protected)
+            result = await recheck_project_write(journal, attempt, lambda: workspace_for(attempt.conversation_id), protected)
+            if result.status != attempt.status:
+                changed.add(attempt.conversation_id)
         except (ProjectProposalError, sqlite3.Error):
             logger.warning("Could not reconcile a Workspace write attempt.")
     try:
         cleanup = journal.awaiting_artifact_cleanup()
     except sqlite3.Error:
         logger.warning("Could not read settled Workspace writes awaiting cleanup.")
-        return
+        return changed
     for attempt_id in cleanup:
         try:
             attempt = journal.get(attempt_id)
-            await cleanup_project_write_artifacts(journal, attempt, lambda: workspace_for(attempt.conversation_id), protected)
+            result = await cleanup_project_write_artifacts(
+                journal, attempt, lambda: workspace_for(attempt.conversation_id), protected,
+            )
+            if result.artifacts_cleaned_at != attempt.artifacts_cleaned_at:
+                changed.add(attempt.conversation_id)
         except (ProjectProposalError, sqlite3.Error):
             logger.warning("Could not resume Workspace write artifact cleanup.")
+    return changed

@@ -5,6 +5,8 @@ authorizes cleanup, even when the previous transcript is no longer readable.
 """
 
 import json
+import logging
+import sqlite3
 from collections import Counter
 from collections.abc import Iterator
 from hashlib import sha256
@@ -12,11 +14,14 @@ from typing import TYPE_CHECKING
 
 from models.conversation import Conversation
 from models.message import Message
-from services.project_checkpoint_store import release_checksum
+from services.project_checkpoint_store import reclaim_checkpoint_entries, release_checksum
 from services.work_run_store import TERMINAL_STATES, WorkContextUnavailableError, WorkRunStore, work_metadata_query
 
 if TYPE_CHECKING:
     from services.conversation_service import ConversationManager
+
+
+logger = logging.getLogger(__name__)
 
 
 def _fingerprint(messages: list[Message], end: int) -> str:
@@ -36,14 +41,15 @@ class CheckpointReferences:
         self.store = store
         self.manager = manager
 
-    def _runs(self, owner: str, *, pending_only: bool = False) -> Iterator[dict]:
+    def _runs(self, owner: str, *, state: str | None = None) -> Iterator[dict]:
         """Read only checkpoint-bearing terminal runs without expiring or changing live work."""
         db = self.store.connection
-        pending = (" AND CASE WHEN json_valid(r.data) THEN "
-                   "json_extract(r.data, '$.checkpoint_release.state') END='pending'") if pending_only else ""
+        condition = (" AND CASE WHEN json_valid(r.data) THEN "
+                     "json_extract(r.data, '$.checkpoint_release.state') END=?") if state else ""
         identities = db.execute(
             "SELECT id FROM work_runs r WHERE conversation_id=? "
-            f"AND EXISTS (SELECT 1 FROM work_checkpoint_entries c WHERE c.run_id=r.id){pending}", (owner,),
+            "AND EXISTS (SELECT 1 FROM work_checkpoint_entries c WHERE c.run_id=r.id "
+            f"AND c.reclaimed_at IS NULL){condition}", (owner, state) if state else (owner,),
         ).fetchall()
         for identity, in identities:
             row = db.execute(f"{work_metadata_query()} WHERE id=?", (identity,)).fetchone()
@@ -71,7 +77,7 @@ class CheckpointReferences:
         db = self.store.connection
         if not self.manager.matches_saved_transcript(conversation) or not db.execute(
             "SELECT 1 FROM work_runs r JOIN work_checkpoint_entries c ON r.id=c.run_id "
-            "WHERE r.conversation_id=? LIMIT 1", (conversation.id,),
+            "WHERE r.conversation_id=? AND c.reclaimed_at IS NULL LIMIT 1", (conversation.id,),
         ).fetchone():
             return False
         old = conversation.messages
@@ -102,13 +108,13 @@ class CheckpointReferences:
                     "state": "pending", "version": conversation.version + 1, "length": len(replacement),
                     "prefix": proof, "adopted": adopted,
                 })
-        return proof is not None
+        return True
 
     def _reconcile_locked(self, conversation: Conversation) -> None:
         """Resolve pending release records inside an active write transaction."""
         messages = conversation.messages
         prefixes = {}
-        for run in self._runs(conversation.id, pending_only=True):
+        for run in self._runs(conversation.id, state="pending"):
             release = run.get("checkpoint_release")
             if not isinstance(release, dict) or release.get("state") != "pending":
                 continue
@@ -137,13 +143,35 @@ class CheckpointReferences:
         with db:
             db.execute("BEGIN IMMEDIATE")
             self._reconcile_locked(conversation)
+        self.reclaim(conversation)
+
+    def reclaim(self, conversation: Conversation) -> None:
+        """Retry each durable release independently while preserving restored or unreadable branches."""
+        db = self.store.connection
+        for run in self._runs(conversation.id, state="released"):
+            release = run["checkpoint_release"]
+            if (conversation.version < release["version"]
+                    or not self.manager.matches_saved_transcript(conversation)
+                    or any(message.run_id == run["id"] for message in conversation.messages)):
+                continue
+            turn = run["snapshot"]["source_message"]["turn_id"]
+            if not release["adopted"] and any(message.turn_id == turn for message in conversation.messages):
+                continue
+            try:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    reclaim_checkpoint_entries(self.store.write_journal, run)
+            except (sqlite3.Error, KeyError, ValueError, TypeError, OverflowError, RecursionError):
+                # The committed release and intact originals form the durable retry queue.
+                logger.warning("File checkpoint reclamation deferred for run %s", run["id"])
 
     def retry(self) -> None:
         """Retry interrupted branch commits without inferring ownership from missing files."""
         owners = self.store.connection.execute(
             "SELECT DISTINCT conversation_id FROM work_runs r WHERE EXISTS "
-            "(SELECT 1 FROM work_checkpoint_entries c WHERE c.run_id=r.id) AND CASE WHEN json_valid(data) "
-            "THEN json_extract(data, '$.checkpoint_release.state') END='pending'"
+            "(SELECT 1 FROM work_checkpoint_entries c WHERE c.run_id=r.id AND c.reclaimed_at IS NULL) "
+            "AND CASE WHEN json_valid(data) THEN json_extract(data, '$.checkpoint_release.state') END "
+            "IN ('pending', 'released')"
         ).fetchall()
         for owner, in owners:
             conversation = self.manager.get(owner)

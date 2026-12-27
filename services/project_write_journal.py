@@ -969,6 +969,17 @@ class ProjectWriteJournal:
 
     def resolved_family(self, attempt: ProjectWriteAttempt, *, allow_retained: bool = True) -> tuple[str, ...]:
         """Find a completely settled, verified family with no outstanding artifact obligations."""
+        identities = self._settled_family(attempt, allow_retained=allow_retained)
+        if identities and self._checkpoint_retained_for_siblings(self.get(identities[0])):
+            return ()
+        return identities
+
+    def checkpoint_settled(self, attempt: ProjectWriteAttempt) -> bool:
+        """Check one forward write and its inverses without authorizing receipt deletion."""
+        return attempt.undo_of is None and bool(self._settled_family(attempt, allow_retained=True))
+
+    def _settled_family(self, attempt: ProjectWriteAttempt, *, allow_retained: bool) -> tuple[str, ...]:
+        """Verify publication and custody before the caller evaluates shared checkpoint paths."""
         if self.get(attempt.id) != attempt:
             raise ProjectProposalError("project_write_recovery_changed")
         root = attempt
@@ -1024,8 +1035,6 @@ class ProjectWriteJournal:
         )}
         if dispatch_ids != set(identities):
             raise ProjectProposalError("project_write_journal_unavailable")
-        if self._checkpoint_retained_for_siblings(root):
-            return ()
         return tuple(identities)
 
     def _checkpoint_retained_for_siblings(self, root: ProjectWriteAttempt) -> bool:

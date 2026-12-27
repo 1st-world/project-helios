@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import replace
+from datetime import datetime, timezone
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
@@ -31,7 +32,7 @@ CREATE TABLE IF NOT EXISTS work_checkpoint_entries (
     run_id TEXT NOT NULL, path_key TEXT NOT NULL,
     attempt_id TEXT NOT NULL REFERENCES work_project_writes(id) ON DELETE CASCADE,
     turn_id TEXT NOT NULL, base_version INTEGER NOT NULL CHECK(base_version >= 0),
-    content BLOB, security BLOB, modified_ns TEXT, checksum TEXT NOT NULL,
+    content BLOB, security BLOB, modified_ns TEXT, checksum TEXT NOT NULL, reclaimed_at TEXT,
     PRIMARY KEY (run_id, path_key),
     CHECK ((content IS NULL AND security IS NULL AND modified_ns IS NULL) OR
            (typeof(content) = 'blob' AND length(content) <= {MAX_TARGET_BYTES}
@@ -39,12 +40,15 @@ CREATE TABLE IF NOT EXISTS work_checkpoint_entries (
             AND modified_ns IS NOT NULL))
 )
 """
-_COLUMNS = "run_id, path_key, attempt_id, turn_id, base_version, content, security, modified_ns, checksum"
+_CAPTURE_COLUMNS = "run_id, path_key, attempt_id, turn_id, base_version, content, security, modified_ns, checksum"
+_COLUMNS = _CAPTURE_COLUMNS + ", reclaimed_at"
 
 
-def initialize_checkpoints(db: sqlite3.Connection) -> None:
+def initialize_checkpoints(db: sqlite3.Connection, *, upgrade: bool = False) -> None:
     """Create storage after any legacy journal rebuild, within the schema transaction."""
     db.execute(CHECKPOINT_SCHEMA)
+    if upgrade:
+        db.execute("ALTER TABLE work_checkpoint_entries ADD COLUMN reclaimed_at TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS work_checkpoint_attempt ON work_checkpoint_entries(attempt_id)")
     db.execute(f"SELECT {_COLUMNS} FROM work_checkpoint_entries LIMIT 0")
 
@@ -101,9 +105,17 @@ def validate_checkpoint_release(run: dict) -> None:
         raise ValueError("Invalid file checkpoint release.")
 
 
-def _decode(journal: ProjectWriteJournal, row: tuple, run: dict | None) -> tuple[ProjectWriteAttempt, CheckpointEntry]:
+def _reclaimed_checksum(row: tuple, reference: str, reclaimed_at: str) -> str:
+    """Bind an intentional removal to the original path, receipt, turn and time."""
+    fields = ["checkpoint-reclaimed-v1", *row[:5], reference, reclaimed_at]
+    return sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+
+def _decode(
+    journal: ProjectWriteJournal, row: tuple, run: dict | None,
+) -> tuple[ProjectWriteAttempt, CheckpointEntry | None]:
     """Verify private bytes against the journal even after the original run has gone."""
-    run_id, key, identity, turn, version, data, security, modified, checksum = row
+    run_id, key, identity, turn, version, data, security, modified, checksum, reclaimed = row
     attempt = journal.get(identity)
     if (attempt.run_id != run_id or attempt.undo_of is not None or type(version) is not int or version < 0
             or Message.validate_turn_id(turn) != turn or (run is not None and (
@@ -112,6 +124,13 @@ def _decode(journal: ProjectWriteJournal, row: tuple, run: dict | None) -> tuple
                 or _owner(run) != (turn, version)))):
         raise ValueError("Invalid checkpoint binding.")
     base, = (base for base in (attempt.base, attempt.destination) if base and base.path.casefold() == key)
+    if reclaimed is not None:
+        if (attempt.status != "applied" or any(value is not None for value in (data, security, modified))
+                or not isinstance(reclaimed, str) or datetime.fromisoformat(reclaimed).tzinfo is None
+                or (run is not None and run.get("checkpoint_release", {}).get("state") != "released")
+                or checksum != _reclaimed_checksum(row, base.reference, reclaimed)):
+            raise ValueError("Invalid checkpoint reclamation.")
+        return attempt, None
     timestamp = None if modified is None else int(modified)
     entry = CheckpointEntry(base, data, security, timestamp)
     if ((timestamp is not None and str(timestamp) != modified)
@@ -139,7 +158,7 @@ def _confirmed_entry(journal: ProjectWriteJournal, run: dict, path: str) -> Chec
         return None
     try:
         attempt, entry = _decode(journal, row, run)
-        if attempt.status != "applied":
+        if attempt.status != "applied" or entry is None:
             raise ValueError("Unconfirmed checkpoint.")
         return entry
     except (KeyError, ValueError, TypeError, OverflowError):
@@ -185,7 +204,7 @@ def reserve_checkpoint(
         # NTFS timestamps can exceed SQLite's signed 64-bit nanosecond range.
         modified = None if entry.modified_ns is None else str(entry.modified_ns)
         result = db.execute(
-            f"INSERT INTO work_checkpoint_entries ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            f"INSERT INTO work_checkpoint_entries ({_CAPTURE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (run["id"], entry.base.path.casefold(), attempt.id, turn, version, entry.data,
              entry.security, modified, _checksum(attempt, turn, version, entry)),
         )
@@ -216,19 +235,62 @@ def checkpoint_keys_for_release(journal: ProjectWriteJournal, root: ProjectWrite
         for row in rows:
             if not keys:
                 run = _stored_owner(journal.connection, root.run_id)
-            attempt, entry = _decode(journal, row, run)
+            attempt, _ = _decode(journal, row, run)
             if attempt != root or root.status not in {"applied", "needs_recovery"}:
                 raise ValueError("Invalid checkpoint owner.")
-            keys.add(entry.base.path.casefold())
+            # Surviving siblings still need the marker to distinguish cleanup from data loss.
+            keys.add(row[1])
     except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
         raise ProjectProposalError("project_write_journal_unavailable") from None
     return keys
 
 
-def check_checkpoint_storage(journal: ProjectWriteJournal, *, deep: bool) -> None:
+def reclaim_checkpoint_entries(journal: ProjectWriteJournal, run: dict) -> int:
+    """Reclaim detached first states only when every dependent publication is settled."""
+    db = journal.connection
+    if (not db.in_transaction or run.get("checkpoint_release", {}).get("state") != "released"
+            or _stored_owner(db, run["id"]) != run):
+        raise ValueError("Unconfirmed checkpoint release.")
+    required = set()
+    held = set()
+    for identity, in db.execute(
+        "SELECT id FROM work_project_writes WHERE run_id=? AND undo_of IS NULL", (run["id"],),
+    ):
+        attempt = journal.get(identity)
+        if attempt.conversation_id != run["conversation_id"]:
+            raise ValueError("Invalid checkpoint receipt owner.")
+        paths = {path.casefold() for path in attempt.affected_paths}
+        if attempt.status in {"pending", "needs_recovery", "applied"}:
+            required.update(paths)
+        if attempt.status in {"pending", "needs_recovery"} or not journal.checkpoint_settled(attempt):
+            held.update(paths)
+    now = datetime.now(timezone.utc).isoformat()
+    updates = []
+    for row in db.execute(f"SELECT {_COLUMNS} FROM work_checkpoint_entries WHERE run_id=?", (run["id"],)):
+        attempt, entry = _decode(journal, row, run)
+        key = row[1]
+        if key not in required or attempt.status not in {"pending", "applied", "needs_recovery"}:
+            raise ValueError("Unexpected checkpoint entry.")
+        required.remove(key)
+        if entry is not None and key not in held:
+            updates.append((now, _reclaimed_checksum(row, entry.base.reference, now), run["id"], key))
+    if required:
+        raise ValueError("Missing checkpoint original.")
+    if updates:
+        result = db.executemany(
+            "UPDATE work_checkpoint_entries SET content=NULL, security=NULL, modified_ns=NULL, "
+            "reclaimed_at=?, checksum=? WHERE run_id=? AND path_key=? AND reclaimed_at IS NULL", updates,
+        )
+        if result.rowcount != len(updates):
+            raise ValueError("Incomplete checkpoint reclamation.")
+    return len(updates)
+
+
+def check_checkpoint_storage(journal: ProjectWriteJournal, *, deep: bool, legacy: bool = False) -> None:
     """Verify captures without exposing their contents or requiring a surviving conversation."""
     db = journal.connection
-    query = f"SELECT {_COLUMNS} FROM work_checkpoint_entries"
+    columns = _CAPTURE_COLUMNS + ", NULL" if legacy else _COLUMNS
+    query = f"SELECT {columns} FROM work_checkpoint_entries"
     seen = set()
     for row in db.execute(query if deep else query + " LIMIT 0"):
         check_local_cancelled()

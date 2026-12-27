@@ -343,9 +343,11 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
                 async def recover_project_writes_on_startup() -> None:
                     """Serialize startup reconciliation with explicit recovery decisions."""
                     async with runtime.project_write_recovery_lock:
-                        await reconcile_interrupted_project_writes(
+                        changed = await reconcile_interrupted_project_writes(
                             runtime.work_run_store.write_journal, project_write_workspace, project_protected_paths(),
                         )
+                        for owner_id in changed:
+                            retry_released_checkpoints(owner_id)
 
                 with bind_runtime(runtime):
                     write_recovery = asyncio.create_task(recover_project_writes_on_startup())
@@ -2576,6 +2578,17 @@ def project_write_workspace(conversation_id: str) -> WorkspaceService | None:
     return runtime.conversation_workspaces.for_conversation(conversation) if conversation is not None else None
 
 
+def retry_released_checkpoints(conversation_id: str) -> None:
+    """Recheck branch eligibility after a durable decision without changing its result on failure."""
+    manager = current_runtime().conversation_manager
+    owner = manager.get(conversation_id)
+    if owner is not None and manager.checkpoint_references is not None:
+        try:
+            manager.checkpoint_references.reclaim(owner)
+        except sqlite3.Error:
+            logger.warning("File checkpoint reclamation deferred after a Workspace decision.")
+
+
 def project_undo_edit_review(attempt: ProjectWriteAttempt) -> dict | None:
     """Resolve the sealed edit review for the original model write, when required."""
     if attempt.kind != "edit":
@@ -2677,6 +2690,8 @@ async def decide_write_undo(
     try:
         result = await until_disconnect(request, apply)
         public_result = journal.public_undo_result(result)
+        if result.kind == "restore" and result.status == "applied":
+            retry_released_checkpoints(result.conversation_id)
     except WorkContextUnavailableError:
         raise HTTPException(status_code=409, headers=headers, detail={
             "code": "project_undo_review_unavailable", "message": "The saved edit review could not be verified.",
@@ -2783,6 +2798,7 @@ async def decide_write_recovery(
                 result = await decide_project_write_recovery(
                     journal, review, payload.action, payload.expected_revision, workspace_for, protected,
                 )
+                retry_released_checkpoints(result.conversation_id)
             finally:
                 operation.close()
     except (ProjectProposalError, ProjectReadError, RecoveryError) as exc:
@@ -3437,6 +3453,7 @@ async def decide_workspace_write_recovery(
                     count = journal.forget_resolved_family(review.attempt, review.resolved_family, allow_retained=False)
                     return {"id": attempt_id, "forgotten": count}
                 result = await decide_project_write_recovery(journal, review, payload.action, payload.expected_revision, workspace_for, protected)
+                retry_released_checkpoints(result.conversation_id)
                 return {"id": attempt_id, "result": result.public_undo_result() if result.undo_of is not None else result.public_result()}
 
     with selected_write_errors("Workspace write") as headers:
@@ -3507,6 +3524,12 @@ async def decide_retained_original(
         """Resolve the same live Workspace, including a browser draft without a conversation."""
         return selected_write_workspace(conversation_id, workspace_session_id, workspace_revision)
 
+    def after_retention(review: RetainedOriginalReview) -> dict:
+        """Retry a released branch when its retained original no longer holds the path."""
+        if review.state in {"discarded", "restored", "original_missing"}:
+            retry_released_checkpoints(review.attempt.conversation_id)
+        return retained_original_payload(review)
+
     async def apply() -> dict | None:
         """Serialize decisions with inverse publication and recovery while holding local authority."""
         async with runtime.project_write_recovery_lock:
@@ -3520,7 +3543,7 @@ async def decide_retained_original(
                     if restored is None:
                         return None
                     review, result = restored
-                    return {**retained_original_payload(review), "result": result.public_undo_result()}
+                    return {**after_retention(review), "result": result.public_undo_result()}
                 if payload.action == "discard":
                     review = await discard_retained_original(
                         journal, attempt_id, payload.expected_revision, workspace_for, protected,
@@ -3542,7 +3565,7 @@ async def decide_retained_original(
                     review = await recheck_retained_restoration(
                         journal, review, workspace_for, protected, owner_removed=write_attempt_owner_removed,
                     )
-                return retained_original_payload(review) if review is not None else None
+                return after_retention(review) if review is not None else None
 
     with selected_write_errors("retained original") as headers:
         result = await until_disconnect(request, apply)
