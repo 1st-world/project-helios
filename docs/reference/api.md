@@ -50,6 +50,16 @@ The non-cacheable response includes the conversation `version`, `user_index`, in
 
 `file_state` is `changes` for outstanding applied writes and `none` when no such writes remain. Incomplete evidence sets `file_state` to `unknown`. The `reasons` list distinguishes damaged or missing records (`unverified_history`), missing turn identity (`unverified_turn`), and uncertain write or inverse outcomes, including conflicts (`unresolved_write`). In that case `paths` can be incomplete. Review reads saved history only. It neither verifies current Workspace files nor reserves or performs a rewind.
 
+### Conversation-only rewind
+
+`POST /api/conversations/{conversation_id}/messages/{message_index}/rewind` takes the review request fields plus `expected_revision` from the review and `replace_draft` set to `true`. Confirm draft replacement before submitting. The server removes the selected prompt and all later messages, leaving Workspace files unchanged. It makes no Provider request.
+
+The non-cacheable response contains the updated `conversation` and an unsent `draft` with `content`, verified `attachment_sources`, and zero-based `unavailable_indices` in the original selection. Use the new `draft_id` to renew the upload selection. Replace the previous draft only after success.
+
+HTTP `409` covers missing consent (`draft_confirmation_required`), a changed scope (`rewind_review_changed`), a stale conversation, a Workspace change during attachment checks (`attachment_workspace_changed`), or conflicting activity, including paused work and pending approvals.
+
+A missing or damaged upload is omitted from the draft and listed in `unavailable_indices`. A storage failure during draft preparation or transcript saving returns HTTP `503` (`rewind_unavailable`). If the server detects a disconnect during attachment checks, it cancels the rewind (HTTP `499`). Both failures leave the conversation intact.
+
 ### Conversation model selection
 
 Conversation JSON stores the next response's `profile_id` and an independent `profile_revision`, while credentials and connection settings remain in the shared profile registry. A new conversation captures the active profile at creation, and later active-profile changes do not retarget it. Saving a model choice leaves the transcript `version`, memory, Workspace, messages, and conversation recency unchanged.

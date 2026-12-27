@@ -384,6 +384,18 @@ class ConversationManager:
         self._replace_branch(conversation, changes)
         return conversation
 
+    def rewind_to_prompt(self, conversation: Conversation, index: int, version: int) -> bool:
+        """Save the reviewed prefix without releasing originals for changes left on disk."""
+        if (conversation.version != version or not 0 <= index < len(conversation.messages)
+                or conversation.messages[index].role != "user" or not self.matches_saved_transcript(conversation)):
+            return False
+        self._recover_proposals_before_branch_change(conversation)
+        changes = {"messages": conversation.messages[:index]}
+        if conversation.summarized_message_count > index:
+            changes.update(memory_summary="", summarized_message_count=0)
+        self._commit_changes(conversation, **changes)
+        return True
+
     def _replace_branch(self, conversation: Conversation, changes: dict) -> None:
         """Keep both old and new branch evidence across the atomic transcript save."""
         self._recover_proposals_before_branch_change(conversation)

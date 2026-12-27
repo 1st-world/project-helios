@@ -16,7 +16,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, ClassVar, Literal
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import anyio
 from fastapi import (
@@ -868,6 +868,13 @@ class RewindReviewRequest(BaseModel):
     turn_id: str | None
     created_at: str
     content_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+class ConversationRewindRequest(RewindReviewRequest):
+    """Require a reviewed scope and explicit consent to replace the composer draft."""
+
+    expected_revision: str = Field(pattern="^[0-9a-f]{64}$")
+    replace_draft: bool = Field(strict=True)
 
 
 class EditMessageRequest(BaseModel):
@@ -3004,9 +3011,8 @@ async def delete_conversation(conversation_id: str):
     return {"deleted": True}
 
 
-@router.post("/api/conversations/{conversation_id}/messages/{message_index}/rewind-review")
-async def review_conversation_rewind(conversation_id: str, message_index: int, payload: RewindReviewRequest):
-    """Review the inclusive suffix without reserving a rewind or opening Workspace files."""
+def checked_rewind_scope(conversation_id: str, message_index: int, payload: RewindReviewRequest):
+    """Bind review and execution to the same saved prompt and work history."""
     runtime = current_runtime()
     manager = runtime.conversation_manager
     conversation = manager.get(conversation_id)
@@ -3033,7 +3039,89 @@ async def review_conversation_rewind(conversation_id: str, message_index: int, p
         }) from None
     if not manager.matches_saved_transcript(conversation):
         raise changed
-    return JSONResponse(review, headers=headers)
+    return conversation, review
+
+
+@router.post("/api/conversations/{conversation_id}/messages/{message_index}/rewind-review")
+async def review_conversation_rewind(conversation_id: str, message_index: int, payload: RewindReviewRequest):
+    """Review the inclusive suffix without reserving a rewind or opening Workspace files."""
+    _, review = checked_rewind_scope(conversation_id, message_index, payload)
+    return JSONResponse(review, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api/conversations/{conversation_id}/messages/{message_index}/rewind")
+async def rewind_conversation(
+    conversation_id: str, message_index: int, payload: ConversationRewindRequest, request: Request,
+):
+    """Restore the conversation alone and hand the prompt to a fresh unsent draft."""
+    runtime = current_runtime()
+    headers = {"Cache-Control": "no-store"}
+
+    def verify():
+        """Repeat all branch and activity checks after any asynchronous file checks."""
+        conversation, review = checked_rewind_scope(conversation_id, message_index, payload)
+        if review["revision"] != payload.expected_revision:
+            raise HTTPException(status_code=409, headers=headers, detail={
+                "code": "rewind_review_changed", "message": "Review the affected turns again.",
+            })
+        blocker = conversation_cleanup_blocker(conversation_id)
+        if blocker:
+            raise HTTPException(status_code=409, headers=headers, detail={
+                "code": blocker, "message": "Resolve the pending conversation activity before undoing turns.",
+            })
+        return conversation
+
+    if not payload.replace_draft:
+        raise HTTPException(status_code=409, headers=headers, detail={
+            "code": "draft_confirmation_required", "message": "Confirm replacement of the current draft.",
+        })
+    conversation = verify()
+    prompt = conversation.messages[message_index]
+    sources = prompt.attachment_sources
+    available, unavailable = [], []
+    draft_id = str(uuid4())
+    store = runtime.attachment_store
+    leased = False
+    committed = False
+    try:
+        if sources:
+            attachments = copy(runtime.attachment_service)
+            workspace = copy(resolve_workspace(conversation_id))
+            attachments.workspace = workspace
+            available, unavailable = await until_disconnect(request, run_local, attachments.draft_sources, sources)
+            conversation = verify()
+            if any(source["source"] == "workspace" for source in sources):
+                require_workspace_revision(workspace.revision, workspace.session_id, resolve_workspace(conversation_id))
+            uploads = [source["attachment_id"] for source in available if source["source"] == "upload"]
+            if uploads:
+                store.replace_draft(draft_id, uploads)
+                leased = True
+        committed = runtime.conversation_manager.rewind_to_prompt(
+            conversation, message_index, payload.expected_conversation_version,
+        )
+        if not committed:
+            raise HTTPException(status_code=409, headers=headers, detail={
+                "code": "conversation_changed", "message": "Reload the conversation and review it again.",
+            })
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), **headers}
+        raise
+    except (OSError, sqlite3.Error, AttachmentError) as exc:
+        raise HTTPException(status_code=503, headers=headers, detail={
+            "code": "rewind_unavailable", "message": "Could not save the restored conversation and draft.",
+        }) from exc
+    finally:
+        if leased and not committed:
+            try:
+                store.replace_draft(draft_id, [], close=True)
+            except (OSError, sqlite3.Error, AttachmentError):
+                logger.exception("Could not release temporary rewind draft for %s", conversation_id)
+    runtime.context_recovery.forget_conversation(conversation_id)
+    return JSONResponse({
+        "conversation": conversation.to_dict(),
+        "draft": {"draft_id": draft_id, "content": prompt.content, "attachment_sources": available,
+                  "unavailable_indices": unavailable},
+    }, headers=headers)
 
 
 @router.patch("/api/conversations/{conversation_id}/messages/{message_index}")

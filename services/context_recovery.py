@@ -196,7 +196,7 @@ class ContextRecoveryRegistry:
         )
 
     def forget_conversation(self, conversation_id: str) -> None:
-        """Drop retry receipts after their conversation has been deleted."""
+        """Drop retry receipts after conversation deletion or rewind."""
         self._discard({
             key for key, ticket in self._tickets.items()
             if getattr(ticket.data.get("conversation"), "id", None) == conversation_id

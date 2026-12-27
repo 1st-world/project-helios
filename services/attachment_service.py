@@ -137,6 +137,40 @@ class AttachmentService:
             return []
         return list(self.protected()) if callable(self.protected) else list(self.protected)
 
+    def draft_sources(self, sources: list[dict]) -> tuple[list[dict], list[int]]:
+        """Check saved prompt references without parsing files or preparing model input."""
+        available = []
+        unavailable = []
+        workspace = self.workspace
+        access = None
+        for index, source in enumerate(sources):
+            check_local_cancelled()
+            try:
+                if source["source"] == "upload" and self.store is not None:
+                    self.store.validate_originals([source["attachment_id"]])
+                elif (source["source"] == "workspace" and workspace.root is not None
+                      and source.get("workspace_revision") == workspace.revision
+                      and source.get("workspace_session_id") == workspace.session_id):
+                    if access is None:
+                        access = ProjectAccess(workspace.root, self._protected_paths(), options=workspace.read_options)
+                    if access.root != workspace.root:
+                        raise ProjectReadError("workspace_changed")
+                    with access.open_file(access.resolve(source["path"], policy=True), policy=True):
+                        pass
+                else:
+                    unavailable.append(index)
+                    continue
+                available.append(source)
+            except AttachmentError as exc:
+                if exc.code not in {"attachment_source_missing", "attachment_source_damaged"}:
+                    raise
+                unavailable.append(index)
+            except (OSError, ValueError) as exc:
+                if source["source"] == "upload" and not isinstance(exc, FileNotFoundError):
+                    raise
+                unavailable.append(index)
+        return available, unavailable
+
     def prepare(self, paths: list[str]) -> PreparedAttachments:
         """Preserve the legacy workspace-relative selection interface."""
         return self.prepare_sources([

@@ -177,6 +177,10 @@ The review compares terminal output with parsed calls and checks that the origin
 
 The review follows applied inverses, including restoration of a file removed by undoing a creation. A replaced turn with only verified `unchanged` writes can be excluded even without a checkpoint release. The revision covers the transcript and reported scope. Original file availability and live Workspace contents remain outside this review.
 
+Conversation-only rewind rechecks the reviewed scope and activity after attachment validation. It checks upload integrity and Workspace session, revision, and read access. A new draft protects available uploads before the transcript releases them. A failed save rolls back the transcript and releases the temporary draft.
+
+The [conversation manager](../../services/conversation_service.py) saves the prefix before the prompt, advances the version, and clears any summary that extends beyond the prefix. A successful rewind invalidates retry tickets. Later requests use the remaining messages and their linked observations. Billing records, run history, write receipts, and checkpoint originals remain intact.
+
 Before a publisher can replace a file, the [write journal](../../services/project_write_journal.py) commits one attempt bound to the approved call. It saves the review checksum, before and after file digests, original target evidence, and staging file identity. The recorded stage must match the original file's mode and attributes. The evidence checksum binds the attempt ID, call identifiers, and lock key to the evidence without storing file contents.
 
 Duplicate calls return the existing attempt. The journal blocks a new write to any directory entry reserved by a `pending` or unacknowledged `needs_recovery` attempt. It checks the lock keys in both the row and its sealed evidence within the reservation transaction. The keys fold the file names' case and preserve the approved paths' spelling in the review. A rename reserves its source and destination together. Separate unique indexes also constrain pending source and destination keys. Unresolved records survive run or conversation deletion.

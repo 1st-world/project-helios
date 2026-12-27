@@ -50,6 +50,16 @@ Microsoft의 [Foundry REST 참조](https://learn.microsoft.com/en-us/rest/api/mi
 
 아직 되돌리지 않은 쓰기가 있으면 `file_state`는 `changes`, 없으면 `none`입니다. 근거가 불완전하면 `file_state`는 `unknown`입니다. `reasons`에서 기록 손상·누락(`unverified_history`), 턴 ID 누락(`unverified_turn`), 충돌 등으로 인한 쓰기·역변경 결과 미확정(`unresolved_write`)을 구분합니다. 이때 `paths`에는 일부 경로만 포함될 수 있습니다. 검토는 저장된 이력만 읽으며 현재 Workspace 파일 확인이나 되돌리기 예약·실행은 수행하지 않습니다.
 
+### 대화만 되돌리기
+
+`POST /api/conversations/{conversation_id}/messages/{message_index}/rewind`에는 범위 검토 요청 필드와 함께 검토 결과의 `revision`을 `expected_revision`으로 보냅니다. 기존 초안을 교체할지 확인한 뒤 `replace_draft`를 `true`로 지정합니다. 서버는 선택한 질문부터 마지막 메시지까지 삭제하고 Workspace 파일은 그대로 둡니다. Provider를 호출하지 않습니다.
+
+캐시하지 않는 응답에는 갱신된 `conversation`과 전송하지 않은 초안 `draft`가 포함됩니다. 초안에는 질문 원문 `content`, 검증된 `attachment_sources`, 사용할 수 없는 첨부의 원래 위치 `unavailable_indices`(0부터 시작)가 있습니다. 새 `draft_id`로 업로드 선택을 갱신합니다. 요청에 성공한 뒤에만 기존 초안을 교체합니다.
+
+초안 교체 미동의(`draft_confirmation_required`), 검토 범위 변경(`rewind_review_changed`), 대화 변경, 첨부 검사 중 Workspace 변경(`attachment_workspace_changed`), 진행 중인 요청이나 일시 중지·승인 대기 등 작업 충돌에는 HTTP `409`를 반환합니다.
+
+누락되거나 손상된 업로드는 초안에서 제외하고 원래 위치를 `unavailable_indices`에 표시합니다. 초안 준비나 대화 저장 중 저장소 오류가 발생하면 HTTP `503`(`rewind_unavailable`)을 반환합니다. 첨부 검사 중 서버가 연결 종료를 감지하면 되돌리기를 취소합니다(HTTP `499`). 두 오류 모두 대화를 그대로 유지합니다.
+
 ### 대화별 모델 선택
 
 대화 JSON은 다음 응답에 사용할 `profile_id`와 독립적인 `profile_revision`을 저장하며, 자격 증명과 연결 설정은 공유 프로필 저장소에 보관합니다. 새 대화는 생성 시점의 활성 프로필을 초깃값으로 저장하므로 이후 활성 프로필을 바꿔도 기존 선택은 바뀌지 않으며, 모델 선택을 저장해도 본문 `version`, 메모리, Workspace, 메시지, 대화 정렬 시각은 유지됩니다.
