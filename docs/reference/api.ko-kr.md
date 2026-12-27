@@ -42,6 +42,14 @@ Microsoft의 [Foundry REST 참조](https://learn.microsoft.com/en-us/rest/api/mi
 
 기본 상태 확인과 CRUD 라우트(`GET /api/health`, `/api/profiles/*`, `GET` / `POST /api/conversations`, `PATCH` / `DELETE /api/conversations/{conversation_id}`, `PATCH /api/conversations/{conversation_id}/messages/{message_index}`)의 요청·응답 스키마는 실행 중인 서버의 `/docs` 웹 페이지에서 확인할 수 있으며, 아래에서는 선택 상태, 스트리밍 옵션, 충돌 방지 규칙을 다룹니다.
 
+### 대화 되돌리기 범위 검토
+
+`POST /api/conversations/{conversation_id}/messages/{message_index}/rewind-review`는 선택한 사용자 메시지부터 마지막 턴까지 검토합니다. `expected_conversation_version`, `turn_id`(ID가 없는 이전 질문은 null), 저장된 그대로의 `created_at`, `content_sha256`(원문을 UTF-8로 인코딩한 뒤 계산한 소문자 SHA-256 해시)을 보냅니다. 대화가 없으면 HTTP `404`, 저장된 대화나 질문이 일치하지 않으면 HTTP `409`(`conversation_changed`), 작업 데이터베이스를 읽을 수 없으면 HTTP `503`(`rewind_review_unavailable`)을 반환합니다.
+
+캐시하지 않는 응답에는 대화 버전 `version`, 질문 위치 `user_index`, 선택한 질문을 포함한 턴 수 `turn_count`, 검토 리비전 `revision`과 관련 실행 목록 `runs`가 포함됩니다. 각 실행에는 상태와 답변 채택 여부, 처리 순서에 따른 쓰기 목록이 표시됩니다. 각 쓰기는 상대 경로와 `effect`(`applied`, `reverted`, `unchanged`, `unknown`)를 제공합니다.
+
+아직 되돌리지 않은 쓰기가 있으면 `file_state`는 `changes`, 없으면 `none`입니다. 근거가 불완전하면 `file_state`는 `unknown`입니다. `reasons`에서 기록 손상·누락(`unverified_history`), 턴 ID 누락(`unverified_turn`), 충돌 등으로 인한 쓰기·역변경 결과 미확정(`unresolved_write`)을 구분합니다. 이때 `paths`에는 일부 경로만 포함될 수 있습니다. 검토는 저장된 이력만 읽으며 현재 Workspace 파일 확인이나 되돌리기 예약·실행은 수행하지 않습니다.
+
 ### 대화별 모델 선택
 
 대화 JSON은 다음 응답에 사용할 `profile_id`와 독립적인 `profile_revision`을 저장하며, 자격 증명과 연결 설정은 공유 프로필 저장소에 보관합니다. 새 대화는 생성 시점의 활성 프로필을 초깃값으로 저장하므로 이후 활성 프로필을 바꿔도 기존 선택은 바뀌지 않으며, 모델 선택을 저장해도 본문 `version`, 메모리, Workspace, 메시지, 대화 정렬 시각은 유지됩니다.

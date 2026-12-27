@@ -42,6 +42,14 @@ Microsoft's [Foundry REST reference](https://learn.microsoft.com/en-us/rest/api/
 
 Standard health and CRUD routes (`GET /api/health`, `/api/profiles/*`, `GET` / `POST /api/conversations`, `PATCH` / `DELETE /api/conversations/{conversation_id}`, and `PATCH /api/conversations/{conversation_id}/messages/{message_index}`) expose their request and response schemas on the running server's `/docs` endpoint. The sections below specify selection state, streaming options, and conflict guards.
 
+### Conversation rewind review
+
+`POST /api/conversations/{conversation_id}/messages/{message_index}/rewind-review` reviews the selected user message and all later turns. Send `expected_conversation_version`, `turn_id` (null for a legacy prompt without an ID), the exact saved `created_at`, and `content_sha256` (lowercase SHA-256 of the unmodified UTF-8 text). A missing conversation returns HTTP `404`. A stale transcript or mismatched prompt returns HTTP `409` (`conversation_changed`). An unavailable work database returns HTTP `503` (`rewind_review_unavailable`).
+
+The non-cacheable response includes the conversation `version`, `user_index`, inclusive `turn_count`, a review `revision`, and associated `runs`. Each run reports its status, answer adoption, and ordered writes. Each write lists relative paths and an `effect` of `applied`, `reverted`, `unchanged`, or `unknown`.
+
+`file_state` is `changes` for outstanding applied writes and `none` when no such writes remain. Incomplete evidence sets `file_state` to `unknown`. The `reasons` list distinguishes damaged or missing records (`unverified_history`), missing turn identity (`unverified_turn`), and uncertain write or inverse outcomes, including conflicts (`unresolved_write`). In that case `paths` can be incomplete. Review reads saved history only. It neither verifies current Workspace files nor reserves or performs a rewind.
+
 ### Conversation model selection
 
 Conversation JSON stores the next response's `profile_id` and an independent `profile_revision`, while credentials and connection settings remain in the shared profile registry. A new conversation captures the active profile at creation, and later active-profile changes do not retarget it. Saving a model choice leaves the transcript `version`, memory, Workspace, messages, and conversation recency unchanged.

@@ -151,7 +151,7 @@ class CheckpointReferences:
         db = self.store.connection
         for run in self._runs(conversation.id, state="released"):
             if (not self.manager.matches_saved_transcript(conversation)
-                    or not self._detached(run, conversation.messages, conversation.version)):
+                    or not self.detached(run, conversation.messages, conversation.version)):
                 continue
             try:
                 with db:
@@ -162,7 +162,7 @@ class CheckpointReferences:
                 logger.warning("File checkpoint reclamation deferred for run %s", run["id"])
 
     @staticmethod
-    def _detached(run: dict, messages: list[Message], version: int) -> bool:
+    def detached(run: dict, messages: list[Message], version: int) -> bool:
         """Require the released branch to remain absent from the last verified transcript."""
         release = run["checkpoint_release"]
         turn = run["snapshot"]["source_message"]["turn_id"]
@@ -193,7 +193,7 @@ class CheckpointReferences:
                 release = run.get("checkpoint_release")
                 turn = run["snapshot"]["source_message"]["turn_id"]
                 if release:
-                    if release["state"] == "released" and self._detached(run, messages, saved_version):
+                    if release["state"] == "released" and self.detached(run, messages, saved_version):
                         self._record(run, {**release, "state": "deleted"})
                     continue
                 link = self.store.message_link(run, messages)

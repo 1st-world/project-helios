@@ -65,6 +65,7 @@ from services.context_budget import (
     ContextWindowExceeded,
     SummaryUnavailableError,
 )
+from services.conversation_rewind import review_rewind
 from services.conversation_service import (
     ConversationProfileConflictError,
     ConversationUnavailableError,
@@ -857,6 +858,16 @@ class ConversationProfileRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     profile_id: str = Field(min_length=1, strict=True)
     expected_profile_revision: int = Field(ge=0, strict=True)
+
+
+class RewindReviewRequest(BaseModel):
+    """Pin a review to the exact displayed user message without resending its text."""
+
+    model_config = ConfigDict(extra="forbid")
+    expected_conversation_version: int = Field(ge=0, strict=True)
+    turn_id: str | None
+    created_at: str
+    content_sha256: str = Field(pattern="^[0-9a-f]{64}$")
 
 
 class EditMessageRequest(BaseModel):
@@ -2991,6 +3002,38 @@ async def delete_conversation(conversation_id: str):
         raise HTTPException(status_code=404, detail="Conversation not found.")
     await collect_attachments(candidates)
     return {"deleted": True}
+
+
+@router.post("/api/conversations/{conversation_id}/messages/{message_index}/rewind-review")
+async def review_conversation_rewind(conversation_id: str, message_index: int, payload: RewindReviewRequest):
+    """Review the inclusive suffix without reserving a rewind or opening Workspace files."""
+    runtime = current_runtime()
+    manager = runtime.conversation_manager
+    conversation = manager.get(conversation_id)
+    headers = {"Cache-Control": "no-store"}
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.", headers=headers)
+    changed = HTTPException(status_code=409, headers=headers, detail={
+        "code": "conversation_changed", "message": "The conversation changed. Reload it before reviewing.",
+    })
+    if (conversation.version != payload.expected_conversation_version
+            or not 0 <= message_index < len(conversation.messages)
+            or not manager.matches_saved_transcript(conversation)):
+        raise changed
+    message = conversation.messages[message_index]
+    if (message.role != "user" or message.turn_id != payload.turn_id
+            or message.created_at.isoformat() != payload.created_at
+            or sha256(message.content.encode()).hexdigest() != payload.content_sha256):
+        raise changed
+    try:
+        review = review_rewind(runtime.work_run_store, conversation, message_index)
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, headers=headers, detail={
+            "code": "rewind_review_unavailable", "message": "Could not verify the saved work history.",
+        }) from None
+    if not manager.matches_saved_transcript(conversation):
+        raise changed
+    return JSONResponse(review, headers=headers)
 
 
 @router.patch("/api/conversations/{conversation_id}/messages/{message_index}")

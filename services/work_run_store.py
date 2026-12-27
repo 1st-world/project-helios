@@ -3735,10 +3735,13 @@ class WorkRunStore:
 
     def answer(self, run_id: str) -> str:
         """Read only the last response's visible text for atomic transcript adoption."""
-        run = self.get(run_id)
+        return self.read_answer(self.get(run_id))
+
+    def read_answer(self, run: dict) -> str:
+        """Read the final answer from a run snapshot without expiring work."""
         row = self.connection.execute(
             "SELECT outcome FROM model_steps WHERE run_id=? AND segment_id=? AND status='completed' "
-            "ORDER BY position DESC LIMIT 1", (run_id, self._segment_id(run)),
+            "ORDER BY position DESC LIMIT 1", (run["id"], self._segment_id(run)),
         ).fetchone()
         outcome = json.loads(row[0]) if row and row[0] else None
         if not outcome or outcome["function_calls"] or outcome["protocol_errors"]:

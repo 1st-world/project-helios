@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from config import PROJECT_ROOT
-from services.json_storage import decode_storage_json
+from services.checkpoint_evidence import committed_segments, verify_receipt_owner
 from services.project_proposal import ProjectProposalError
 from services.project_write_journal import ProjectWriteAttempt, ProjectWriteJournal
 from services.storage_diagnostics import StorageScan, require_work_tables
@@ -53,57 +53,6 @@ def _branch(run: dict, references: StorageReferences) -> str:
     return "ambiguous"
 
 
-def _segments(db: sqlite3.Connection, run: dict) -> set[str]:
-    """Identify committed segments in order, excluding abandoned or pending handoffs."""
-    committed = set()
-    previous = None
-    current = None
-    for index, (identity, position, raw) in enumerate(db.execute(
-        "SELECT id, position, data FROM work_execution_segments WHERE run_id=? ORDER BY position",
-        (run["id"],),
-    )):
-        segment = decode_storage_json(raw)
-        state = segment.get("state", "committed")
-        if (not identity or identity != segment["id"] or index != position
-                or type(segment["position"]) is not int or position != segment["position"]
-                or segment.get("source_segment_id") != previous
-                or state not in {"committed", "pending", "aborted"}
-                or (index == 0 and (segment["kind"] != "initial" or state != "committed"))
-                or (index and segment["kind"] not in {"handoff", "refresh"})
-                or current is not None):
-            raise ValueError("Inconsistent segment lineage.")
-        if state == "committed":
-            committed.add(identity)
-            previous = identity
-        elif state == "pending":
-            current = identity
-    if not committed or (current or previous) != run.get("execution_segment_id"):
-        raise ValueError("Unknown execution segment.")
-    return committed
-
-
-def _receipt_owner(
-    journal: ProjectWriteJournal, attempt: ProjectWriteAttempt, run: dict | None, committed: set[str], branch: str,
-) -> str:
-    """Follow local inverses to the approved model write in its original execution segment."""
-    if run is None:
-        return branch
-    if attempt.conversation_id != run["conversation_id"] or attempt.segment_id not in committed:
-        return "binding_mismatch"
-    source = attempt
-    while source.undo_of:
-        source = journal.get(source.undo_of)
-    model = journal.connection.execute(
-        "SELECT 1 FROM model_steps WHERE run_id=? AND segment_id=? AND response_id=?",
-        (source.run_id, source.segment_id, source.response_id),
-    ).fetchone()
-    if not model or WorkRunStore.read_write_attempt(
-        journal, run, source.segment_id, source.response_id, source.call_id,
-    ) != source:
-        return "binding_mismatch"
-    return branch
-
-
 def inventory(db: sqlite3.Connection, references: StorageReferences) -> dict:
     """Classify a read snapshot, never migrating older layouts or expiring dormant runs."""
     versions = db.execute("SELECT value FROM work_metadata WHERE key='schema_version' LIMIT 2").fetchall()
@@ -142,7 +91,9 @@ def inventory(db: sqlite3.Connection, references: StorageReferences) -> dict:
                 counts["receipt_owners"]["invalid_receipt"] += 1
                 continue
             try:
-                link = _receipt_owner(journal, attempt, run, committed, branch)
+                if run is not None:
+                    verify_receipt_owner(journal, attempt, run, committed)
+                link = branch
             except errors:
                 link = "binding_mismatch"
             counts["receipt_owners"][link] += 1
@@ -156,7 +107,7 @@ def inventory(db: sqlite3.Connection, references: StorageReferences) -> dict:
             own_answers = transcript.answer_positions.get(identity, []) if transcript else []
             if reply_counts[identity] != len(own_answers) or len(own_answers) > 1:
                 branch = "ambiguous"
-            committed = _segments(db, run) if "work_execution_segments" in tables else set()
+            committed = committed_segments(db, run) if "work_execution_segments" in tables else set()
             if status in ACTIVE_STATES or status in DORMANT_STATES:
                 protected.add(identity)
         except errors:
