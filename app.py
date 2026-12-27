@@ -66,6 +66,7 @@ from services.context_budget import (
     SummaryUnavailableError,
 )
 from services.conversation_rewind import review_rewind
+from services.rewind_file_plan import review_file_plan
 from services.conversation_service import (
     ConversationProfileConflictError,
     ConversationUnavailableError,
@@ -870,10 +871,15 @@ class RewindReviewRequest(BaseModel):
     content_sha256: str = Field(pattern="^[0-9a-f]{64}$")
 
 
-class ConversationRewindRequest(RewindReviewRequest):
-    """Require a reviewed scope and explicit consent to replace the composer draft."""
+class ReviewedRewindRequest(RewindReviewRequest):
+    """Bind follow-up actions to a previously reviewed suffix."""
 
     expected_revision: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+class ConversationRewindRequest(ReviewedRewindRequest):
+    """Require a reviewed scope and explicit consent to replace the composer draft."""
+
     replace_draft: bool = Field(strict=True)
 
 
@@ -3047,6 +3053,39 @@ async def review_conversation_rewind(conversation_id: str, message_index: int, p
     """Review the inclusive suffix without reserving a rewind or opening Workspace files."""
     _, review = checked_rewind_scope(conversation_id, message_index, payload)
     return JSONResponse(review, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api/conversations/{conversation_id}/messages/{message_index}/rewind-file-plan")
+async def review_conversation_files(
+    conversation_id: str, message_index: int, payload: ReviewedRewindRequest, request: Request,
+):
+    """Preview verified net file changes without acquiring a write reservation."""
+    headers = {"Cache-Control": "no-store"}
+
+    def verify():
+        """Reject stale requests before reading files and before returning the preview."""
+        _, scope = checked_rewind_scope(conversation_id, message_index, payload)
+        if scope["revision"] != payload.expected_revision:
+            raise HTTPException(status_code=409, headers=headers, detail={
+                "code": "rewind_review_changed", "message": "Review the affected turns again.",
+            })
+        return scope
+
+    scope = verify()
+    try:
+        plan = await until_disconnect(
+            request, review_file_plan, current_runtime().work_run_store.write_journal, scope,
+            lambda: project_write_workspace(conversation_id), project_protected_paths(),
+        )
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), **headers}
+        raise
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, headers=headers, detail={
+            "code": "rewind_review_unavailable", "message": "Could not verify the saved work history.",
+        }) from None
+    verify()
+    return JSONResponse(plan, headers=headers)
 
 
 @router.post("/api/conversations/{conversation_id}/messages/{message_index}/rewind")

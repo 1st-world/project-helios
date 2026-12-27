@@ -50,6 +50,16 @@ Microsoft의 [Foundry REST 참조](https://learn.microsoft.com/en-us/rest/api/mi
 
 아직 되돌리지 않은 쓰기가 있으면 `file_state`는 `changes`, 없으면 `none`입니다. 근거가 불완전하면 `file_state`는 `unknown`입니다. `reasons`에서 기록 손상·누락(`unverified_history`), 턴 ID 누락(`unverified_turn`), 충돌 등으로 인한 쓰기·역변경 결과 미확정(`unresolved_write`)을 구분합니다. 이때 `paths`에는 일부 경로만 포함될 수 있습니다. 검토는 저장된 이력만 읽으며 현재 Workspace 파일 확인이나 되돌리기 예약·실행은 수행하지 않습니다.
 
+### 파일 역변경 계획
+
+`POST /api/conversations/{conversation_id}/messages/{message_index}/rewind-file-plan`에는 범위 검토 요청 필드와 검토 결과의 `revision`을 `expected_revision`으로 보냅니다. 대화나 질문이 바뀌면 HTTP `409`(`conversation_changed`), 파일 검사 전후에 검토 리비전이 일치하지 않으면 HTTP `409`(`rewind_review_changed`)를 반환합니다. 검사 중 연결 종료를 감지하면 작업을 취소하고 HTTP `499`를 반환합니다. 이 응답들은 캐시하지 않습니다.
+
+- `state: ready`이면 `changes`에 현재 파일에서 최초 체크포인트로 돌아가는 경로별 차이를 담습니다. 각 항목에는 현재 경로 `path`, 복원 경로 `restore_path`, `operation`(`create`, `edit`, `delete`), 변경 줄과 줄바꿈 정보(`hunks`), 줄 수(`added_lines`, `removed_lines`), BOM 여부(`current_bom`, `restore_bom`)가 있습니다. 이름 변경은 두 경로의 차이로 표시합니다.
+- `state: none`이면 남은 차이가 없습니다. `state: blocked`이면 `reasons`에 원인을 담고 부분 계획은 반환하지 않습니다. 두 경우 모두 `changes`는 빈 배열입니다.
+- 파일을 검사해 산출한 `revision`은 파일 계획 전용입니다. 대화만 되돌릴 때는 범위 검토의 리비전을 사용합니다.
+
+검증된 Helios 파일 변경만 검토합니다. 명령 실행이나 외부 시스템의 변경은 포함하지 않습니다. 파일을 예약하거나 변경하지 않습니다.
+
 ### 대화만 되돌리기
 
 `POST /api/conversations/{conversation_id}/messages/{message_index}/rewind`에는 범위 검토 요청 필드와 함께 검토 결과의 `revision`을 `expected_revision`으로 보냅니다. 기존 초안을 교체할지 확인한 뒤 `replace_draft`를 `true`로 지정합니다. 서버는 선택한 질문부터 마지막 메시지까지 삭제하고 Workspace 파일은 그대로 둡니다. Provider를 호출하지 않습니다.

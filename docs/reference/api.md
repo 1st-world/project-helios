@@ -50,6 +50,16 @@ The non-cacheable response includes the conversation `version`, `user_index`, in
 
 `file_state` is `changes` for outstanding applied writes and `none` when no such writes remain. Incomplete evidence sets `file_state` to `unknown`. The `reasons` list distinguishes damaged or missing records (`unverified_history`), missing turn identity (`unverified_turn`), and uncertain write or inverse outcomes, including conflicts (`unresolved_write`). In that case `paths` can be incomplete. Review reads saved history only. It neither verifies current Workspace files nor reserves or performs a rewind.
 
+### File reversal plan
+
+`POST /api/conversations/{conversation_id}/messages/{message_index}/rewind-file-plan` takes the review request fields plus the scope `revision` as `expected_revision`. A changed conversation or prompt returns HTTP `409` (`conversation_changed`). A review revision mismatch before or after inspection returns HTTP `409` (`rewind_review_changed`). If the server detects a disconnect during inspection, it cancels the work and returns HTTP `499`. These responses are non-cacheable.
+
+- With `state: ready`, `changes` describes the net differences from the current files back to their first checkpoints. Each entry includes `path`, `restore_path`, `operation` (`create`, `edit`, or `delete`), line changes and endings in `hunks`, counts in `added_lines` and `removed_lines`, and BOM flags in `current_bom` and `restore_bom`. A rename appears as differences at both paths.
+- `state: none` means no net changes remain. With `state: blocked`, `reasons` explains why the server withheld the entire plan. Both states return an empty `changes` array.
+- A `revision` produced by file inspection identifies the file plan. Use the original scope revision for conversation-only rewind.
+
+The preview covers verified Helios file changes only. Commands and external effects are outside its scope. It reserves and changes no files.
+
 ### Conversation-only rewind
 
 `POST /api/conversations/{conversation_id}/messages/{message_index}/rewind` takes the review request fields plus `expected_revision` from the review and `replace_draft` set to `true`. Confirm draft replacement before submitting. The server removes the selected prompt and all later messages, leaving Workspace files unchanged. It makes no Provider request.
