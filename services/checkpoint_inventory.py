@@ -65,7 +65,7 @@ def inventory(db: sqlite3.Connection, references: StorageReferences) -> dict:
     require_work_tables(version, tables)
     counts = {key: Counter() for key in ("runs", "receipt_owners", "outcomes", "originals")}
     report = {"schema": version, "conversations": len(references.conversations), **counts}
-    current_journal = version in {"0.12", "0.13", WORK_RUN_SCHEMA_VERSION}
+    current_journal = version in {"0.12", "0.13", "0.14", WORK_RUN_SCHEMA_VERSION}
     if not current_journal and "work_project_writes" in tables:
         count, = db.execute("SELECT count(*) FROM work_project_writes").fetchone()
         counts["receipt_owners"]["legacy_unverified"] = count

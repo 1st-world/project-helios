@@ -70,6 +70,14 @@ HTTP `409` covers missing consent (`draft_confirmation_required`), a changed sco
 
 A missing or damaged upload is omitted from the draft and listed in `unavailable_indices`. A storage failure during draft preparation or transcript saving returns HTTP `503` (`rewind_unavailable`). If the server detects a disconnect during attachment checks, it cancels the rewind (HTTP `499`). Both failures leave the conversation intact.
 
+### Rewind with file restoration
+
+To restore files with the conversation, add both fields to the same `rewind` request. Set `expected_file_revision` to the `revision` of a `ready` file plan and `operation_id` to a new UUID. Keep the original scope revision in `expected_revision`. Supplying only one of the two extra fields returns HTTP `422`. A changed plan returns HTTP `409` (`rewind_file_plan_changed`).
+
+The first success includes the conversation, draft, and a `rewind` receipt. Its `steps` list records each inverse by `id`, `operation`, `paths`, and `status` in execution order. A single net difference can require several steps. A failed step or transcript save leaves the conversation intact. Earlier file changes can remain on disk. Check the receipt before reviewing any remaining changes.
+
+Repeat the same request to retrieve the receipt without repeating file operations or replacing the draft. The server returns only `rewind` with HTTP `200` for `completed` or HTTP `409` for `running`, `saving`, or `interrupted`. Reusing a recorded ID with a different request in the same conversation returns HTTP `409` (`rewind_key_reused`).
+
 ### Conversation model selection
 
 Conversation JSON stores the next response's `profile_id` and an independent `profile_revision`, while credentials and connection settings remain in the shared profile registry. A new conversation captures the active profile at creation, and later active-profile changes do not retarget it. Saving a model choice leaves the transcript `version`, memory, Workspace, messages, and conversation recency unchanged.

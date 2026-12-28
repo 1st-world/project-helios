@@ -232,7 +232,9 @@ class CheckpointReferences:
             "SELECT DISTINCT conversation_id FROM work_runs r WHERE EXISTS "
             "(SELECT 1 FROM work_checkpoint_entries c WHERE c.run_id=r.id) "
             "AND CASE WHEN json_valid(data) THEN json_extract(data, '$.checkpoint_release.state') END "
-            "IN ('pending', 'released', 'deleted')"
+            "IN ('pending', 'released', 'deleted') AND NOT EXISTS "
+            "(SELECT 1 FROM work_rewinds w WHERE w.conversation_id=r.conversation_id "
+            "AND w.state IN ('running', 'saving'))"
         ).fetchall()
         for owner, in owners:
             conversation = self.manager.get(owner)

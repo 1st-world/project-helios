@@ -65,6 +65,7 @@ from services.context_budget import (
     ContextWindowExceeded,
     SummaryUnavailableError,
 )
+from services import rewind_execution
 from services.conversation_rewind import review_rewind
 from services.rewind_file_plan import review_file_plan
 from services.conversation_service import (
@@ -348,11 +349,24 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
                         changed = await reconcile_interrupted_project_writes(
                             runtime.work_run_store.write_journal, project_write_workspace, project_protected_paths(),
                         )
+                        reconciled = rewind_execution.reconcile_rewinds(
+                            runtime.work_run_store.write_journal, runtime.conversation_manager,
+                        )
+                        if reconciled and runtime.conversation_manager.checkpoint_references is not None:
+                            try:
+                                runtime.conversation_manager.checkpoint_references.retry()
+                            except sqlite3.Error:
+                                logger.warning("File checkpoint reclamation deferred after startup rewind recovery.")
                         for owner_id in changed:
                             retry_released_checkpoints(owner_id)
 
                 with bind_runtime(runtime):
+                    pending = runtime.work_run_store.connection.execute(
+                        "SELECT 1 FROM work_rewinds WHERE state IN ('running','saving') LIMIT 1",
+                    ).fetchone()
                     write_recovery = asyncio.create_task(recover_project_writes_on_startup())
+                    if pending:
+                        await write_recovery
                 cleanup = asyncio.create_task(runtime.attachment_cleanup.run())
                 expiry = asyncio.create_task(runtime.expire_paused_runs())
                 logger.info("Helios started")
@@ -881,6 +895,16 @@ class ConversationRewindRequest(ReviewedRewindRequest):
     """Require a reviewed scope and explicit consent to replace the composer draft."""
 
     replace_draft: bool = Field(strict=True)
+    expected_file_revision: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    operation_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def require_file_confirmation(self):
+        """Never downgrade an incomplete combined request to conversation-only execution."""
+        supplied = self.model_fields_set & {"operation_id", "expected_file_revision"}
+        if supplied and (self.operation_id is None or self.expected_file_revision is None):
+            raise ValueError("File restoration requires both a plan revision and an operation ID.")
+        return self
 
 
 class EditMessageRequest(BaseModel):
@@ -3092,7 +3116,7 @@ async def review_conversation_files(
 async def rewind_conversation(
     conversation_id: str, message_index: int, payload: ConversationRewindRequest, request: Request,
 ):
-    """Restore the conversation alone and hand the prompt to a fresh unsent draft."""
+    """Restore the reviewed branch and optionally its verified Workspace files."""
     runtime = current_runtime()
     headers = {"Cache-Control": "no-store"}
 
@@ -3114,6 +3138,42 @@ async def rewind_conversation(
         raise HTTPException(status_code=409, headers=headers, detail={
             "code": "draft_confirmation_required", "message": "Confirm replacement of the current draft.",
         })
+    journal = runtime.work_run_store.write_journal
+    identity = rewind_execution.fingerprint([conversation_id, str(payload.operation_id)])
+    request_hash = rewind_execution.fingerprint([message_index, payload.model_dump(mode="json")])
+
+    def progress():
+        """Include verified outcomes when a failed request can still read its journal."""
+        if payload.operation_id:
+            try:
+                return {"rewind": rewind_execution.receipt(journal, identity, request_hash)}
+            except (sqlite3.Error, ProjectProposalError):
+                pass
+        return {}
+
+    def existing_receipt():
+        """Return an idempotent response when this exact rewind request already started."""
+        if not payload.operation_id:
+            return None
+        previous = rewind_execution.receipt(journal, identity, request_hash)
+        if not previous:
+            return None
+        return JSONResponse({"rewind": previous}, headers=headers,
+                            status_code=200 if previous["state"] == "completed" else 409)
+
+    if payload.operation_id:
+        try:
+            saved = existing_receipt()
+        except sqlite3.Error:
+            raise HTTPException(status_code=503, headers=headers, detail={
+                "code": "rewind_unavailable", "message": "Could not read the saved rewind request.",
+            }) from None
+        except ProjectProposalError as exc:
+            raise HTTPException(status_code=409, headers=headers, detail={
+                "code": exc.code, "message": "The saved rewind request could not be verified.",
+            }) from None
+        if saved is not None:
+            return saved
     conversation = verify()
     prompt = conversation.messages[message_index]
     sources = prompt.attachment_sources
@@ -3128,6 +3188,8 @@ async def rewind_conversation(
             workspace = copy(resolve_workspace(conversation_id))
             attachments.workspace = workspace
             available, unavailable = await until_disconnect(request, run_local, attachments.draft_sources, sources)
+            if (saved := existing_receipt()) is not None:
+                return saved
             conversation = verify()
             if any(source["source"] == "workspace" for source in sources):
                 require_workspace_revision(workspace.revision, workspace.session_id, resolve_workspace(conversation_id))
@@ -3135,9 +3197,63 @@ async def rewind_conversation(
             if uploads:
                 store.replace_draft(draft_id, uploads)
                 leased = True
-        committed = runtime.conversation_manager.rewind_to_prompt(
-            conversation, message_index, payload.expected_conversation_version,
-        )
+
+        def commit():
+            """Save once and retain the draft lease if receipt settlement fails."""
+            nonlocal committed
+            committed = runtime.conversation_manager.rewind_to_prompt(
+                conversation, message_index, payload.expected_conversation_version,
+            )
+            if committed:
+                runtime.context_recovery.forget_conversation(conversation_id)
+            return committed
+
+        result = {}
+        if payload.operation_id:
+            async with runtime.project_write_recovery_lock:
+                if (saved := existing_receipt()) is not None:
+                    return saved
+                conversation = verify()
+                _, scope = checked_rewind_scope(conversation_id, message_index, payload)
+                selected = project_write_workspace(conversation_id)
+                if selected is None or selected.root is None:
+                    raise ProjectProposalError("workspace_changed")
+                require_workspace_idle(selected)
+                binding = runtime.conversation_workspaces.binding(selected)
+                operation = runtime.context_recovery.begin(conversation_id)
+                try:
+                    operation.release_workspace = claim_workspace(selected)
+
+                    def check_authority(*, initial=False, final=False):
+                        """Keep the original transcript and Workspace binding throughout publication."""
+                        current = project_write_workspace(conversation_id)
+                        if initial or final:
+                            _, latest = checked_rewind_scope(conversation_id, message_index, payload)
+                            if latest["reasons"] or (initial and latest != scope):
+                                raise ProjectProposalError("rewind_review_changed")
+                        if (operation.closed or current is None or runtime.conversation_workspaces.binding(current) != binding
+                                or conversation.version != payload.expected_conversation_version
+                                or not runtime.conversation_manager.matches_saved_transcript(conversation)):
+                            raise ProjectProposalError("conversation_changed")
+
+                    async def refresh_draft():
+                        """Recheck attachments that file restoration may have removed or brought back."""
+                        nonlocal available, unavailable
+                        if sources:
+                            available, unavailable = await run_local(attachments.draft_sources, sources)
+                            if [item["attachment_id"] for item in available if item["source"] == "upload"] != uploads:
+                                raise OSError("Draft uploads changed during file restoration.")
+
+                    result["rewind"] = await rewind_execution.execute_rewind(
+                        journal, scope, payload.expected_file_revision, identity, request_hash,
+                        rewind_execution.prefix_hash(conversation, message_index, conversation.version + 1),
+                        lambda: project_write_workspace(conversation_id), project_protected_paths(),
+                        project_undo_edit_review, check_authority, refresh_draft, commit,
+                    )
+                finally:
+                    operation.close()
+        else:
+            commit()
         if not committed:
             raise HTTPException(status_code=409, headers=headers, detail={
                 "code": "conversation_changed", "message": "Reload the conversation and review it again.",
@@ -3145,9 +3261,16 @@ async def rewind_conversation(
     except HTTPException as exc:
         exc.headers = {**(exc.headers or {}), **headers}
         raise
+    except (ProjectProposalError, ProjectReadError, WorkContextUnavailableError, RecoveryError) as exc:
+        raise HTTPException(status_code=409, headers=headers, detail={
+            "code": getattr(exc, "code", "rewind_unavailable"),
+            "message": "Could not complete file restoration. Check the recorded changes before continuing.",
+            **progress(),
+        }) from None
     except (OSError, sqlite3.Error, AttachmentError) as exc:
         raise HTTPException(status_code=503, headers=headers, detail={
             "code": "rewind_unavailable", "message": "Could not save the restored conversation and draft.",
+            **progress(),
         }) from exc
     finally:
         if leased and not committed:
@@ -3155,9 +3278,8 @@ async def rewind_conversation(
                 store.replace_draft(draft_id, [], close=True)
             except (OSError, sqlite3.Error, AttachmentError):
                 logger.exception("Could not release temporary rewind draft for %s", conversation_id)
-    runtime.context_recovery.forget_conversation(conversation_id)
     return JSONResponse({
-        "conversation": conversation.to_dict(),
+        **result, "conversation": conversation.to_dict(),
         "draft": {"draft_id": draft_id, "content": prompt.content, "attachment_sources": available,
                   "unavailable_indices": unavailable},
     }, headers=headers)

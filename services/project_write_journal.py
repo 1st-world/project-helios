@@ -8,6 +8,7 @@ import sqlite3
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -35,6 +36,7 @@ _UNRESOLVED = "(status='pending' OR (status='needs_recovery' AND acknowledged_at
 _EVIDENCE_TARGET_KEY = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.target_key') END"
 _EVIDENCE_DESTINATION_KEY = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.destination_key') END"
 _EVIDENCE_UNDO_SOURCE = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.undo_of') END"
+_EVIDENCE_REWIND = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.rewind_id') END"
 _EVIDENCE_WORKSPACE_ROOT = "CASE WHEN json_valid(evidence) THEN json_extract(evidence, '$.base.workspace[0]') END"
 _ACKNOWLEDGED_TARGET_COLUMN = (
     "acknowledged_target_ref TEXT CHECK("
@@ -99,7 +101,7 @@ _PARKED_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {"artifact_id"}
 _CREATE_EVIDENCE_FIELDS = _PARKED_EVIDENCE_FIELDS | {"kind", "security_sha256"}
 _DELETE_EVIDENCE_FIELDS = _CREATE_EVIDENCE_FIELDS - {"result_sha256", "replacement_identity"}
 _RENAME_EVIDENCE_FIELDS = (_DELETE_EVIDENCE_FIELDS - {"artifact_id"}) | {"destination", "destination_key"}
-_INVERSE_KINDS = {"edit": "edit", "create": "delete", "delete": "restore", "rename": "rename"}
+_INVERSE_KINDS = {"restore": "delete", "edit": "edit", "create": "delete", "delete": "restore", "rename": "rename"}
 _BLOCKING_INVERSE = "(status IN ('pending', 'applied') OR (status='needs_recovery' AND (acknowledged_at IS NULL OR acknowledged_custody IS NOT 'present')))"
 _RECOVERY_SCOPE_CONFLICTS = {"workspace_changed", "path_changed", "access_changed"}
 _PUBLIC_WRITE_REASONS = _RECOVERY_SCOPE_CONFLICTS | {
@@ -258,6 +260,7 @@ class ProjectWriteAttempt:
     undo_of: str | None = field(default=None, repr=False)
     acknowledged_custody: str | None = None
     acknowledged_observation_ref: str | None = field(default=None, repr=False)
+    rewind_id: str | None = field(default=None, repr=False)
 
     @property
     def affected_paths(self) -> tuple[str, ...]:
@@ -333,6 +336,10 @@ class ProjectWriteAttempt:
                         or evidence["undo_of"] != undo_of):
                     raise ValueError
                 fields.remove("undo_of")
+                if "rewind_id" in fields:
+                    if not _digest(evidence["rewind_id"]):
+                        raise ValueError
+                    fields.remove("rewind_id")
             elif "undo_of" in fields or kind == "restore":
                 raise ValueError
             edit_fields = (_PARKED_EVIDENCE_FIELDS | {"security_sha256"},)
@@ -407,7 +414,7 @@ class ProjectWriteAttempt:
                 require_change_target(base.path, b"")
             return cls(*row[:-5], evidence["approval_revision"], evidence["review_revision"], evidence["review_sha256"],
                        base, result, identity, evidence.get("artifact_id"), evidence.get("security_sha256"), kind, destination, undo_of,
-                       custody, observation_ref)
+                       custody, observation_ref, evidence.get("rewind_id"))
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError, OverflowError):
             raise ProjectProposalError("project_write_journal_unavailable") from None
 
@@ -426,8 +433,10 @@ class ProjectRecoveryAcceptance:
         return sha256(json.dumps(asdict(self), sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def require_undo_source_eligibility(attempt: ProjectWriteAttempt) -> None:
+def require_undo_source_eligibility(attempt: ProjectWriteAttempt, *, rewind: bool = False) -> None:
     """Require a settled model write or a deletion with intact retained custody."""
+    if rewind and attempt.kind == "restore" and attempt.status == "applied":
+        return
     if attempt.kind == "delete":
         if (_retained_deletion(attempt) and attempt.artifact_id is not None
                 and attempt.discard_requested_at is None and attempt.artifacts_cleaned_at is None
@@ -447,7 +456,8 @@ def _retained_deletion(attempt: ProjectWriteAttempt) -> bool:
 
 def _validate_undo_pair(source: ProjectWriteAttempt, inverse: ProjectWriteAttempt) -> None:
     """Verify a sealed inverse against its original immutable receipt, including both rename entries."""
-    if ((source.undo_of is not None and source.kind != "delete") or inverse.undo_of != source.id
+    restored = source.kind == "restore" and inverse.rewind_id is not None
+    if ((source.undo_of is not None and source.kind != "delete" and not restored) or inverse.undo_of != source.id
             or not (source.status == "applied" or _retained_deletion(source))
             or inverse.kind != _INVERSE_KINDS.get(source.kind)
             or (inverse.artifact_id is not None and inverse.artifact_id == source.artifact_id and inverse.kind != "restore")
@@ -459,7 +469,7 @@ def _validate_undo_pair(source: ProjectWriteAttempt, inverse: ProjectWriteAttemp
     if source.kind == "rename":
         valid = (same_persistent_project_entry(inverse.base, source.destination)
                  and same_persistent_project_entry(inverse.destination, source.base)
-                 and inverse.base.file_identity == source.base.file_identity
+                 and (inverse.rewind_id or inverse.base.file_identity == source.base.file_identity)
                  and inverse.base.content_sha256 == source.base.content_sha256
                  and inverse.security_sha256 == source.security_sha256)
     elif source.kind == "delete":
@@ -470,7 +480,7 @@ def _validate_undo_pair(source: ProjectWriteAttempt, inverse: ProjectWriteAttemp
     else:
         valid = (same_persistent_project_entry(inverse.base, source.base)
                  and inverse.base.content_sha256 == source.result_sha256
-                 and source.matches_replacement_identity(inverse.base.file_identity)
+                 and (inverse.rewind_id or source.matches_replacement_identity(inverse.base.file_identity))
                  and (source.kind != "edit" or inverse.result_sha256 == source.base.content_sha256)
                  and (source.security_sha256 is None or inverse.security_sha256 == source.security_sha256))
     if not valid:
@@ -486,6 +496,22 @@ class ProjectWriteJournal:
         self._may_publish = may_publish
         self._legacy_acceptance = legacy_acceptance
         self._active_undos: set[str] = set()
+        self._rewind_paths: dict[str, str] = {}
+        self._rewind: ContextVar[str | None] = ContextVar("rewind", default=None)
+
+    @contextmanager
+    def claim_rewind(self, identity: str, paths: set[str]) -> Iterator[None]:
+        """Exclude other publishers between individual durable inverse reservations."""
+        if paths.intersection(self._rewind_paths):
+            raise ProjectProposalError("project_write_target_busy")
+        self._rewind_paths.update(dict.fromkeys(paths, identity))
+        token = self._rewind.set(identity)
+        try:
+            yield
+        finally:
+            self._rewind.reset(token)
+            for key in paths:
+                del self._rewind_paths[key]
 
     @staticmethod
     def migrate_legacy_rows(connection: sqlite3.Connection) -> None:
@@ -583,6 +609,10 @@ class ProjectWriteJournal:
         )
         connection.execute("CREATE INDEX IF NOT EXISTS work_project_writes_undo_source ON work_project_writes(undo_of)")
         connection.execute(
+            f"CREATE INDEX IF NOT EXISTS work_project_writes_rewind ON work_project_writes(({_EVIDENCE_REWIND})) "
+            f"WHERE {_EVIDENCE_REWIND} IS NOT NULL",
+        )
+        connection.execute(
             "CREATE INDEX IF NOT EXISTS work_project_writes_evidence_undo_source "
             f"ON work_project_writes(({_EVIDENCE_UNDO_SOURCE}))",
         )
@@ -623,15 +653,44 @@ class ProjectWriteJournal:
     def get(self, attempt_id: str) -> ProjectWriteAttempt:
         """Read a private attempt independently of the lifetime of its run."""
         attempt = self._read_record(attempt_id)
-        if attempt.undo_of is not None:
-            source = self._read_record(attempt.undo_of)
-            if source.undo_of is not None:
-                ancestor = self._read_record(source.undo_of)
-                if ancestor.undo_of is not None or source.kind != "delete" or attempt.kind != "restore":
-                    raise ProjectProposalError("project_write_journal_unavailable")
-                _validate_undo_pair(ancestor, source)
-            _validate_undo_pair(source, attempt)
+        child = attempt
+        visited = set()
+        while child.undo_of:
+            if child.id in visited:
+                raise ProjectProposalError("project_write_journal_unavailable")
+            visited.add(child.id)
+            if child.rewind_id and not self.connection.execute(
+                "SELECT 1 FROM work_rewinds, json_each(CASE WHEN json_valid(steps) THEN steps END) AS step "
+                "WHERE work_rewinds.id=? AND conversation_id=? AND step.value=?",
+                (child.rewind_id, child.conversation_id, child.id),
+            ).fetchone():
+                raise ProjectProposalError("project_write_journal_unavailable")
+            source = self._read_record(child.undo_of)
+            _validate_undo_pair(source, child)
+            child = source
+        if len(visited) > 2 and child.kind != "create":
+            raise ProjectProposalError("project_write_journal_unavailable")
         return attempt
+
+    def rewind_steps(self, identity: str, owner: str, state: str, raw: str) -> list[ProjectWriteAttempt]:
+        """Match the entire ordered receipt against independently sealed inverse records."""
+        try:
+            ids = decode_storage_json(raw)
+        except (TypeError, ValueError, RecursionError):
+            raise ProjectProposalError("rewind_unavailable") from None
+        if (state not in {"running", "saving", "completed", "interrupted", "retired"}
+                or not isinstance(ids, list) or (not ids and state in {"saving", "completed", "retired"})):
+            raise ProjectProposalError("rewind_unavailable")
+        recorded = [key for key, in self.connection.execute(
+            f"SELECT id FROM work_project_writes WHERE {_EVIDENCE_REWIND}=? ORDER BY rowid", (identity,),
+        )]
+        if ids != recorded:
+            raise ProjectProposalError("rewind_unavailable")
+        steps = [self.get(key) for key in recorded]
+        if any(step.rewind_id != identity or step.conversation_id != owner
+               or (state in {"saving", "completed"} and step.status != "applied") for step in steps):
+            raise ProjectProposalError("rewind_unavailable")
+        return steps
 
     def _read_record(self, attempt_id: str) -> ProjectWriteAttempt:
         """Decode the row without following any inverse link."""
@@ -694,7 +753,7 @@ class ProjectWriteJournal:
 
     def require_undo_source(self, source: ProjectWriteAttempt) -> None:
         """Require an unchanged source receipt which is not already being reversed."""
-        require_undo_source_eligibility(source)
+        require_undo_source_eligibility(source, rewind=self._rewind.get() is not None)
         if self.get(source.id) != source or self.has_live_run(source) or self._undo_blocks_source(source.id):
             raise ProjectProposalError("project_undo_unavailable")
 
@@ -734,6 +793,16 @@ class ProjectWriteJournal:
             }
             if kind in {"delete", "rename"} and (result_sha256 is not None or replacement_identity is not None):
                 raise ProjectProposalError("project_write_stage_changed")
+            if identity := self._rewind.get():
+                if any(self._rewind_paths.get(key) != identity for key in (target, destination_key) if key):
+                    raise ProjectProposalError("proposal_scope_changed")
+                evidence["rewind_id"] = identity
+                updated = self.connection.execute(
+                    "UPDATE work_rewinds SET steps=json_insert(steps, '$[#]', ?) WHERE id=? AND state='running'",
+                    (binding["id"], identity),
+                )
+                if not updated.rowcount:
+                    raise ProjectProposalError("rewind_unavailable")
             return self._insert_attempt(binding, evidence, destination_key=destination_key, undo_of=source.id)
 
     @contextmanager
@@ -786,6 +855,8 @@ class ProjectWriteJournal:
             raise ProjectProposalError("project_write_journal_unavailable") from None
         # A mismatched row still reserves both entries named in its evidence.
         keys = (target, destination_key)
+        if any(key in self._rewind_paths and self._rewind_paths[key] != self._rewind.get() for key in keys):
+            raise ProjectProposalError("project_write_target_busy")
         blocking = self.connection.execute(
             f"SELECT status FROM work_project_writes WHERE {_UNRESOLVED} AND ("
             f"target_key IN (?,?) OR {_EVIDENCE_TARGET_KEY} IN (?,?) OR "
@@ -982,6 +1053,8 @@ class ProjectWriteJournal:
         """Verify publication and custody before the caller evaluates shared checkpoint paths."""
         if self.get(attempt.id) != attempt:
             raise ProjectProposalError("project_write_recovery_changed")
+        if attempt.target_key in self._rewind_paths or attempt.destination_key in self._rewind_paths:
+            return ()
         root = attempt
         while root.undo_of is not None:
             root = self.get(root.undo_of)
@@ -1052,6 +1125,29 @@ class ProjectWriteJournal:
                 return True
         return False
 
+    def _remove_family(self, family: tuple[str, ...]) -> None:
+        """Retire affected receipts atomically while preserving links to surviving families."""
+        removed = set(family)
+        rewinds = {self._read_record(key).rewind_id for key in family}
+        updates = {}
+        for identity in rewinds - {None}:
+            row = self.connection.execute(
+                "SELECT conversation_id, state, steps FROM work_rewinds WHERE id=?", (identity,),
+            ).fetchone()
+            if not row or row[1] not in {"completed", "interrupted", "retired"}:
+                raise ProjectProposalError("project_write_recovery_changed")
+            updates[identity] = [step.id for step in self.rewind_steps(identity, *row) if step.id not in removed]
+
+        # Automatic cleanup may skip a damaged family and commit the rest of the transaction.
+        for identity, remaining in updates.items():
+            if remaining:
+                self.connection.execute(
+                    "UPDATE work_rewinds SET state='retired', steps=? WHERE id=?", (json.dumps(remaining), identity),
+                )
+            else:
+                self.connection.execute("DELETE FROM work_rewinds WHERE id=?", (identity,))
+        self.connection.executemany("DELETE FROM work_project_writes WHERE id=?", [(key,) for key in reversed(family)])
+
     def forget_resolved_family(
         self, attempt: ProjectWriteAttempt, expected_family: tuple[str, ...], *, allow_retained: bool = True,
     ) -> int:
@@ -1066,9 +1162,7 @@ class ProjectWriteJournal:
             while pending:
                 family = pending.pop()
                 root = self.get(family[0])
-                self.connection.executemany(
-                    "DELETE FROM work_project_writes WHERE id=?", [(identity,) for identity in reversed(family)],
-                )
+                self._remove_family(family)
                 removed += len(family)
                 if root.status not in {"applied", "needs_recovery"}:
                     continue
@@ -1104,9 +1198,10 @@ class ProjectWriteJournal:
         for (identity,) in rows:
             try:
                 identities = self.resolved_family(self.get(identity), allow_retained=False)
+                if identities:
+                    self._remove_family(identities)
             except ProjectProposalError:
                 continue
-            self.connection.executemany("DELETE FROM work_project_writes WHERE id=?", [(item,) for item in reversed(identities)])
 
     def settle(
         self, attempt: ProjectWriteAttempt, outcome: WriteOutcome, reason: str, *, recovery: bool = False,

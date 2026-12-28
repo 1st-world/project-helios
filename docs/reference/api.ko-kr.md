@@ -70,6 +70,14 @@ Microsoft의 [Foundry REST 참조](https://learn.microsoft.com/en-us/rest/api/mi
 
 누락되거나 손상된 업로드는 초안에서 제외하고 원래 위치를 `unavailable_indices`에 표시합니다. 초안 준비나 대화 저장 중 저장소 오류가 발생하면 HTTP `503`(`rewind_unavailable`)을 반환합니다. 첨부 검사 중 서버가 연결 종료를 감지하면 되돌리기를 취소합니다(HTTP `499`). 두 오류 모두 대화를 그대로 유지합니다.
 
+### 파일과 대화를 함께 되돌리기
+
+파일도 복원하려면 같은 `rewind` 요청에 두 필드를 추가합니다. `expected_file_revision`에 `ready` 상태인 파일 계획의 `revision`을, `operation_id`에 새 UUID를 지정합니다. `expected_revision`에는 범위 검토 리비전을 그대로 사용합니다. 두 필드 중 하나만 보내면 HTTP `422`, 파일 계획이 바뀌면 HTTP `409`(`rewind_file_plan_changed`)를 반환합니다.
+
+처음 성공한 응답에는 대화와 초안, 실행 기록 `rewind`가 포함됩니다. `steps`에는 각 역변경의 `id`, `operation`, `paths`, `status`가 실행 순서대로 기록됩니다. 파일 하나를 복원하는 데 여러 단계가 필요할 수 있습니다. 도중에 역변경이나 대화 저장이 실패하면 대화는 유지되며 이미 복원한 파일은 디스크에 남을 수 있습니다. 남은 변경을 검토하기 전에 실행 기록을 확인합니다.
+
+같은 요청을 다시 보내면 파일 변경이나 초안 교체를 반복하지 않고 `rewind`만 반환합니다. `completed`이면 HTTP `200`, `running`, `saving`, `interrupted`이면 HTTP `409`입니다. 같은 대화에서 기록된 ID를 다른 요청에 사용하면 HTTP `409`(`rewind_key_reused`)를 반환합니다.
+
 ### 대화별 모델 선택
 
 대화 JSON은 다음 응답에 사용할 `profile_id`와 독립적인 `profile_revision`을 저장하며, 자격 증명과 연결 설정은 공유 프로필 저장소에 보관합니다. 새 대화는 생성 시점의 활성 프로필을 초깃값으로 저장하므로 이후 활성 프로필을 바꿔도 기존 선택은 바뀌지 않으며, 모델 선택을 저장해도 본문 `version`, 메모리, Workspace, 메시지, 대화 정렬 시각은 유지됩니다.

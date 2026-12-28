@@ -149,9 +149,10 @@ def _prepare_deletion_undo(
 
 def prepare_project_undo(
     attempt: ProjectWriteAttempt, workspace: WorkspaceService, protected: list[Path], *, edit_review: dict | None = None,
+    verify_entry: Callable | None = None,
 ) -> ProjectUndoReview:
     """Inspect the exact current entries and construct a review without staging or moving files."""
-    require_undo_source_eligibility(attempt)
+    require_undo_source_eligibility(attempt, rewind=verify_entry is not None)
     if not attempt.base.matches_saved_scope(workspace.root, workspace.read_options):
         raise ProjectProposalError("project_undo_target_changed")
     try:
@@ -164,7 +165,7 @@ def prepare_project_undo(
             vacant = reader.capture_absence()
             _require_same_entry(target.revision, attempt.destination)
             _require_same_entry(vacant, attempt.base)
-            if (target.revision.file_identity != attempt.base.file_identity
+            if ((verify_entry is None and target.revision.file_identity != attempt.base.file_identity)
                     or target.revision.content_sha256 != attempt.base.content_sha256):
                 raise ProjectProposalError("project_undo_target_changed")
             change = prepare_project_rename(target, vacant)
@@ -174,11 +175,11 @@ def prepare_project_undo(
             target = reader.read()
             _require_same_entry(target.revision, attempt.base)
             if (target.revision.content_sha256 != attempt.result_sha256
-                    or not attempt.matches_replacement_identity(target.revision.file_identity)):
+                    or (verify_entry is None and not attempt.matches_replacement_identity(target.revision.file_identity))):
                 raise ProjectProposalError("project_undo_target_changed")
             require_change_target(target.revision.path, target.data)
             with WindowsProjectWrite(reader, target.revision, uuid4().hex) as writer:
-                if attempt.kind == "create":
+                if attempt.kind in {"create", "restore"}:
                     change = prepare_project_delete(target)
                     security = writer.prepare_delete()
                 else:
@@ -188,6 +189,8 @@ def prepare_project_undo(
                 writer.check_scope()
         if attempt.security_sha256 is not None and security != attempt.security_sha256:
             raise ProjectProposalError("project_undo_target_changed")
+        if verify_entry is not None:
+            verify_entry(change.base, None if attempt.kind == "delete" else security)
         return ProjectUndoReview(attempt, change, security)
     except (OSError, UnicodeError):
         raise ProjectProposalError("project_undo_target_unavailable") from None
@@ -196,13 +199,15 @@ def prepare_project_undo(
 async def review_project_undo(
     journal: ProjectWriteJournal, attempt: ProjectWriteAttempt, workspace_for: Callable[[], WorkspaceService | None],
     protected: list[Path], *, edit_review: dict | None = None,
+    verify_entry: Callable | None = None,
 ) -> ProjectUndoReview:
     """Check that the source and target reservations still permit the prepared read-only review."""
     journal.require_undo_source(attempt)
     previous = journal.find_undo(attempt.id)
     journal.require_entries_available(attempt.base, attempt.destination)
     with _checked_workspace_snapshot(workspace_for) as workspace:
-        result = await run_local(prepare_project_undo, attempt, workspace, protected, edit_review=edit_review)
+        result = await run_local(prepare_project_undo, attempt, workspace, protected, edit_review=edit_review,
+                                 verify_entry=verify_entry)
         journal.require_undo_source(attempt)
         if journal.find_undo(attempt.id) != previous:
             raise ProjectProposalError("project_undo_review_changed")

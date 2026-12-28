@@ -51,8 +51,8 @@ from services.work_resume_evidence import (
     WORKSPACE_CHANGE_POLICIES, WorkspaceEvidenceChanged, observation_depends_on_write, workspace_write_boundaries,
 )
 
-WORK_RUN_SCHEMA_VERSION = "0.14"
-OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13"}
+WORK_RUN_SCHEMA_VERSION = "0.15"
+OLDER_WORK_RUN_SCHEMAS = {"0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13", "0.14"}
 ACTIVE_STATES = {"preparing", "model", "tools", "ready"}
 TERMINAL_STATES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
 DORMANT_DEADLINES = {"paused": "pause_expires_at", "waiting_approval": "approval_expires_at"}
@@ -208,15 +208,17 @@ class WorkRunStore:
                 ).fetchone()
                 if row is None or row[0] not in OLDER_WORK_RUN_SCHEMAS | {WORK_RUN_SCHEMA_VERSION}:
                     raise ValueError("Unsupported work run schema.")
-                if row[0] in {"0.13", WORK_RUN_SCHEMA_VERSION} and CHECKPOINT_TABLE not in existing:
+                if row[0] == WORK_RUN_SCHEMA_VERSION and "work_rewinds" not in existing:
+                    raise ValueError("Missing rewind storage.")
+                if row[0] in {"0.13", "0.14", WORK_RUN_SCHEMA_VERSION} and CHECKPOINT_TABLE not in existing:
                     raise ValueError("Missing checkpoint storage.")
                 if (row[0] != "0.1"
                         and "work_execution_segments" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if (row[0] in {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13", WORK_RUN_SCHEMA_VERSION}
+                if (row[0] in {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13", "0.14", WORK_RUN_SCHEMA_VERSION}
                         and "work_segment_contexts" not in existing):
                     raise ValueError("Unsupported work run schema.")
-                if row[0] in {"0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13", WORK_RUN_SCHEMA_VERSION} and JOURNAL_TABLE not in existing:
+                if row[0] in {"0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13", "0.14", WORK_RUN_SCHEMA_VERSION} and JOURNAL_TABLE not in existing:
                     raise ValueError("Unsupported work run schema.")
             self.connection.executescript(
                 "BEGIN IMMEDIATE;"
@@ -244,6 +246,11 @@ class WorkRunStore:
                 "segment_id TEXT NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL, "
                 "published_at TEXT, review_sha256 TEXT NOT NULL, data TEXT NOT NULL, "
                 "FOREIGN KEY(run_id, segment_id) REFERENCES work_execution_segments(run_id, id) ON DELETE CASCADE);"
+                "CREATE TABLE IF NOT EXISTS work_rewinds ("
+                "id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, request_hash TEXT NOT NULL, "
+                "prefix_hash TEXT NOT NULL, state TEXT NOT NULL, steps TEXT NOT NULL);"
+                "CREATE UNIQUE INDEX IF NOT EXISTS active_rewind ON work_rewinds(conversation_id) "
+                "WHERE state IN ('running', 'saving');"
                 + JOURNAL_SCHEMA
             )
             with self.connection:
@@ -274,6 +281,9 @@ class WorkRunStore:
                 if schema_version in {"0.10", "0.11"}:
                     ProjectWriteJournal.add_recovery_acceptance(self.connection)
                 self.connection.execute(f"SELECT {JOURNAL_COLUMNS} FROM {JOURNAL_TABLE} LIMIT 0")
+                self.connection.execute(
+                    "SELECT id, conversation_id, request_hash, prefix_hash, state, steps FROM work_rewinds LIMIT 0"
+                )
                 ProjectWriteJournal.ensure_indexes(self.connection)
                 initialize_checkpoints(self.connection, upgrade=schema_version == "0.13")
                 self.connection.execute(
