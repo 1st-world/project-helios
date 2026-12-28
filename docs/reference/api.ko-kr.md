@@ -40,7 +40,7 @@ Microsoft의 [Foundry REST 참조](https://learn.microsoft.com/en-us/rest/api/mi
 
 ## 대화, 모델, 채팅 API
 
-기본 상태 확인과 CRUD 라우트(`GET /api/health`, `/api/profiles/*`, `GET` / `POST /api/conversations`, `PATCH` / `DELETE /api/conversations/{conversation_id}`, `PATCH /api/conversations/{conversation_id}/messages/{message_index}`)의 요청·응답 스키마는 실행 중인 서버의 `/docs` 웹 페이지에서 확인할 수 있으며, 아래에서는 선택 상태, 스트리밍 옵션, 충돌 방지 규칙을 다룹니다.
+기본 상태 확인과 CRUD 라우트(`GET /api/health`, `/api/profiles/*`, `GET` / `POST /api/conversations`, `PATCH` / `DELETE /api/conversations/{conversation_id}`)의 요청·응답 스키마는 실행 중인 서버의 `/docs` 웹 페이지에서 확인할 수 있으며, 아래에서는 선택 상태, 스트리밍 옵션, 충돌 방지 규칙을 다룹니다.
 
 ### 대화 되돌리기 범위 검토
 
@@ -92,9 +92,9 @@ Microsoft의 [Foundry REST 참조](https://learn.microsoft.com/en-us/rest/api/mi
 
 ### 채팅 턴과 스트리밍 옵션
 
-`POST /api/chat`은 새 질문을 보내거나 `regenerate_message_index`(동시 분기 편집을 막는 선택적 `expected_conversation_version` 포함)를 지정해 답변을 재생성합니다. `recovery_id`와 `operation_id`를 함께 전달하면 일회성 컨텍스트 복구 재시도를 요청하며, 선택적인 `context_preflight_mode`, `context_input_budget`, `context_input_budget_mode`로 해당 요청의 전송 전 입력 검사를 재정의할 수 있습니다.
+`POST /api/chat`은 새 질문을 보내거나 `regenerate_message_index`(분기 변경 여부를 확인하는 선택적 `expected_conversation_version` 포함)를 지정해 답변을 재생성합니다. `recovery_id`와 `operation_id`를 함께 전달하면 일회성 컨텍스트 복구 재시도를 요청하며, 선택적인 `context_preflight_mode`, `context_input_budget`, `context_input_budget_mode`로 해당 요청의 전송 전 입력 검사를 재정의할 수 있습니다.
 
-저장된 사용자 메시지의 선택적 `turn_id`는 서버가 발급하는 UUID입니다. 메시지 편집 시 새로 발급하며, 답변 재생성 시 유지합니다. 이전 메시지에는 없을 수 있습니다. 요청의 `client_message_id`와 독립적입니다.
+저장된 사용자 메시지의 선택적 `turn_id`는 서버가 발급하는 UUID입니다. 되돌린 뒤 다시 전송하면 새 ID를 발급하며, 답변 재생성 시 유지합니다. 이전 메시지에는 없을 수 있습니다. 요청의 `client_message_id`와 독립적입니다.
 
 `POST /api/chat`이 SSE 스트림을 열면 `start`, `context_policy`, `context_warning`(경고 발생 시), `history_attachments`(이전 사본 복원 시), `memory_preparation`(`stream_preparation: true` 지정 시), `call_context`(`report_input_context: true` 지정 시), `delta`, `reasoning_summary`, `work_progress`, `work_output`, `work_usage`, `usage`, `paused`, `done`, `error` 이벤트를 보낼 수 있습니다.
 
@@ -266,9 +266,9 @@ SSE의 `start`와 `done`은 `run_id`, `work_progress`는 단계와 도구 호출
 
 스트림을 제어할 때는 작업 SSE의 `start` 이벤트에서 받은 `work_control_id`를 보냅니다. 같은 스트림에서 근거가 자동으로 갱신되어도 이 ID는 유효합니다. 스트림이 막 일시 중지나 승인 대기를 저장했다면 이 ID로 실행을 중지할 수 있습니다. 재개나 승인 결정으로 실행을 이어갈 때는 새 ID를 발급합니다. 저장된 실행을 폐기할 때는 `expected_conversation_version`과 `expected_execution_revision`에 더해 일시 중지에는 `expected_checkpoint_revision`, 승인 대기에는 `expected_approval_revision`을 보냅니다. 화면에 표시된 실행이나 저장 상태가 이미 바뀌었으면 일시 중지·중지 요청에 HTTP `409` (`work_control_changed`)를 반환합니다.
 
-대기 중인 실행이 있는 대화에서 새 전송, 재생성, 메시지 편집은 체크포인트를 보존한 채 HTTP `409` (`work_run_paused` 또는 `work_run_waiting_approval`)로 거절합니다. 대화와 실행 이력 응답은 페이지네이션과 무관하게 일시 중지한 실행을 `paused_run`으로, 대기 중인 읽기 승인을 `approval_run`으로 반환합니다.
+대기 중인 실행이 있는 대화에서 새 전송과 재생성은 체크포인트를 보존한 채 HTTP `409` (`work_run_paused` 또는 `work_run_waiting_approval`)로 거절합니다. 대화와 실행 이력 응답은 페이지네이션과 무관하게 일시 중지한 실행을 `paused_run`으로, 대기 중인 읽기 승인을 `approval_run`으로 반환합니다.
 
-요청을 준비하거나 스트리밍하거나 정리하는 동안에는 해당 대화의 메시지 편집과 대화 삭제에 HTTP `409` (`conversation_request_in_progress`)를 반환합니다. 메시지 편집에 `expected_conversation_version`을 보내면 편집 전에 저장된 분기가 바뀌었을 때 HTTP `409` (`conversation_changed`)를 반환합니다.
+요청을 준비하거나 스트리밍하거나 정리하는 동안에는 해당 대화의 삭제 요청에 HTTP `409` (`conversation_request_in_progress`)를 반환합니다.
 
 미완료 작업을 검증할 수 없으면 대화 응답은 원문을 제공하고 `work_context_unavailable: true`를 반환하며 `paused_run`과 `approval_run`은 비웁니다. 종료 상태로 기록되어 있어도 비공개 재개 입력이 남아 있으면 같은 제한을 적용합니다. 저장된 작업을 복구하기 전에는 분기 변경과 작업 재개 요청에 HTTP `409` (`work_context_unavailable`)를 반환합니다.
 

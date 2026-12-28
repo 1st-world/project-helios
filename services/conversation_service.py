@@ -359,31 +359,6 @@ class ConversationManager:
             self._commit_changes(conversation, advance_version=False, messages=messages)
         return message
 
-    def edit_user_message(
-        self, conversation_id: str, message_index: int, content: str
-    ) -> Conversation | None:
-        """Replace user content, discard later messages, and invalidate overlapping memory."""
-        conversation = self.get(conversation_id)
-        if not conversation:
-            return None
-        if message_index < 0 or message_index >= len(conversation.messages):
-            raise ValueError("Message not found.")
-        message = conversation.messages[message_index]
-        if message.role != "user":
-            raise ValueError("Only user messages can be edited.")
-        cleaned_content = content.strip()
-        if not cleaned_content:
-            raise ValueError("Message cannot be empty.")
-        # An edit invalidates all later replies and any memory that may include them.
-        messages = conversation.messages[:message_index] + [
-            replace(message, content=cleaned_content, turn_id=str(uuid4()))
-        ]
-        changes = {"messages": messages}
-        if conversation.summarized_message_count > message_index:
-            changes.update(memory_summary="", summarized_message_count=0)
-        self._replace_branch(conversation, changes)
-        return conversation
-
     def rewind_to_prompt(self, conversation: Conversation, index: int, version: int) -> bool:
         """Save the reviewed prefix without releasing originals for changes left on disk."""
         if (conversation.version != version or not 0 <= index < len(conversation.messages)

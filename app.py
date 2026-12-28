@@ -907,13 +907,6 @@ class ConversationRewindRequest(ReviewedRewindRequest):
         return self
 
 
-class EditMessageRequest(BaseModel):
-    """Validate replacement content for a user message."""
-
-    content: str = Field(min_length=1)
-    expected_conversation_version: int | None = Field(default=None, ge=0, strict=True)
-
-
 WorkspaceFolderPath = Annotated[str, Field(min_length=1, max_length=4096)]
 
 
@@ -1472,7 +1465,7 @@ def read_work_wait(conversation_id: str) -> dict | None:
 
 
 def require_resolved_work_wait(conversation_id: str) -> None:
-    """Protect a saved continuation from a competing turn or branch edit."""
+    """Protect a saved continuation from a competing turn or branch change."""
     run = read_work_wait(conversation_id)
     if run is None:
         return
@@ -1481,7 +1474,7 @@ def require_resolved_work_wait(conversation_id: str) -> None:
         "code": "work_run_waiting_approval" if waiting else "work_run_paused", "run_id": run["id"],
         "message": (
             "This conversation has a pending approval. Resolve it or stop the work before starting another turn."
-            if waiting else "This conversation has a paused run. Resume or discard it before sending another message or editing this branch."
+            if waiting else "This conversation has a paused run. Resume or discard it before starting another turn."
         ),
     })
 
@@ -3283,32 +3276,6 @@ async def rewind_conversation(
         "draft": {"draft_id": draft_id, "content": prompt.content, "attachment_sources": available,
                   "unavailable_indices": unavailable},
     }, headers=headers)
-
-
-@router.patch("/api/conversations/{conversation_id}/messages/{message_index}")
-async def edit_message(
-    conversation_id: str, message_index: int, payload: EditMessageRequest
-):
-    """Edit a user message and return the truncated conversation branch."""
-    runtime = current_runtime()
-    require_idle_conversation(conversation_id)
-    require_resolved_work_wait(conversation_id)
-    if payload.expected_conversation_version is not None:
-        current = runtime.conversation_manager.get(conversation_id)
-        if current is not None and current.version != payload.expected_conversation_version:
-            raise HTTPException(status_code=409, detail={
-                "code": "conversation_changed",
-                "message": "The conversation changed. Reload it before editing this message.",
-            })
-    try:
-        conversation = runtime.conversation_manager.edit_user_message(
-            conversation_id, message_index, payload.content
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    if not conversation:
-        raise HTTPException(status_code=404, detail="Conversation not found.")
-    return conversation.to_dict()
 
 
 async def until_disconnect(request, action, *args, **kwargs):

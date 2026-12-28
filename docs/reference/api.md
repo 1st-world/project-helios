@@ -40,7 +40,7 @@ Microsoft's [Foundry REST reference](https://learn.microsoft.com/en-us/rest/api/
 
 ## Conversations, models, and chat
 
-Standard health and CRUD routes (`GET /api/health`, `/api/profiles/*`, `GET` / `POST /api/conversations`, `PATCH` / `DELETE /api/conversations/{conversation_id}`, and `PATCH /api/conversations/{conversation_id}/messages/{message_index}`) expose their request and response schemas on the running server's `/docs` endpoint. The sections below specify selection state, streaming options, and conflict guards.
+Standard health and CRUD routes (`GET /api/health`, `/api/profiles/*`, `GET` / `POST /api/conversations`, and `PATCH` / `DELETE /api/conversations/{conversation_id}`) expose their request and response schemas on the running server's `/docs` endpoint. The sections below specify selection state, streaming options, and conflict guards.
 
 ### Conversation rewind review
 
@@ -92,9 +92,9 @@ The API can update the next-response choice during active or paused work without
 
 ### Chat turns and streaming options
 
-`POST /api/chat` starts a new turn or a branch regeneration when `regenerate_message_index` is supplied (together with optional `expected_conversation_version` to reject concurrent branch edits). Supplying `recovery_id` and `operation_id` together requests a verified one-time context recovery retry, and optional `context_preflight_mode`, `context_input_budget`, and `context_input_budget_mode` override context preflight behavior for that request.
+`POST /api/chat` starts a new turn or a branch regeneration when `regenerate_message_index` is supplied (together with optional `expected_conversation_version` to detect concurrent branch changes). Supplying `recovery_id` and `operation_id` together requests a verified one-time context recovery retry, and optional `context_preflight_mode`, `context_input_budget`, and `context_input_budget_mode` override context preflight behavior for that request.
 
-A saved user message can include a server-issued `turn_id` UUID. Editing the message replaces it. Regenerating the answer preserves it. Older messages may omit it. This identifier is independent of the caller's `client_message_id`.
+A saved user message can include a server-issued `turn_id` UUID. Resending a prompt after rewind creates a new ID. Regenerating the answer preserves it. Older messages may omit it. This identifier is independent of the caller's `client_message_id`.
 
 When `POST /api/chat` opens an SSE stream, events include `start`, `context_policy`, `context_warning` (when warning triggers), `history_attachments` (when older copies are restored), `memory_preparation` (with `stream_preparation: true`), `call_context` (with `report_input_context: true`), `delta`, `reasoning_summary`, `work_progress`, `work_output`, `work_usage`, `usage`, `paused`, `done`, and `error`.
 
@@ -266,9 +266,9 @@ Cancellation or disconnect stops work while holding the Workspace lease until lo
 
 For a stream, send the `work_control_id` returned in its Work SSE `start` event. The ID stays valid through automatic evidence refresh. Stop can also use it if that stream has just saved a pause or approval. Each claimed Resume or approval continuation issues a new ID. To discard a saved pause or approval, send `expected_conversation_version` and `expected_execution_revision`, plus `expected_checkpoint_revision` for a pause or `expected_approval_revision` for an approval. A stale Pause or Stop returns HTTP `409` (`work_control_changed`).
 
-New sends, regeneration, and message edits in a conversation with a dormant run return HTTP `409` (`work_run_paused` or `work_run_waiting_approval`) while preserving the checkpoint. Conversation and work history responses expose paused runs as `paused_run` and pending read approvals as `approval_run`, independently of pagination.
+New sends and regeneration in a conversation with a dormant run return HTTP `409` (`work_run_paused` or `work_run_waiting_approval`) while preserving the checkpoint. Conversation and work history responses expose paused runs as `paused_run` and pending read approvals as `approval_run`, independently of pagination.
 
-While a conversation request is preparing, streaming, or cleaning up, message edits and conversation deletion in that conversation return HTTP `409` (`conversation_request_in_progress`). A message edit can also provide `expected_conversation_version`. It returns HTTP `409` (`conversation_changed`) if the saved branch changed before the edit.
+While a conversation request is preparing, streaming, or cleaning up, deleting that conversation returns HTTP `409` (`conversation_request_in_progress`).
 
 If unfinished work cannot be verified, the conversation response keeps the transcript available, sets `work_context_unavailable: true`, and suppresses `paused_run` and `approval_run`. The restriction also applies when private continuation input remains under a terminal status. Requests that change the branch or continue saved work return HTTP `409` (`work_context_unavailable`) while the saved work needs recovery.
 

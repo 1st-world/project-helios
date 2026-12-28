@@ -325,7 +325,7 @@ export function createWorkRuns({
     const index = card.run.message_link?.user_index;
     const source = messageTargets.find(message => message.index === index && message.role === 'user');
     if (!source?.element.isConnected) return null;
-    // An index can survive a question edit or be reused after branch replacement.
+    // A new question can reuse the same index after rewind.
     if (card.sourceIdentity && (card.sourceIdentity.index !== source.index
         || card.sourceIdentity.created_at !== source.created_at || card.sourceIdentity.content !== source.content)) return null;
     card.sourceIdentity = { index: source.index, created_at: source.created_at, content: source.content };
