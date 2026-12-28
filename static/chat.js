@@ -1,6 +1,6 @@
 /* Own conversation state, render messages and request feedback, and coordinate reply streaming and regeneration. */
 
-import { $, closeMobileSidebar, escapeHtml, nameInText, refreshIcons, renderMarkdown, setStatusMessage, toast } from './ui.js';
+import { $, closeMobileSidebar, escapeHtml, nameInText, refreshIcons, renderMarkdown, setRefreshBusy, setStatusMessage, toast } from './ui.js';
 import { describeContextWarning, describeRequestError } from './chat-feedback.js';
 import { createMessageTableLayout, observeChatGutter } from './chat-layout.js';
 import { describeWorkRun } from './work-run-status.js';
@@ -14,9 +14,10 @@ import { createResponseProgress, memoryWaitingLabel } from './response-progress.
 import { createReasoningSummary } from './reasoning-summary.js';
 import { createConversationNotice } from './conversation-notice.js';
 import { createMemoryUpdates } from './memory-updates.js';
+import { confirmRewind } from './conversation-rewind.js';
 import { describeResume, resumeBoundary, resumeSelection } from './work-resume.js';
 
-export function createChat({ getActiveProfileId, getModelSelection = () => ({}), onPausedModelChange = () => {}, prepareRequestProfile = async () => ({ profile_id: getActiveProfileId() }), selectModel, startModelDraft, adoptModel, refreshModelSelection, prepareAttachmentSelection, reuseAttachment, getWorkspaceContext = () => ({}), selectWorkspace, chooseWorkspace, startWorkspaceDraft, adoptWorkspace, clearFocusFiles, onGeneratingChange, onConversationChange, onMemoryUpdated = () => {}, onInputContextEvent = () => {}, onDraftChange = () => {}, openSettings, exploration }) {
+export function createChat({ getActiveProfileId, getModelSelection = () => ({}), onPausedModelChange = () => {}, prepareRequestProfile = async () => ({ profile_id: getActiveProfileId() }), selectModel, startModelDraft, adoptModel, refreshModelSelection, prepareAttachmentSelection, restoreAttachments, reuseAttachment, getWorkspaceContext = () => ({}), selectWorkspace, chooseWorkspace, startWorkspaceDraft, adoptWorkspace, clearFocusFiles, onGeneratingChange, onConversationChange, onMemoryUpdated = () => {}, onInputContextEvent = () => {}, onDraftChange = () => {}, openSettings, exploration }) {
   const state = {
     conversationId: null,
     conversationVersion: null,
@@ -48,7 +49,6 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   let timestampRefreshTimer = null;
   let timestampDay = '';
   let timestampTimezone = '';
-  let messageEditor = null;
   const prompt = $('#prompt');
   const send = $('#send');
   const pauseResponse = $('#pause-response');
@@ -157,7 +157,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   function syncRequestView() {
     const value = isGenerating();
     onGeneratingChange(value);
-    chat.querySelectorAll('[data-mutates-conversation]').forEach((button) => { button.disabled = value; });
+    chat.querySelectorAll('[data-mutates-conversation]').forEach((button) => { button.disabled = value || button.getAttribute?.('aria-busy') === 'true'; });
     updateComposerState();
     updateConversationUsage();
   }
@@ -221,12 +221,11 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     pauseResponse.classList.toggle('hidden', !request?.pauseAvailable);
     pauseResponse.disabled = finishing || state.conversationLoading || Boolean(request?.pauseRequested);
     chat.querySelectorAll('[data-requires-resolved-work]').forEach(button => {
-      button.disabled = optionsLocked;
+      button.disabled = optionsLocked || button.getAttribute?.('aria-busy') === 'true';
     });
     chat.querySelectorAll('[data-recovers-response]').forEach(button => {
       button.disabled = optionsLocked || button.dataset.recoversResponse === 'true';
     });
-    messageEditor?.updateSave();
   }
 
   function pausedSource() {
@@ -251,7 +250,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   function updateConversationUsage() {
-    usageFooter.hidden = !state.showConversationUsage || !state.conversationId || isGenerating() || !chat.querySelector('.message');
+    usageFooter.hidden = !state.showConversationUsage || !state.conversationId || isGenerating();
     if (usageFooter.hidden) {
       footerDisclosure.finish();
     } else {
@@ -281,6 +280,24 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     if (wasNearBottom) scrollDown(false);
   }
 
+  function findRequestSource(messages, { clientMessageId, sourceCreatedAt, userIndex }) {
+    // The start event may be lost. An older transcript may only have timestamps.
+    if (!clientMessageId && !sourceCreatedAt) return -1;
+    const requireId = clientMessageId && (!sourceCreatedAt
+      || messages.some(message => message?.client_message_id === clientMessageId));
+    let match = -1;
+    for (const [index, message] of messages.entries()) {
+      if (message?.role !== 'user' || !message.created_at) continue;
+      if (Number.isInteger(userIndex) && index !== userIndex) continue;
+      if (sourceCreatedAt && message.created_at !== sourceCreatedAt) continue;
+      if (requireId && message.client_message_id !== clientMessageId) continue;
+      if (!requireId && clientMessageId && message.client_message_id) continue;
+      if (match !== -1) return -1;
+      match = index;
+    }
+    return match;
+  }
+
   function renderRequestFeedback() {
     const items = state.requestFeedback.get(viewKey()) || [];
     feedbackRegion.replaceChildren();
@@ -288,7 +305,16 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       feedbackRegion.remove();
       return;
     }
-    items.forEach(({ type, title, message, details, recovery, actions = [], sourceCreatedAt }) => {
+    const questions = [];
+    const messages = [];
+    if (items.some(item => item.actions?.includes('question'))) {
+      for (const node of chat.querySelectorAll('.message.user[data-message-index]')) {
+        const index = Number(node.dataset.messageIndex);
+        questions[index] = node;
+        messages[index] = messageMetadata.get(node);
+      }
+    }
+    items.forEach(({ type, title, message, details, recovery, actions = [], sourceCreatedAt, sourceIndex, clientMessageId }) => {
       const notice = document.createElement('div');
       notice.className = `chat-request-notice status-callout ${type}`;
       notice.dataset.tone = type;
@@ -307,7 +333,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       }
       const controls = document.createElement('div');
       controls.className = 'chat-request-notice-actions status-callout-actions';
-      const labels = { question: 'Review question', attachments: 'Review attachments', workspace: 'Review workspace', model: 'Review model', connections: 'Connection settings', usage: 'Review usage', limits: 'Review input budget', output: 'Review output limits' };
+      const source = questions[findRequestSource(messages, { clientMessageId, sourceCreatedAt, userIndex: sourceIndex })];
+      const labels = { question: source ? 'Undo to this point' : 'Review draft', attachments: 'Review attachments', workspace: 'Review workspace', model: 'Review model', connections: 'Connection settings', usage: 'Review usage', limits: 'Review input budget', output: 'Review output limits' };
       actions.forEach(action => {
         if (!labels[action]) return;
         const button = document.createElement('button');
@@ -316,6 +343,11 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         button.dataset.mutatesConversation = '';
         button.disabled = isGenerating();
         button.textContent = labels[action];
+        if (action === 'question' && source) {
+          button.dataset.requiresResolvedWork = '';
+          button.disabled ||= hasSavedWait() || state.conversationLoading || resumePreparations.has(state.conversationId) || discardingRuns.has(state.conversationId);
+          button.setAttribute('aria-haspopup', 'dialog');
+        }
         button.onclick = () => {
           if (isGenerating()) return;
           if (action === 'attachments') $('#load-file').click();
@@ -326,11 +358,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
             $('#model-trigger').focus();
           }
           else if (action === 'question') {
-            const source = sourceCreatedAt && [...chat.querySelectorAll('.message.user')].find(node => messageMetadata.get(node)?.created_at === sourceCreatedAt);
-            if (source) {
-              source.scrollIntoView({ block: 'center', behavior: 'smooth' });
-              source.querySelector('[aria-label="Edit message"]')?.click();
-            } else prompt.focus();
+            if (source) rewindMessage(Number(source.dataset.messageIndex), source, button);
+            else prompt.focus();
           } else openSettings?.({ connections: 'connections', usage: 'usage', limits: 'context', output: 'context' }[action]);
         };
         controls.append(button);
@@ -354,7 +383,8 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
   function addRequestFeedback(request, type, feedback) {
     const wasNearBottom = isNearBottom();
-    request.items.push({ type, ...feedback, sourceCreatedAt: request.sourceCreatedAt });
+    request.items.push({ type, ...feedback, sourceCreatedAt: request.sourceCreatedAt,
+      sourceIndex: request.userIndex, clientMessageId: request.clientMessageId });
     if (request.conversationId != null || request.key === viewKey()) state.requestFeedback.set(request.key, request.items);
     if (request.key === viewKey()) {
       renderRequestFeedback();
@@ -476,17 +506,18 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     if (meta) setMeta(meta);
 
     if (role === 'user' && Number.isInteger(messageIndex)) {
-      const edit = document.createElement('button');
-      edit.className = 'message-action-btn';
-      edit.type = 'button';
-      edit.dataset.mutatesConversation = '';
-      edit.dataset.requiresResolvedWork = '';
-      edit.disabled = isGenerating() || hasSavedWait();
-      edit.innerHTML = '<i data-lucide="pencil"></i>';
-      edit.setAttribute('title', 'Edit message');
-      edit.setAttribute('aria-label', 'Edit message');
-      edit.onclick = () => editUserMessage(messageIndex, content, el, edit);
-      actionsEl.append(edit);
+      const undo = document.createElement('button');
+      undo.className = 'message-action-btn action-with-progress';
+      undo.type = 'button';
+      undo.dataset.mutatesConversation = '';
+      undo.dataset.requiresResolvedWork = '';
+      undo.disabled = isGenerating() || hasSavedWait();
+      undo.setAttribute('aria-haspopup', 'dialog');
+      undo.innerHTML = '<i data-lucide="undo-2" aria-hidden="true"></i><i data-lucide="loader-circle" aria-hidden="true"></i>';
+      undo.title = 'Undo to this point';
+      undo.setAttribute('aria-label', undo.title);
+      undo.onclick = () => rewindMessage(messageIndex, el, undo);
+      actionsEl.append(undo);
     }
     if (role === 'assistant' && regeneration) {
       const regenerate = document.createElement('button');
@@ -700,8 +731,37 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     refreshIcons();
   }
 
+  async function rewindMessage(index, element, trigger = null) {
+    const { conversationId: id, conversationVersion: version, conversationLoadVersion: view } = state;
+    const message = messageMetadata.get(element);
+    const isCurrent = () => element.isConnected && id && state.conversationId === id && version === state.conversationVersion
+      && view === state.conversationLoadVersion && !state.conversationLoading && !isGenerating()
+      && !hasSavedWait() && !resumePreparations.has(id) && !discardingRuns.has(id);
+    if (!isCurrent() || !message?.created_at) return;
+    let restored = false;
+    await confirmRewind({
+      url: `/api/conversations/${id}/messages/${index}/rewind`, version, message, isCurrent,
+      opener: trigger,
+      onPreloadChange(busy) {
+        if (!trigger) return;
+        setRefreshBusy(trigger, busy);
+        if (!busy) updateComposerState();
+      },
+      async restore({ draft }) {
+        if (!isCurrent()) throw new Error('Undo completed. Reopen the conversation to see the saved messages.');
+        state.requestFeedback.delete(id);
+        prompt.value = draft.content;
+        autoResize();
+        restoreAttachments(draft, message.attachment_files);
+        restored = true;
+        onDraftChange();
+        if (!await openConversation(id, true)) throw new Error('Undo completed. Reload the conversation to refresh the message list.');
+      }
+    });
+    if (restored && state.conversationId === id) prompt.focus();
+  }
+
   async function openConversation(id, preserveScroll = false) {
-    if (messageEditor?.saving && !preserveScroll) return;
     const previousKey = viewKey();
     const loading = [...activeRequests.values()]
       .filter(request => request.key === id || (typeof request.key === 'symbol' && request.submitted))
@@ -747,7 +807,6 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     if (typeof savedDraft?.key === 'symbol' && savedDraft.workspaceSessionId === data.workspace?.session_id) {
       bindRequestConversation(savedDraft, data.id);
     }
-    messageEditor = null;
     const sameConversation = state.conversationId === data.id;
     state.conversationId = data.id;
     state.conversationVersion = data.version;
@@ -809,13 +868,11 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   function newChat() {
-    if (messageEditor?.saving) return;
     conversationNavigation?.abort();
     const draftKey = Symbol();
     leaveRequestView(draftKey);
     switchDraftText(draftKey);
     ++state.conversationLoadVersion;
-    messageEditor = null;
     closeMobileSidebar();
     if (state.conversationId === null) state.requestFeedback.delete(state.draftKey);
     state.conversationId = null;
@@ -854,7 +911,6 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   async function deleteConversation(item) {
-    if (messageEditor?.saving) return;
     if (activeRequests.has(item.id)) return toast('Stop the response before deleting this conversation.', 'info');
     const deleted = await showActionDialog({ title: 'Delete conversation?', description: `Delete ${nameInText(item.title, 'this conversation')}? This cannot be undone.`,
       confirmLabel: 'Delete conversation', danger: true,
@@ -874,107 +930,6 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     }
     if (ids.includes(state.conversationId)) newChat();
     else loadConversations();
-  }
-
-  function editUserMessage(messageIndex, currentContent, message, editButton) {
-    if (isGenerating() || resumePreparations.has(state.conversationId) || state.conversationLoading || hasSavedWait() || !state.conversationId) return;
-    if (messageEditor) {
-      messageEditor.input.focus();
-      return;
-    }
-    const conversationId = state.conversationId;
-    const conversationVersion = state.conversationVersion;
-    const form = document.createElement('form');
-    form.className = 'message-editor';
-    form.innerHTML = `
-      <label for="message-edit-content">Edit message</label>
-      <textarea id="message-edit-content" rows="5" aria-describedby="message-edit-help message-edit-error"></textarea>
-      <p id="message-edit-help">Saving removes all following messages and generates a new response using this message’s attachments and the current Tools selection. Enter saves and regenerates; Shift+Enter adds a new line.</p>
-      <p id="message-edit-error" role="alert" hidden></p>
-      <div class="dialog-actions"><button type="button" class="quiet">Cancel</button><button type="submit" class="primary-btn">Save &amp; regenerate</button></div>
-    `;
-    const input = form.querySelector('textarea');
-    const error = form.querySelector('[role="alert"]');
-    const save = form.querySelector('[type="submit"]');
-    const cancel = form.querySelector('[type="button"]');
-    const editor = { input, saving: false, updateSave };
-    messageEditor = editor;
-    input.value = currentContent;
-    message.classList.add('editing');
-    message.querySelector('.message-body').append(form);
-
-    function closeEditor() {
-      form.remove();
-      message.classList.remove('editing');
-      if (messageEditor === editor) messageEditor = null;
-      if (editButton.isConnected) editButton.focus({ preventScroll: true });
-    }
-
-    function updateSave() {
-      const content = input.value.trim();
-      save.disabled = editor.saving || activeRequests.has(conversationId) || resumePreparations.has(conversationId) || state.conversationLoading
-        || hasSavedWait() || !content || content === currentContent.trim();
-    }
-
-    cancel.onclick = closeEditor;
-    input.oninput = () => { error.hidden = true; updateSave(); };
-    form.onkeydown = event => {
-      if (event.isComposing) return;
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!editor.saving) closeEditor();
-      } else if (event.target === input && event.key === 'Enter' && !event.shiftKey) {
-        event.preventDefault();
-        if (!save.disabled) form.requestSubmit();
-      }
-    };
-    form.onsubmit = async event => {
-      event.preventDefault();
-      const content = input.value.trim();
-      updateSave();
-      if (save.disabled) return;
-      if (state.conversationId !== conversationId || !form.isConnected) return;
-      editor.saving = true;
-      input.disabled = save.disabled = cancel.disabled = true;
-      save.textContent = 'Saving...';
-      form.setAttribute('aria-busy', 'true');
-      error.hidden = true;
-      try {
-        const response = await fetch(`/api/conversations/${conversationId}/messages/${messageIndex}`, {
-          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content, expected_conversation_version: conversationVersion })
-        });
-        if (!response.ok) throw new Error((await readResponseError(response)).message);
-      } catch (failure) {
-        editor.saving = false;
-        input.disabled = cancel.disabled = false;
-        save.textContent = 'Save & regenerate';
-        updateSave();
-        form.setAttribute('aria-busy', 'false');
-        setStatusMessage(error, failure.message || 'Could not save your message. Your edits are kept.', 'error');
-        error.hidden = false;
-        input.focus();
-        return;
-      }
-      try {
-        const saved = await openConversation(conversationId, true);
-        if (!saved) throw new Error('Could not reload the saved message.');
-        closeEditor();
-        if (state.conversationId === conversationId) {
-          sendMessage({ prompt: content, regenerateMessageIndex: messageIndex,
-            sourceCreatedAt: saved.messages[messageIndex]?.created_at, appendUser: false,
-            preserveDraft: true, expectedConversationVersion: state.conversationVersion });
-        }
-      } catch {
-        closeEditor();
-        toast('Message saved, but the conversation could not be reloaded. Reopen it before continuing.', 'error');
-      }
-    };
-    updateSave();
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
-    form.scrollIntoView({ block: 'nearest' });
   }
 
   async function readResponseError(response) {
@@ -997,7 +952,6 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   async function sendMessage(options = {}) {
-    if (messageEditor) return toast('Save or cancel your message edit before sending.', 'info');
     if (state.workContextUnavailable || (hasSavedWait() && !options.resumeRun)) return toast(waitMessage(), 'info');
     if (state.conversationLoading) return toast('Wait for the conversation to finish loading.', 'info');
     const text = options.prompt ?? prompt.value.trim();
@@ -1379,22 +1333,23 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         } else {
           loadConversations();
         }
-        const committedTurn = !userTurnSaved && request.clientMessageId
-          ? saved?.messages?.find(message => message.client_message_id === request.clientMessageId) : null;
-        if (committedTurn) {
+        const messages = saved?.messages ?? [];
+        const needsSource = (!userTurnSaved && request.clientMessageId) || (interrupted && !request.runId);
+        const sourceIndex = needsSource ? findRequestSource(messages, request) : -1;
+        const stillShowingTurn = visibleRequest(request) && !state.conversationLoading && reloadVersion === state.conversationLoadVersion;
+        if (!userTurnSaved && request.clientMessageId && sourceIndex >= 0) {
           // A disconnect can hide the start event after the user turn has committed.
           userTurnSaved = true;
-          request.sourceCreatedAt = committedTurn.created_at;
-          if (submittedFiles.length && visibleRequest(request) && reloadVersion === state.conversationLoadVersion) clearFocusFiles();
+          request.sourceCreatedAt = messages[sourceIndex].created_at;
+          request.userIndex = sourceIndex;
+          if (stillShowingTurn && submittedFiles.length) clearFocusFiles();
         }
-        const stillShowingTurn = visibleRequest(request) && !state.conversationLoading && reloadVersion === state.conversationLoadVersion;
         if (stillShowingTurn && (interrupted || sendFailedBeforeStart)
           && !requestStarted && !userTurnSaved && !options.preserveDraft && !prompt.value) {
           prompt.value = text;
           autoResize();
         }
         if (interrupted && !request.runId) {
-          const sourceIndex = saved?.messages?.findIndex(message => message.role === 'user' && message.created_at === request.sourceCreatedAt) ?? -1;
           const sourceChanged = Boolean(saved && request.sourceCreatedAt && sourceIndex < 0);
           const reply = sourceIndex >= 0 ? saved.messages[sourceIndex + 1] : null;
           const alreadyCompleted = reply?.role === 'assistant' && (options.appendUser !== false || reply.created_at !== options.previousReplyCreatedAt);
@@ -1439,11 +1394,11 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   async function resumeWorkRun({ conversationId, run, source }) {
-    if (activeRequests.has(conversationId) || state.conversationLoading || resumePreparations.has(conversationId) || discardingRuns.has(conversationId) || messageEditor || run.status !== 'paused' || !source) return;
+    if (activeRequests.has(conversationId) || state.conversationLoading || resumePreparations.has(conversationId) || discardingRuns.has(conversationId) || run.status !== 'paused' || !source) return;
     const version = state.conversationVersion;
     const viewVersion = state.conversationLoadVersion;
     const boundary = resumeBoundary(run);
-    const isCurrent = () => !activeRequests.has(conversationId) && !state.conversationLoading && !state.workContextUnavailable && !messageEditor && state.conversationId === conversationId
+    const isCurrent = () => !activeRequests.has(conversationId) && !state.conversationLoading && !state.workContextUnavailable && state.conversationId === conversationId
       && state.conversationVersion === version && state.conversationLoadVersion === viewVersion
       && resumeBoundary(state.pausedRun || {}) === boundary;
     if (!isCurrent()) return;
@@ -1491,7 +1446,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     const revision = approvalRevision(run);
     const review = run.pending_change_review;
     const currentReview = state.approvalRun?.pending_change_review;
-    if (activeRequests.has(conversationId) || resumePreparations.has(conversationId) || discardingRuns.has(conversationId) || state.conversationLoading || state.workContextUnavailable || messageEditor || state.conversationId !== conversationId
+    if (activeRequests.has(conversationId) || resumePreparations.has(conversationId) || discardingRuns.has(conversationId) || state.conversationLoading || state.workContextUnavailable || state.conversationId !== conversationId
       || state.approvalRun?.id !== run.id || approvalRevision(state.approvalRun) !== revision
       || !Number.isSafeInteger(revision) || revision < 1
       || currentReview?.proposal_revision !== review?.proposal_revision
@@ -1557,7 +1512,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
 
   async function prepareExploration({ conversationId, source }) {
     if (hasSavedWait()) return toast(waitMessage(), 'info');
-    if (isGenerating() || state.conversationLoading || messageEditor) return toast('Finish the current response or message edit before preparing a new request.', 'info');
+    if (isGenerating() || state.conversationLoading) return toast('Finish the current response before preparing a new request.', 'info');
     const viewVersion = state.conversationLoadVersion;
     const isCurrent = () => {
       if (isGenerating() || state.conversationId !== conversationId || viewVersion !== state.conversationLoadVersion || !source) return false;
@@ -1580,7 +1535,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   async function regenerateResponse({ userIndex, content, sourceCreatedAt, hasFollowing }) {
-    if (isGenerating() || resumePreparations.has(state.conversationId) || state.conversationLoading || hasSavedWait() || !state.conversationId || messageEditor) return;
+    if (isGenerating() || resumePreparations.has(state.conversationId) || state.conversationLoading || hasSavedWait() || !state.conversationId) return;
     const conversationId = state.conversationId;
     const version = state.conversationVersion;
     const viewVersion = state.conversationLoadVersion;
@@ -1591,7 +1546,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
         + ` ${exploration?.describeSelection() || 'Work tools are off for this response.'}`,
       confirmLabel: 'Regenerate', danger: hasFollowing })) return;
     if (isGenerating() || resumePreparations.has(conversationId) || state.conversationLoading || hasSavedWait()
-      || messageEditor || state.conversationId !== conversationId || state.conversationVersion !== version || state.conversationLoadVersion !== viewVersion) return;
+      || state.conversationId !== conversationId || state.conversationVersion !== version || state.conversationLoadVersion !== viewVersion) return;
     // The server keeps the original branch until regeneration completes successfully.
     const previousReplyCreatedAt = messageMetadata.get([...chat.querySelectorAll('.message.user, .message.assistant')][userIndex + 1])?.created_at;
     [...chat.querySelectorAll('.message.user, .message.assistant')].slice(userIndex + 1).forEach((message) => {
@@ -1603,7 +1558,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   }
 
   async function recoverResponse(recovery) {
-    if (isGenerating() || resumePreparations.has(state.conversationId) || state.conversationLoading || hasSavedWait() || messageEditor || recovery.used || !state.conversationId) return;
+    if (isGenerating() || resumePreparations.has(state.conversationId) || state.conversationLoading || hasSavedWait() || recovery.used || !state.conversationId) return;
     const conversationId = state.conversationId;
     const version = state.conversationVersion;
     const viewVersion = state.conversationLoadVersion;
@@ -1611,7 +1566,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
     if (!await showActionDialog({ title: 'Summarize once and retry?',
       description: `Use ${nameInText(recovery.profile_name, 'the failed connection')} to summarize older complete turns. This can make up to ${calls} paid summary calls and one paid reply request. Reuse the failed request's question, workspace, and attachments, and preserve its latest complete turn. The summary is used only for this attempt. Automatic memory and saved memory stay unchanged.${recovery.replaces_following ? ' If successful, the new response replaces the selected response and removes all following messages.' : ''}`,
       confirmLabel: 'Allow summary & retry', danger: recovery.replaces_following === true })) return;
-    if (isGenerating() || resumePreparations.has(conversationId) || state.conversationLoading || hasSavedWait() || messageEditor
+    if (isGenerating() || resumePreparations.has(conversationId) || state.conversationLoading || hasSavedWait()
       || state.conversationId !== conversationId || state.conversationVersion !== version || state.conversationLoadVersion !== viewVersion || recovery.used) return;
     recovery.used = true;
     const messages = [...chat.querySelectorAll('.message.user, .message.assistant')];

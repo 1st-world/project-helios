@@ -9,7 +9,7 @@ The current version is **`0.6.0-alpha`**. The app UI is in English.
 ## Features
 
 - **Per-conversation models**: Save multiple connection profiles and choose a model for each conversation.
-- **Streaming chat**: Markdown, code highlighting, message editing, response regeneration, and conversation management.
+- **Streaming chat**: Markdown, code highlighting, conversation undo, response regeneration, and conversation management.
 - **Public summaries and work progress**: Follow supported models' public reasoning summaries and tool activity before the final answer.
 - **Workspace and attachments**: Attach text, images, PDFs, and Office files with or without a connected folder.
 - **Read-only project exploration**: Let **Explore project** list, search, and read relevant file ranges while retaining evidence.
@@ -65,7 +65,7 @@ Saving a profile stores connection details locally, and actual API compatibility
 
 ### Conversations and models
 
-Create a chat or reopen one from the sidebar. Model choices are saved per conversation and apply to the next response. Changing the new-chat default leaves existing conversations' choices intact. Editing a message or regenerating an answer can replace the conversation branch from that point onward.
+Create a chat or reopen one from the sidebar. Model choices are saved per conversation and apply to the next response. Changing the new-chat default leaves existing conversations' choices intact. Undoing to an earlier message or regenerating an answer can replace the conversation branch from that point onward.
 
 ### Workspace and attachments
 

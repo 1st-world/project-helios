@@ -65,6 +65,7 @@ const chat = createChat({
   adoptModel: profiles.adoptConversation,
   refreshModelSelection: profiles.refreshModelSelection,
   prepareAttachmentSelection: workspace.prepareAttachmentSelection,
+  restoreAttachments: workspace.restoreAttachments,
   reuseAttachment: workspace.openFileDialog,
   getWorkspaceContext: workspace.getWorkspaceContext,
   selectWorkspace: workspace.selectConversation,

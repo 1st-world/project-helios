@@ -361,6 +361,20 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
     updateSelection();
   }
 
+  function restoreAttachments(draft, files) {
+    filePicker.cancel();
+    state.pendingFiles = [];
+    state.attachments = draft.attachment_sources.map(reference => {
+      if (reference.source === 'workspace') return { path: reference.path, reference };
+      const file = files?.[reference.attachment_id];
+      return { path: file?.filename || reference.attachment_id, size_bytes: file?.size_bytes, reference };
+    });
+    if (state.attachments.some(file => file.reference.source === 'upload')) attachmentDrafts.adopt(draft.draft_id);
+    invalidateInspection();
+    renderAttachments();
+    updateSelection();
+  }
+
   function prepareAttachmentSelection() {
     const files = [...state.attachments];
     if (files.some(file => file.available === false)) throw new Error('Some attachments are unavailable. Select them again or remove them before sending.');
@@ -936,7 +950,7 @@ export function createWorkspace({ getActiveProfileId, getModelContextSignature =
 
   return {
     init, load: loadWorkspace, startDraft, selectConversation, adoptConversation, clearFocusFiles, setGenerating, beforeDialogClose, beforeAttachmentDialogClose, chooseWorkspace,
-    restorePicker: picker.restore, prepareAttachmentSelection, openFileDialog, getWorkspaceContext,
+    restorePicker: picker.restore, prepareAttachmentSelection, restoreAttachments, openFileDialog, getWorkspaceContext,
     getAttachmentReferences: () => state.attachments.map(file => file.reference),
     getWorkspaceInfo() {
       return { root: state.workspaceRoot, revision: state.workspaceRevision, sessionId: state.workspaceSessionId,

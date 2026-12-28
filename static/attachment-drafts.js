@@ -14,6 +14,7 @@ export function createAttachmentDrafts({ getFiles }) {
   let unloading = false;
   let recovering = false;
   const observed = new Set();
+  const superseded = new Map();
 
   function isUuid(value) {
     return typeof value === 'string' && uuidPattern.test(value);
@@ -103,12 +104,12 @@ export function createAttachmentDrafts({ getFiles }) {
         refresh = false;
         const identities = [...desired];
         const released = releasedIds();
-        draftId ||= crypto.randomUUID();
+        const targetId = draftId ||= crypto.randomUUID();
         const controller = new AbortController();
         activeController = controller;
         let response;
         try {
-          response = await fetch(`/api/attachments/drafts/${draftId}`, {
+          response = await fetch(`/api/attachments/drafts/${targetId}`, {
             method: 'PUT', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ attachment_ids: identities, released_attachment_ids: released }),
             signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)])
@@ -127,8 +128,16 @@ export function createAttachmentDrafts({ getFiles }) {
           uncertainUpdate ||= response.status === 408 || response.status === 499 || response.status >= 500;
           throw new Error('Could not retain the attachment selection. Check the connection and try again.');
         }
-        saved = JSON.stringify(identities);
-        released.forEach(identity => observed.delete(identity));
+        if (draftId === targetId) {
+          saved = JSON.stringify(identities);
+          released.forEach(identity => { if (!desired.includes(identity)) observed.delete(identity); });
+        }
+      }
+      // Release older leases only once the latest selection is durable, including after a retry.
+      if (!unloading && superseded.size) {
+        for (const [id, copies] of superseded) rememberPendingRelease(id, copies);
+        superseded.clear();
+        void flushPendingReleases();
       }
     })();
     try { await running; }
@@ -141,6 +150,8 @@ export function createAttachmentDrafts({ getFiles }) {
     capture();
     const released = [...observed].sort();
     const hasServerState = saved !== '[]' || running !== null || uncertainUpdate;
+    for (const [id, copies] of superseded) rememberPendingRelease(id, copies);
+    superseded.clear();
     if (!hasServerState && !released.length) return;
     activeController?.abort();
     draftId ||= crypto.randomUUID();
@@ -182,5 +193,17 @@ export function createAttachmentDrafts({ getFiles }) {
     update();
   }
 
-  return { init, update, flush };
+  function adopt(id) {
+    if (!id || unloading) return;
+    // Other conversations may still need uploads retained by this tab's previous lease.
+    if (draftId && draftId !== id) superseded.set(draftId, [...observed]);
+    superseded.delete(id);
+    draftId = id;
+    saved = '[]';
+    capture();
+    refresh = true;
+    schedule();
+  }
+
+  return { init, update, flush, adopt };
 }

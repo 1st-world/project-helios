@@ -79,8 +79,20 @@ export function createWorkRuns({
   const evidenceReload = $('#reload-exploration-evidence');
   const region = node('section', null, 'exploration-history exploration-records');
   region.setAttribute('aria-label', 'Work history');
-  const historyHeading = node('h3', 'Other runs', 'exploration-history-title');
+  const otherRunsDetails = node('details', null, 'exploration-history-disclosure');
+  const otherRunsSummary = node('summary', null, 'exploration-history-summary');
+  const historyHeading = node('span', 'Other runs', 'exploration-history-title');
+  const historyCount = node('span', '', 'exploration-history-count');
+  const historyChevron = node('i', null, 'exploration-history-chevron');
+  historyChevron.setAttribute('data-lucide', 'chevron-down');
+  historyChevron.setAttribute('aria-hidden', 'true');
+  otherRunsSummary.append(historyHeading, historyCount, historyChevron);
+  const otherRunsBody = node('div', null, 'exploration-history-body');
   const historyHint = node('p', 'These saved attempts have no matching question or answer in the current conversation.', 'exploration-history-hint');
+  const otherRunsList = node('div', null, 'exploration-history-list');
+  otherRunsBody.append(historyHint, otherRunsList);
+  otherRunsDetails.append(otherRunsSummary, otherRunsBody);
+  let otherRunsDisclosure = null;
   const cards = new Map();
   let messageTargets = [];
   let renderAnchor = null;
@@ -331,7 +343,7 @@ export function createWorkRuns({
 
   function placeCards() {
     const positions = new Map();
-    let hasUnmatched = false;
+    let unmatchedCount = 0;
     const ordered = [...cards.values()].sort((left, right) =>
       (Date.parse(left.run.started_at) || Infinity) - (Date.parse(right.run.started_at) || Infinity));
     for (const card of ordered) {
@@ -352,8 +364,8 @@ export function createWorkRuns({
           if (previous.nextSibling !== card.result) $('#chat').insertBefore(card.result, previous.nextSibling);
           positions.set(anchor, card.result);
         } else {
-          hasUnmatched = true;
-          if (card.result.parentElement !== region) region.append(card.result);
+          unmatchedCount++;
+          if (card.result.parentElement !== otherRunsList) otherRunsList.append(card.result);
         }
       }
       if (card.details.parentElement !== destination) {
@@ -376,13 +388,19 @@ export function createWorkRuns({
         card.outcomeHost = null;
       } else if (card.result) card.result.hidden = Boolean(answering || ordinary);
     }
-    if (hasUnmatched) {
-      if (!historyHeading.isConnected) region.prepend(historyHeading, historyHint);
+    if (unmatchedCount) {
+      historyCount.textContent = String(unmatchedCount);
+      attach();
+      if (!otherRunsDetails.isConnected) {
+        region.append(otherRunsDetails);
+        otherRunsDisclosure ||= createDisclosure(otherRunsDetails, otherRunsBody);
+        refreshIcons(otherRunsSummary);
+      }
     } else {
-      historyHeading.remove();
-      historyHint.remove();
+      otherRunsDisclosure?.finish(false);
+      otherRunsDetails.remove();
+      attach();
     }
-    attach();
   }
 
   function placeProposalReview(card, destination) {
@@ -1137,6 +1155,7 @@ export function createWorkRuns({
       return (card.result || card.details.open) && bounds.bottom > viewport.top && bounds.top < viewport.bottom;
     });
     renderAnchor = visible ? { card: visible, top: (visible.result || visible.details).getBoundingClientRect().top } : null;
+    otherRunsDisclosure?.finish();
     cards.forEach(card => {
       card.resultMetadata?.finish();
       card.stepViews.forEach(view => { view.metadata?.finish(); view.stepController.finish(); });
@@ -1178,12 +1197,15 @@ export function createWorkRuns({
         card.result?.remove();
       });
       cards.clear();
+      otherRunsDisclosure?.finish(false);
+      otherRunsList.replaceChildren();
       region.replaceChildren();
       nextBefore = null;
       historyPaged = false;
       renderAnchor = null;
       focusedControl = null;
     } else {
+      otherRunsDisclosure?.finish();
       cards.forEach(card => {
         card.resultMetadata?.finish();
         card.stepViews.forEach(view => { view.metadata?.finish(); view.stepController.finish(); });

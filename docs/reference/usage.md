@@ -26,6 +26,16 @@ After you select **Send**, a status indicator tracks preparation, waiting for th
 - **Stopping and controls**: During generation, the composer's **Send** button becomes **Stop** in the same position, and **Work tools** runs add **Pause after current step** to its left. In ordinary responses, stopped output stays visible as an explicitly incomplete result until you reopen the conversation or send another question, and is excluded from saved history. Cancelled regeneration keeps the previous answer. Cancellation never subtracts reported usage or costs, and calls without reported usage remain unknown rather than `0`.
 - **Concurrent conversations**: After sending a message, you can switch to another conversation or start a new one while the first response continues. Return to a conversation to see its progress or use **Stop** or **Pause after current step** for that response.
 
+### Undo to a message
+
+Select **Undo to this point** on a message you sent to open the **Undo to this point** dialog, which counts the selected turn and all later turns. Selecting **Undo** removes those turns and replaces your draft with the selected message and its available attachments while keeping recorded usage and costs. Check any skipped attachments before sending.
+
+For a saved question, **Undo to this point** in an error notice opens the same confirmation dialog. For an unsaved question, **Review draft** returns focus to the composer.
+
+Workspace files stay unchanged by default. To restore them too, expand each file to review the proposed changes and enable **Revert file changes**. When there are no verified file changes to revert or Helios cannot verify the entire plan, the option stays disabled. Commands and external changes are outside its scope.
+
+Helios restores files before removing turns, so the conversation stays intact if a file step fails. Check the results for files already restored before trying again.
+
 ### Reasoning summary
 
 For a supported deployment, choose **On** under **Settings → Connections → profile → Context & memory → Input & output → Reasoning summary** to request public reasoning summaries (**Off** by default). Support is not inferred from deployment names or reasoning-token counts, unsupported requests follow normal error handling without stripping the option to retry, and this setting does not apply to separate conversation-memory summary calls.
@@ -162,11 +172,11 @@ Adjust these defaults under **Settings → Context & attachments → Attachment 
 
 ### Explore project and Edit files
 
-Connect a Workspace and enable **Tools → Explore project** to allow read-only exploration for that conversation. The switch stays active across replies and restarts until you turn it off, change or disconnect the Workspace folder, or change **Automatic reading** options (new chats start with **Tools** off). Regeneration and post-edit replies use the active selection.
+Connect a Workspace and enable **Tools → Explore project** to allow read-only exploration for that conversation. The switch stays active across replies and restarts until you turn it off, change or disconnect the Workspace folder, or change **Automatic reading** options (new chats start with **Tools** off). Regeneration uses the active selection.
 
 Enable **Tools → Edit files** to let the model select UTF-8 text files to edit, create, delete, or rename within existing folders on a fixed local NTFS drive on Windows. The same conversation and reset rules apply. **Explore project** stays on while editing is enabled and returns to your previous choice when you turn editing off. Review each change or group before approving it. Approval writes directly to the Workspace.
 
-Helios can retain complete original files and their security metadata locally in `data/work_runs.sqlite3`. Protect this database and its backups as you would the project files. Editing a prompt or regenerating a reply can release saved copies from the previous branch. This does not undo Workspace changes. Deleting a conversation can also free saved copies. Helios keeps records needed for recovery and any deleted files still available for restoration.
+Helios can retain complete original files and their security metadata locally in `data/work_runs.sqlite3`. Protect this database and its backups as you would the project files. Undoing turns without reverting files preserves both the current Workspace files and the retained originals. Regenerating a reply can release saved copies from the previous branch while leaving Workspace files unchanged. Deleting a conversation can also free saved copies. Helios keeps records needed for recovery and any deleted files still available for restoration.
 
 - **Asking efficiently**: Include the Workspace-relative path when reading a specific file, or give a filename (or partial terms, such as `script` or `scrp` under `static/`) to search allowed folders. Subsequent turns can cite saved observations, or re-enable **Explore project** (or attach the file) to read current contents.
 - **Tools → Settings**: **Apply** sets defaults for new runs across chats until you reload the page. Resumed runs keep their original settings. All fields in **Run limits & targets** are optional. The model call limit includes the final answer call. Helios checks active time and cost targets between steps. Memory summaries have separate limits and accounting.
@@ -179,7 +189,7 @@ Helios can retain complete original files and their security metadata locally in
 
 Select **Pause after current step** to stop after the in-flight model call or tool step finishes (**Pause requested** continues accumulating work and usage until that boundary, or completes normally if the final answer arrives first). Once **Paused**, Helios releases connections and the Workspace. Saved pauses survive restarts for up to 24 hours and never restart paid work automatically. While paused:
 
-- **Locked controls and Resume**: Sending, editing, regenerating, attachments, **Tools**, and Workspace context stay locked in that conversation while other chats remain usable. The composer's primary button becomes **Resume** (opening a confirmation dialog before paid work resumes, or disabled if the run cannot be resumed). Use **Discard run** to abandon the checkpoint and unlock the composer while preserving your draft.
+- **Locked controls and Resume**: Sending, undoing, regenerating, attachments, **Tools**, and Workspace context stay locked in that conversation while other chats remain usable. The composer's primary button becomes **Resume** (opening a confirmation dialog before paid work resumes, or disabled if the run cannot be resumed). Use **Discard run** to abandon the checkpoint and unlock the composer while preserving your draft.
 - **Automatic evidence check on Resume**: Before resuming, Helios verifies the conversation branch, connection, memory permission, Workspace, and attachments. If Workspace changes invalidated saved results, Helios can refresh the overview and reread affected scopes in a new segment of the same run (or keep the run paused if a safe refresh is not possible). Evidence is rechecked before model calls and before saving the final answer.
 - **Model handoff**: You can choose a different model in **Conversation model** while paused without clearing the checkpoint. **Resume** then opens the **Continue with a different model?** dialog (with **Change model & resume** to confirm) showing the current and target models, target host, shared context, and cumulative usage. The new model receives the original request, completed model messages, and saved tool results with prior reasoning excluded, reconsiders unexecuted tool requests, and applies the target profile's memory policy, input budget, output limit, and pricing. If the initial switch fails, the original paused checkpoint remains intact while attempted calls may still incur costs.
 
@@ -206,7 +216,7 @@ When the result is still pending or requires recovery, expand the affected file 
 - **Restore original** returns the verified original when its path is vacant. If another file occupies the path, both files are kept.
 - **Lift write restriction** keeps the current state and allows future writes. Check every listed path, including both paths of a rename. Helios keeps retained originals and removes a verified temporary creation file when indicated.
 
-Reversing a confirmed edit is a separate, planned undo action.
+To reverse confirmed edits from a saved turn, see [Undo to a message](#undo-to-a-message).
 
 ## Storage
 
