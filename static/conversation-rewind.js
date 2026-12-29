@@ -220,7 +220,7 @@ export async function confirmRewind({ url, version, message, isCurrent, restore,
   dialog.className = 'settings-dialog rewind-dialog';
   dialog.setAttribute('aria-labelledby', 'rewind-title');
   dialog.innerHTML = `
-    <div class="dialog-heading"><div><i data-lucide="undo-2" aria-hidden="true"></i><h2 id="rewind-title">Undo to this point</h2></div><button class="dialog-close" type="button" aria-label="Close" title="Close"><i data-lucide="x" aria-hidden="true"></i></button></div>
+    <div class="dialog-heading"><div><i data-lucide="undo-2" aria-hidden="true"></i><h2 id="rewind-title">Undo to this point</h2></div><button class="dialog-close" type="button" aria-label="Close Undo to this point" title="Close Undo to this point"><i data-lucide="x" aria-hidden="true"></i></button></div>
     <div class="rewind-body" role="region" aria-label="Undo details" tabindex="0"><div class="rewind-review" aria-live="polite"></div></div>
     <div class="dialog-footer">
       <p class="dialog-footer-status" role="alert"></p>
@@ -368,10 +368,7 @@ export async function confirmRewind({ url, version, message, isCurrent, restore,
     const shown = showFiles(review, scope, plan, disclosures);
     const fileToggle = shown.toggle;
     let fileRevision;
-    if (shown.ready) {
-      fileRevision = plan.revision;
-      dialog.dataset.hasFileDiffs = 'true';
-    }
+    if (shown.ready) fileRevision = plan.revision;
     confirm.disabled = false;
     confirm.onclick = async () => {
       if (confirm.disabled) return;
@@ -408,6 +405,8 @@ export async function confirmRewind({ url, version, message, isCurrent, restore,
         cancel.disabled = closeButton.disabled = false;
         if (!review.childElementCount) return dismiss();
         heading.textContent = 'Message returned to draft';
+        closeButton.title = 'Close Message returned to draft';
+        closeButton.setAttribute('aria-label', closeButton.title);
         bodyRegion.scrollTop = 0;
         showCloseOnly();
       } catch (failure) {

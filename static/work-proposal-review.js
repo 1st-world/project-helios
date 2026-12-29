@@ -252,6 +252,8 @@ export function createWorkProposalReview() {
     setText(title, label);
     setText(reloadLabel, pending ? 'Reload review' : resultQuery ? 'Reload result' : 'Reload proposal');
     const close = dialog.querySelector('.dialog-close');
+    close.title = `Close ${label}`;
+    close.setAttribute('aria-label', close.title);
     body.setAttribute('aria-label', label);
     footer.hidden = !pending;
     reassess.hidden = true;

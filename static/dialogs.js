@@ -73,7 +73,7 @@ export function showActionDialog({ title, description, confirmLabel, cancelLabel
     busy = value;
     form.setAttribute('aria-busy', String(value));
     input.disabled = cancel.disabled = confirm.disabled = value;
-    confirm.textContent = value ? 'Working...' : confirmLabel;
+    confirm.textContent = value ? 'Working…' : confirmLabel;
     confirm.title = confirm.textContent;
   }
 
