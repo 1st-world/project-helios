@@ -226,7 +226,7 @@ Helios는 변경 전 파일 전체와 보안 정보를 로컬 `data/work_runs.sq
 
 ### 저장소 정리
 
-**Settings → Storage → Storage usage → Review cleanup**에서 **Cache**, **Settings & profile backups**, **Older conversations**(**App timezone** 날짜 기준 이전 대화), **Attachment copies** 중 하나를 선택합니다. 여러 페이지에서 최대 100개를 골라 **Remove selected**로 삭제하며(새로 고침이나 필터 변경 시 선택 해제, 보호 항목은 사유 표시), 첨부 사본을 삭제해도 원본 파일은 유지되고 대화를 삭제하면 저장된 메모리 요약도 함께 지워지지만 사용량 원장은 유지됩니다.
+**Settings → Storage → Storage usage → Review cleanup**에서 **Older conversations**(**App timezone** 날짜 기준 이전 대화), **Attachment copies**, **Cache**, **Settings & profile backups** 중 하나를 선택합니다. 여러 페이지에서 최대 100개를 골라 **Remove selected**로 삭제하며(새로 고침이나 필터 변경 시 선택 해제, 보호 항목은 사유 표시), 첨부 사본을 삭제해도 원본 파일은 유지되고 대화를 삭제하면 저장된 메모리 요약도 함께 지워지지만 사용량 원장은 유지됩니다.
 
 ### 저장소 진단
 

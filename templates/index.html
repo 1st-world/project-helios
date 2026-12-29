@@ -129,7 +129,7 @@
                 <div class="composer-popover context-usage-popover">
                   <div class="composer-popover-header"><h3>Context usage</h3></div>
                   <p class="composer-popover-description context-usage-scope">Estimated input for the next message, including draft text and attachments.</p>
-                  <div class="context-usage-readout" role="status" aria-atomic="true" aria-busy="false"><strong hidden></strong><p>Waiting for a model…</p></div>
+                  <div class="context-usage-readout" role="status" aria-atomic="true" aria-busy="false"><strong aria-hidden="true">—</strong><p>Waiting for a model…</p></div>
                 </div>
               </details>
             </div>
@@ -464,7 +464,7 @@
           <div class="dialog-section-title"><h3 id="storage-usage-title">Storage usage</h3><button class="help-popover-trigger" type="button" popovertarget="settings-help-storage-usage" aria-controls="settings-help-storage-usage" aria-expanded="false" aria-label="About storage usage" title="About storage usage"><i data-lucide="info" aria-hidden="true"></i></button></div>
           <div class="storage-usage-actions">
             <button id="refresh-storage-usage" class="quiet-btn" type="button"><i data-lucide="refresh-cw" aria-hidden="true"></i><span>Refresh</span></button>
-            <button id="review-storage-cleanup" class="quiet-btn" type="button" aria-haspopup="dialog" aria-controls="storage-cleanup-dialog"><i data-lucide="broom" aria-hidden="true"></i><span>Review cleanup</span></button>
+            <button id="review-storage-cleanup" class="quiet-btn action-with-progress" type="button" aria-haspopup="dialog" aria-controls="storage-cleanup-dialog"><i data-lucide="broom" aria-hidden="true"></i><i data-lucide="loader-circle" aria-hidden="true"></i><span>Review cleanup</span></button>
           </div>
         </div>
         <div class="settings-group-body storage-usage-body">
@@ -1125,10 +1125,10 @@
         <div class="field-control">
           <label for="storage-cleanup-kind">Category</label>
           <select id="storage-cleanup-kind">
-            <option value="cache">Cache</option>
-            <option value="backups">Settings &amp; profile backups</option>
             <option value="conversations">Older conversations</option>
             <option value="attachments">Attachment copies</option>
+            <option value="cache">Cache</option>
+            <option value="backups">Settings &amp; profile backups</option>
           </select>
         </div>
         <div id="storage-cleanup-date" class="field-control" hidden>

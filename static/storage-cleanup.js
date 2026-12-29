@@ -10,14 +10,6 @@ const selectionLimit = 100;
 const storageUrl = '/api/storage';
 
 const categories = {
-  cache: {
-    label: 'cache entry', plural: 'cache entries', empty: 'No cache entries found.',
-    confirmation: 'A removed vocabulary can be downloaded again. Removed diagnostic reports can be replaced by running another check.'
-  },
-  backups: {
-    label: 'backup', empty: 'No settings or profile backups found.', header: 'remove-migration-backups',
-    confirmation: 'The selected migration backups will be permanently deleted.'
-  },
   conversations: {
     label: 'conversation', empty: 'No saved conversations match this date.', header: 'remove-conversations', paged: true,
     confirmation: 'The selected conversations and their saved memory summaries will be permanently deleted. Recorded usage stays available.'
@@ -26,6 +18,14 @@ const categories = {
     label: 'attachment copy', plural: 'attachment copies', empty: 'No managed attachment copies found.',
     header: 'remove-attachment-copies', paged: true,
     confirmation: 'The selected copies will be removed from Helios storage. Original files stay where they are.'
+  },
+  cache: {
+    label: 'cache entry', plural: 'cache entries', empty: 'No cache entries found.',
+    confirmation: 'A removed vocabulary can be downloaded again. Removed diagnostic reports can be replaced by running another check.'
+  },
+  backups: {
+    label: 'backup', empty: 'No settings or profile backups found.', header: 'remove-migration-backups',
+    confirmation: 'The selected migration backups will be permanently deleted.'
   }
 };
 
@@ -220,6 +220,7 @@ export function initializeStorageCleanup(settingsDialog) {
   let reviewedCutoff = null;
   let request = null;
   let dialogLifetime;
+  let opening = false;
   let confirming = false;
   let removing = false;
   let reviewReady = false;
@@ -245,6 +246,7 @@ export function initializeStorageCleanup(settingsDialog) {
     previous.disabled = Boolean(request || confirming || !offset);
     next.disabled = Boolean(request || confirming || nextOffset === null);
     region.setAttribute('aria-busy', String(Boolean(request)));
+    dialog.toggleAttribute('data-resetting', Boolean(request?.reset));
     updateSelection();
   }
 
@@ -277,7 +279,7 @@ export function initializeStorageCleanup(settingsDialog) {
     pages.hidden = total === null;
     range.hidden = pages.hidden;
     region.toggleAttribute('data-paged', Boolean(offset || nextOffset !== null));
-    setText(range, pages.hidden ? '' : rows.length ? formatPageRange(offset, rows.length, total) : '0 items');
+    setStorageStatus(range, pages.hidden ? '' : rows.length ? formatPageRange(offset, rows.length, total) : '0 items', null);
   }
 
   function clearOutcome() {
@@ -317,6 +319,7 @@ export function initializeStorageCleanup(settingsDialog) {
   }
 
   async function load({ target = offset, reset = false, refreshing = false } = {}) {
+    reset ||= Boolean(request?.reset);
     request?.controller.abort();
     request = null;
     reviewReady = false;
@@ -332,7 +335,7 @@ export function initializeStorageCleanup(settingsDialog) {
       clearSelection();
       offset = 0;
       nextOffset = null;
-      renderRows([], null);
+      if (listActions.hidden || region.hidden || !dialog.open) renderRows([], null);
       setStorageStatus(status, '');
     }
     setEmpty('');
@@ -341,10 +344,11 @@ export function initializeStorageCleanup(settingsDialog) {
       updateControls();
       return;
     }
-    const active = { controller: new AbortController(), refreshing };
+    const active = { controller: new AbortController(), refreshing, reset };
     request = active;
     updateControls();
     if (region.hidden) setStorageStatus(status, 'Reviewing storage…', 'running');
+    else if (reset) setStorageStatus(range, 'Reviewing storage…', 'running');
     try {
       const query = new URLSearchParams();
       if (paged) {
@@ -357,6 +361,7 @@ export function initializeStorageCleanup(settingsDialog) {
       });
       if (request !== active) return;
       if (response.status === 403 || response.status === 409) {
+        if (reset) renderRows([], null);
         setStorageStatus(status, response.status === 403 ? 'Open Helios on its host computer to review storage cleanup.'
           : 'Storage maintenance is in progress. Refresh when it finishes.', 'info');
         return;
@@ -385,6 +390,7 @@ export function initializeStorageCleanup(settingsDialog) {
       return true;
     } catch {
       if (request !== active) return;
+      if (reset) renderRows([], null);
       const message = target !== offset ? 'Could not load that page. Try again or use Refresh.'
         : region.hidden ? 'Could not review storage. Use Refresh to try again.'
           : 'Could not refresh this list. Refresh before removing items.';
@@ -449,14 +455,23 @@ export function initializeStorageCleanup(settingsDialog) {
     if (await load({ target }) && dialog.open && !region.hidden) region.focus({ preventScroll: true });
   }
 
-  open.addEventListener('click', () => {
-    if (dialog.open) return;
-    category.value = 'cache';
+  open.addEventListener('click', async () => {
+    if (dialog.open || opening) return;
+    category.value = category.options[0]?.value || 'conversations';
     date.value = '';
-    dialogLifetime = new AbortController();
-    dialog.showModal();
-    title.focus({ preventScroll: true });
-    resetReview();
+    clearOutcome();
+    opening = true;
+    setRefreshBusy(open, true);
+    try {
+      await load({ target: 0, reset: true });
+      if (!settingsDialog.open || dialog.open || document.querySelector('dialog:modal:not(#settings-dialog)')) return;
+      dialogLifetime = new AbortController();
+      dialog.showModal();
+      title.focus({ preventScroll: true });
+    } finally {
+      opening = false;
+      setRefreshBusy(open, false);
+    }
   });
   category.addEventListener('change', resetReview);
   date.addEventListener('change', resetReview);
@@ -476,7 +491,9 @@ export function initializeStorageCleanup(settingsDialog) {
     if (settingsDialog.open) open.focus({ preventScroll: true });
   });
   settingsDialog.addEventListener('close', () => {
-    if (!settingsDialog.open && dialog.open && !removing) dialog.close();
+    if (settingsDialog.open) return;
+    if (opening) request?.controller.abort();
+    if (dialog.open && !removing) dialog.close();
   });
   document.addEventListener('timezone-change', () => {
     if (!dialog.open || confirming) return;

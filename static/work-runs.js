@@ -409,10 +409,12 @@ export function createWorkRuns({
       card.proposalButton?.remove();
       return;
     }
-    card.proposalButton ||= button('Review proposal', () => {
-      if (!card.proposalButton.isConnected || cards.get(card.run.id) !== card || !conversationId) return;
-      return proposalReview.open(conversationId, card.run.id, card.run.proposal_revision, card.proposalButton);
+    card.proposalButton ||= workProcessButton('Review proposal', 'file-diff', control => {
+      if (!control.isConnected || cards.get(card.run.id) !== card || !conversationId) return;
+      return proposalReview.open(conversationId, card.run.id, card.run.proposal_revision, control);
     });
+    card.proposalButton.setAttribute('aria-haspopup', 'dialog');
+    card.proposalButton.setAttribute('aria-controls', 'work-proposal-dialog');
     card.proposalButton.classList.add('work-proposal-trigger');
     if (card.proposalButton.parentElement !== destination) {
       const footer = [...destination.children].find(element => element.classList.contains('message-footer')) || null;
@@ -542,8 +544,13 @@ export function createWorkRuns({
         try {
           const context = { conversationId, run: card.run, source: currentSource };
           if (action === 'review-edit') {
-            await proposalReview.openPending(context, control, (decision, onStart) =>
-              onAction('decide-edit', { ...context, decision, onStart }), () => loadPage());
+            control.setAttribute('aria-busy', 'true');
+            try {
+              await proposalReview.openPending(context, control, (decision, onStart) =>
+                onAction('decide-edit', { ...context, decision, onStart }), () => loadPage());
+            } finally {
+              control.setAttribute('aria-busy', 'false');
+            }
           } else if (action === 'work-settings') {
             await onAction(action, { ...context, returnFocus: control });
           } else await onAction(action, context);
@@ -557,8 +564,18 @@ export function createWorkRuns({
       });
       control.dataset.workAction = action;
       if (action === 'review-edit') {
+        control.classList.add('action-with-progress');
         control.setAttribute('aria-haspopup', 'dialog');
         control.setAttribute('aria-controls', 'work-proposal-dialog');
+        control.textContent = '';
+        for (const name of ['file-diff', 'loader-circle']) {
+          const icon = node('i');
+          icon.dataset.lucide = name;
+          icon.setAttribute('aria-hidden', 'true');
+          control.append(icon);
+        }
+        control.append(node('span', WORK_ACTION_LABELS[action]));
+        refreshIcons(control);
       }
       control.disabled = actionDisabled(card, action);
       controls.append(control);

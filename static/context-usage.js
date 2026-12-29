@@ -50,8 +50,8 @@ export function createContextUsage({ getWorkspace, getModelSelection, getAttachm
     trigger.setAttribute('aria-label', name);
     trigger.title = name;
     const count = hasTokens ? `${reported == null ? 'About ' : ''}${number.format(tokens)}` : '';
-    primary.hidden = !hasTokens;
-    setText(primary, formatted ? `${formatted} used` : hasTokens ? `${count} input tokens` : '');
+    primary.setAttribute('aria-hidden', String(!hasTokens));
+    setText(primary, formatted ? `${formatted} used` : hasTokens ? `${count} input tokens` : '—');
     const detail = hasTokens && capacity === 0
       ? 'The model limits leave no room for input.'
       : hasTokens && hasCapacity

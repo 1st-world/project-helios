@@ -1211,7 +1211,8 @@ body.sidebar-collapsed:not(.mobile-layout) .workspace-card:not(:disabled):hover 
 .exploration-records .exploration-step .quiet-btn {
   justify-self: start;
 }
-.exploration-records .action-with-progress > svg {
+.exploration-records .action-with-progress > svg,
+.message-body > .work-proposal-trigger > svg {
   flex: none;
   width: 14px;
   height: 14px;
@@ -1600,6 +1601,9 @@ body.sidebar-collapsed:not(.mobile-layout) .workspace-card:not(:disabled):hover 
 .conversation-usage p {
   margin: 8px 0 0;
   line-height: var(--line-height-description);
+}
+.conversation-usage [data-usage-completeness]:empty {
+  display: none;
 }
 
 /* Message Actions Toolbar */
@@ -2223,6 +2227,9 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"],
 }
 .context-usage[data-level="over"] .context-usage-readout > strong {
   color: var(--danger-text);
+}
+.context-usage-popover .context-usage-readout > strong[aria-hidden="true"] {
+  color: var(--text-muted);
 }
 .context-usage-popover .context-usage-readout > p {
   margin: 0;
@@ -4243,6 +4250,9 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"],
 .storage-cleanup-dialog .storage-cleanup-list-actions {
   margin-top: var(--settings-content-spacing);
 }
+.storage-cleanup-dialog[data-resetting] :is(.storage-cleanup-list, .page-navigation) {
+  visibility: hidden;
+}
 .storage-cleanup-dialog .storage-cleanup-list-buttons {
   grid-column: 2;
 }
@@ -4935,6 +4945,10 @@ button[aria-busy="true"] > svg[data-lucide="refresh-cw"],
   .settings-dialog select,
   .settings-dialog select::picker(select) {
     appearance: base-select;
+  }
+  .settings-dialog select {
+    /* Isolate select paint snapping so dialog resizing does not shift it on hover. */
+    contain: paint;
   }
   .settings-dialog select::picker(select) {
     box-sizing: border-box;

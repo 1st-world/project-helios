@@ -226,7 +226,7 @@ View local file sizes under **Settings → Storage → Storage usage**, measured
 
 ### Storage cleanup
 
-Under **Settings → Storage → Storage usage → Review cleanup**, select **Cache**, **Settings & profile backups**, **Older conversations** (before the chosen date in the **App timezone**), or **Attachment copies**. You can select up to 100 items across pages and confirm with **Remove selected** (refreshing or changing filters clears selections, and protected items explain why). Deleting attachment copies keeps original files, while deleting conversations removes saved memory summaries and keeps recorded usage.
+Under **Settings → Storage → Storage usage → Review cleanup**, select **Older conversations** (before the chosen date in the **App timezone**), **Attachment copies**, **Cache**, or **Settings & profile backups**. You can select up to 100 items across pages and confirm with **Remove selected** (refreshing or changing filters clears selections, and protected items explain why). Deleting attachment copies keeps original files, while deleting conversations removes saved memory summaries and keeps recorded usage.
 
 ### Storage diagnostics
 

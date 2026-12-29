@@ -68,7 +68,6 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
   usageFooter.setAttribute('aria-live', 'off');
   usageFooter.innerHTML = `
     <div class="conversation-usage-heading"><i data-lucide="chart-no-axes-combined"></i><strong>Conversation usage</strong><button class="quiet-btn" type="button" data-usage-retry hidden><i data-lucide="refresh-cw" aria-hidden="true"></i><span>Reload usage</span></button></div>
-    <p data-usage-state role="status">Select a conversation to see recorded usage.</p>
     <dl class="conversation-usage-metrics">
       <div><dt>Calls</dt><dd data-usage-field="calls">—</dd></div>
       <div><dt>Input / output</dt><dd data-usage-field="input_output">— / —</dd></div>
@@ -78,6 +77,7 @@ export function createChat({ getActiveProfileId, getModelSelection = () => ({}),
       <div><dt>Memory-summary calls</dt><dd data-usage-field="summaries">—</dd></div>
       <div><dt>Estimated cost (USD)</dt><dd data-usage-field="cost">—</dd></div>
     </dl>
+    <p data-usage-state role="status">Select a conversation to see recorded usage.</p>
     <p data-usage-completeness></p>
     <details class="usage-details"><summary><i data-lucide="chevron-down" class="usage-details-chevron" aria-hidden="true"></i><span>Usage and coverage details</span></summary><div class="usage-details-body"><p data-usage-notes></p></div></details>
   `;

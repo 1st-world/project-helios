@@ -246,7 +246,7 @@ export function createWorkProposalReview() {
     active = { ...reviewRequest, controller, verified: false };
     const { conversationId, runId, revision, approvalRevision, resultQuery, onInvalid } = reviewRequest;
     const pending = approvalRevision !== undefined;
-    const deferOpen = Boolean(resultQuery && !reloading && !dialog.open);
+    const deferOpen = !reloading && !dialog.open;
     const label = pending ? 'Review changes' : resultQuery ? 'Saved change' : 'Saved proposal';
     const item = pending ? 'change review' : label.toLowerCase();
     setText(title, label);
@@ -261,14 +261,7 @@ export function createWorkProposalReview() {
     pathObserver.disconnect();
     if (!reloading) {
       feedback.hidden = true;
-      if (deferOpen) target.replaceChildren();
-      else {
-        const loading = node('p', `Loading ${item}…`);
-        setStatusIcon(loading, 'running');
-        target.replaceChildren(loading);
-        if (!dialog.open) dialog.showModal();
-        body.scrollTop = 0;
-      }
+      target.replaceChildren();
     }
     setRefreshBusy(reload, reloading);
     body.setAttribute('aria-busy', 'true');
@@ -284,7 +277,7 @@ export function createWorkProposalReview() {
       if (!response.ok) {
         if (pending && [404, 409].includes(response.status)) {
           failure = 'This change review is no longer available. Close it to see the current work status.';
-          if (active?.controller === controller && dialog.open) onInvalid?.();
+          if (active?.controller === controller && (dialog.open || deferOpen)) onInvalid?.();
         } else if (response.status === 404) failure = resultQuery ? 'The saved change is unavailable.' : 'This saved proposal revision is no longer available.';
         else if (response.status === 409) failure = `The ${item} could not be verified.`;
         throw new Error(failure);
