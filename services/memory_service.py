@@ -287,7 +287,7 @@ class ConversationMemoryService:
         else:
             trigger = plan.trigger_tokens
         if state != "ready":
-            trigger = 0 if self.summary_trigger_tokens == 0 else None
+            trigger = 0 if (not one_shot and self.summary_trigger_tokens == 0) else None
         if not enabled:
             reason = "disabled"
         elif self.summary_trigger_tokens == 0 and not one_shot:
@@ -663,6 +663,8 @@ class ConversationMemoryService:
         snapshot: MemoryPolicySnapshot, *, attachment_content=None,
         visual_tokens: int = 0, input_limit: int | None = None,
         conversation_id: str | None = None,
+        reply_tools: list[dict] | None = None,
+        reply_instructions_suffix: str = "",
     ) -> tuple[int, int]:
         """Reject irreducible fixed input before paying to summarize older complete turns."""
         if not snapshot.policy.get("one_shot") or snapshot.policy["state"] != "ready":
@@ -674,12 +676,13 @@ class ConversationMemoryService:
         target = snapshot.policy["capacity_input_limit"]
         if input_limit is not None:
             target = min(target, input_limit)
-        retained = self._prompt_builder(conversation_id).build(
+        retained = self._prompt_builder(conversation_id, reply_tools=reply_tools).build(
             history[cutoff:], user_prompt, workspace_context,
             attachment_content=attachment_content,
         )
         if self.context_budget.estimate(
-            *retained, visual_tokens=visual_tokens,
+            retained[0] + reply_instructions_suffix, retained[1],
+            visual_tokens=visual_tokens, tools=reply_tools,
         ) >= target:
             raise ContextBudgetExceeded("The question, workspace, attachments, and latest complete turn already reach the recovery input allowance. Reduce these inputs or choose another deployment; no summary call was started.")
         return cutoff, target
@@ -689,6 +692,8 @@ class ConversationMemoryService:
         profile_id: str, *, history_end: int, summary_policy: MemoryPolicySnapshot,
         attachment_content=None, visual_tokens: int = 0,
         input_limit: int | None = None,
+        reply_tools: list[dict] | None = None,
+        reply_instructions_suffix: str = "",
         progress: MemoryPreparation | None = None,
     ) -> tuple[str, list[dict]]:
         """Summarize original older turns once for this reply without adopting stored memory."""
@@ -699,6 +704,8 @@ class ConversationMemoryService:
             attachment_content=attachment_content, visual_tokens=visual_tokens,
             input_limit=input_limit,
             conversation_id=conversation.id,
+            reply_tools=reply_tools,
+            reply_instructions_suffix=reply_instructions_suffix,
         )
         async with self._exclusive(conversation.id):
             self._check_version(conversation, version)
@@ -710,7 +717,7 @@ class ConversationMemoryService:
             )
             self._check_version(conversation, version)
             self._check_policy(summary_policy)
-            builder = self._prompt_builder(conversation.id)
+            builder = self._prompt_builder(conversation.id, reply_tools=reply_tools)
             inputs = builder.build(
                 history, user_prompt, workspace_context, summary, cutoff,
                 attachment_content=attachment_content,
@@ -719,12 +726,16 @@ class ConversationMemoryService:
                 history, user_prompt, workspace_context,
                 attachment_content=attachment_content,
             )
-            estimated = self.context_budget.estimate(
-                *inputs, visual_tokens=visual_tokens,
-            )
-            if estimated > target or estimated >= self.context_budget.estimate(
-                *original, visual_tokens=visual_tokens,
-            ):
+
+            def reply_estimate(candidate: tuple[str, list[dict]]) -> int:
+                """Include enabled function definitions and tool guidance in recovery checks."""
+                return self.context_budget.estimate(
+                    candidate[0] + reply_instructions_suffix, candidate[1],
+                    visual_tokens=visual_tokens, tools=reply_tools,
+                )
+
+            estimated = reply_estimate(inputs)
+            if estimated > target or estimated >= reply_estimate(original):
                 raise SummaryUnavailableError("The one-time summary did not produce a smaller input within the recovery allowance. No reply call was started. Edit the input or choose another deployment.")
             if progress is not None:
                 progress.selected_new_summary = True
@@ -950,12 +961,17 @@ class ConversationMemoryService:
                         current, requested_profile_id, requested_memory,
                         requested_policy,
                     ) = pending
+                    resolved_profile_id = (
+                        requested_policy.profile.id
+                        if requested_policy.profile is not None else requested_profile_id
+                    )
                     attempt = (
-                        current.version, requested_profile_id,
+                        current.version, resolved_profile_id,
                         requested_memory.context_budget,
                         requested_memory.summary_trigger_tokens,
                         requested_memory.keep_recent_tokens,
                         requested_policy.revision,
+                        requested_policy.profile_revision,
                     )
                     if attempt == last_attempt:
                         continue

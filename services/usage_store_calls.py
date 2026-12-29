@@ -35,6 +35,17 @@ def _count(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def add_estimated_cost(total: float, cost: object) -> float | None:
+    """Return a JSON-safe subtotal or mark an invalid or overflowing contribution unknown."""
+    if type(cost) not in (int, float) or cost < 0:
+        return None
+    try:
+        subtotal = total + cost
+    except OverflowError:
+        return None
+    return subtotal if math.isfinite(subtotal) else None
+
+
 class CallUsageStore:
     """Keep one durable row per request attempt in a single server process."""
 
@@ -247,20 +258,40 @@ class CallUsageStore:
     def import_summaries(self, store: object) -> None:
         """Import old summary rows using call references to avoid live-row duplication."""
         for record_id, data in store.records():
-            record = {
-                "id": data.get("usage_call_id") or f"legacy-summary:{record_id}",
-                "conversation_id": data.get("conversation_id"),
-                "kind": "summary", "status": data["status"],
-                "source": "legacy_summary", "usage": data.get("usage"),
-                "started_at": data.get("recorded_at"),
-                "timestamp_basis": "summary_recorded_at",
-                "profile_id": data.get("profile_id"),
-                "deployment": data.get("deployment"),
-                "response_id": data.get("response_id"),
-                "incomplete_reason": data.get("incomplete_reason"),
-                "price_snapshot": None,
-            }
-            self._import(f"summary:{record_id}", [record])
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError("Invalid legacy summary record.")
+                usage_call_id = data.get("usage_call_id")
+                conversation_id = data.get("conversation_id")
+                recorded_at = data.get("recorded_at")
+                status = data.get("status")
+                for identity in (usage_call_id, conversation_id):
+                    if identity is not None and (
+                        not isinstance(identity, str) or not identity.strip()
+                    ):
+                        raise ValueError("Invalid legacy summary identifier.")
+                if not isinstance(status, str) or not status.strip():
+                    raise ValueError("Invalid legacy summary status.")
+                if recorded_at is not None and not isinstance(recorded_at, str):
+                    raise ValueError("Invalid legacy summary timestamp.")
+                record = {
+                    "id": usage_call_id or f"legacy-summary:{record_id}",
+                    "conversation_id": conversation_id,
+                    "kind": "summary", "status": status,
+                    "source": "legacy_summary", "usage": data.get("usage"),
+                    "started_at": recorded_at,
+                    "timestamp_basis": "summary_recorded_at",
+                    "profile_id": data.get("profile_id"),
+                    "deployment": data.get("deployment"),
+                    "response_id": data.get("response_id"),
+                    "incomplete_reason": data.get("incomplete_reason"),
+                    "price_snapshot": None,
+                }
+                self._import(f"summary:{record_id}", [record])
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                # A damaged legacy row must not hide later independent calls.
+                self.import_errors += 1
+        self.import_errors += getattr(store, "read_errors", 0)
 
     def _selection(
         self, conversation_id: str | None, kind: str | None,
@@ -367,14 +398,13 @@ class CallUsageStore:
                     result[f"unknown_{name}_calls"] += 1
                 else:
                     result[name] += value
-            cost = usage.get("estimated_cost")
-            if (
-                not isinstance(cost, (int, float)) or isinstance(cost, bool)
-                or not math.isfinite(cost) or cost < 0
-            ):
+            subtotal = add_estimated_cost(
+                result["known_estimated_cost"], usage.get("estimated_cost"),
+            )
+            if subtotal is None:
                 result["unknown_cost_calls"] += 1
             else:
-                result["known_estimated_cost"] += cost
+                result["known_estimated_cost"] = subtotal
                 if usage.get("cost_status") == "partial":
                     result["partial_cost_calls"] += 1
                 elif usage.get("cost_status") != "complete":

@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from services.usage_store_calls import TOKEN_FIELDS, add_estimated_cost
+
 
 class SummaryUsageStore:
     """Persist summary-call records independently of whether their memory is adopted."""
@@ -25,6 +27,7 @@ class SummaryUsageStore:
             self.connection.close()
             raise
         self.recording_errors = 0
+        self.read_errors = 0
 
     def record(self, **data: object) -> None:
         """Append a timestamped summary-call record within a database transaction."""
@@ -32,15 +35,45 @@ class SummaryUsageStore:
         with self.connection:
             self.connection.execute(
                 "INSERT INTO summary_usage VALUES (?, ?)",
-                (str(uuid4()), json.dumps(data, ensure_ascii=False)),
+                (str(uuid4()), json.dumps(data, ensure_ascii=False, allow_nan=False)),
             )
 
     def records(self) -> Iterator[tuple[str, dict]]:
-        """Yield stable row identifiers and snapshots for idempotent ledger migration."""
+        """Normalize legacy rows consistently for aggregation and ledger migration."""
+        self.read_errors = 0
         for record_id, raw in self.connection.execute(
             "SELECT id, data FROM summary_usage"
         ):
-            yield record_id, json.loads(raw)
+            try:
+                record = json.loads(raw)
+            except (TypeError, ValueError, RecursionError):
+                self.read_errors += 1
+                continue
+            if not isinstance(record, dict):
+                self.read_errors += 1
+                continue
+            status = record.get("status")
+            if not isinstance(status, str) or not status.strip():
+                record["status"] = "unknown"
+            elif status in {"in_progress", "queued"}:
+                # This store contains only finished attempts, even for older SDK responses.
+                record["status"] = "failed"
+            usage = record.get("usage")
+            if isinstance(usage, dict):
+                for key in TOKEN_FIELDS:
+                    count = usage.get(key)
+                    if count is not None and (type(count) is not int or count < 0):
+                        usage[key] = None
+                cost = usage.get("estimated_cost")
+                if cost is not None and add_estimated_cost(0.0, cost) is None:
+                    usage["estimated_cost"] = None
+                if not isinstance(usage.get("usage_status"), str):
+                    usage.pop("usage_status", None)
+                if not isinstance(usage.get("cost_status"), str):
+                    usage.pop("cost_status", None)
+            elif usage is not None:
+                record["usage"] = None
+            yield record_id, record
 
     def totals(self, conversation_id: str | None = None) -> dict:
         """Aggregate usage and known costs while counting missing data and recording failures."""
@@ -64,19 +97,16 @@ class SummaryUsageStore:
             "statuses": {},
             "recording_errors": self.recording_errors,
         }
-        for (raw,) in self.connection.execute(
-            "SELECT data FROM summary_usage"
-        ):
-            record = json.loads(raw)
+        for _, record in self.records():
             if (
                 conversation_id is not None
-                and record["conversation_id"] != conversation_id
+                and record.get("conversation_id") != conversation_id
             ):
                 continue
             result["calls"] += 1
             status = record["status"]
             result["statuses"][status] = result["statuses"].get(status, 0) + 1
-            usage = record["usage"]
+            usage = record.get("usage")
             if (
                 usage is None
                 or usage.get("usage_status") in {"partial", "unavailable"}
@@ -101,12 +131,16 @@ class SummaryUsageStore:
                     result[unknown_key] += 1
                 else:
                     result[key] += count
-            if usage is None or usage["estimated_cost"] is None:
+            subtotal = add_estimated_cost(
+                result["known_estimated_cost"], usage.get("estimated_cost") if usage else None,
+            )
+            if subtotal is None:
                 result["unknown_cost_calls"] += 1
             else:
-                result["known_estimated_cost"] += usage["estimated_cost"]
+                result["known_estimated_cost"] = subtotal
                 if usage.get("cost_status") == "partial":
                     result["partial_cost_calls"] += 1
+        result["recording_errors"] += self.read_errors
         result["known_estimated_cost"] = round(
             result["known_estimated_cost"], 8
         )

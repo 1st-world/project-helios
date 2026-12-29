@@ -679,6 +679,11 @@ class AIService:
                 except Exception as exc:
                     logger.warning("Provider stream cleanup failed (call_id=%s, error_type=%s)", call["id"], type(exc).__name__)
 
+    @staticmethod
+    def _terminal_summary_status(status: str | None) -> str:
+        """Normalize non-terminal provider summary statuses to a terminal ledger status."""
+        return status if status in {"incomplete", "failed", "cancelled"} else "failed"
+
     async def summarize_memory(
         self,
         previous_summary: str,
@@ -714,6 +719,7 @@ class AIService:
             "estimated_input_tokens": estimate,
             "declared_model_input_limit": reply_input_capacity(profile, self.output_limit(profile)),
         })
+        max_output_tokens = None
         try:
             notify = on_submit or self._on_summary_submit
             if notify is not None:
@@ -758,32 +764,21 @@ class AIService:
                     long_cache_read_price_per_million=profile.long_cache_read_price_per_million,
                     long_cache_write_price_per_million=profile.long_cache_write_price_per_million,
                 ).to_dict()
+            max_output_tokens = getattr(response, "max_output_tokens", None)
+            terminal_status = (
+                self._terminal_summary_status(failure.response_status)
+                if failure is not None else "completed"
+            )
             self._finish_call(
                 call,
-                status=(failure.response_status or "failed") if failure else "completed",
+                status=terminal_status,
                 response_id=response_id, usage=usage,
                 **(failure.record_details() if failure else metadata),
             )
-            try:
-                self.summary_usage_store.record(
-                    conversation_id=conversation_id,
-                    usage_call_id=call["id"],
-                    response_id=response_id,
-                    profile_id=profile.id,
-                    deployment=profile.deployment,
-                    status=call["status"],
-                    incomplete_reason=failure.incomplete_reason if failure else None,
-                    max_output_tokens=getattr(
-                        response, "max_output_tokens", None
-                    ),
-                    usage=usage,
-                )
-            except Exception:
-                self.summary_usage_store.recording_errors += 1
-                logger.error("Could not record summary usage")
             if failure is not None:
                 raise failure
-            return response.output_text.strip()
+            output_text = getattr(response, "output_text", None)
+            return output_text.strip() if isinstance(output_text, str) else ""
         except (APIConnectionError, RateLimitError, APIError) as exc:
             failure = self._provider_failure(exc, profile, [])
             self._finish_call(
@@ -792,6 +787,11 @@ class AIService:
             logger.warning("Provider summary failed (call_id=%s, code=%s, status=%s)", call["id"], failure.code, failure.http_status)
             raise failure from None
         except ProviderFailure as exc:
+            self._finish_call(
+                call,
+                status=self._terminal_summary_status(exc.response_status),
+                **exc.record_details(),
+            )
             logger.warning("Provider summary response failed (call_id=%s, code=%s)", call["id"], exc.code)
             raise
         except asyncio.CancelledError:
@@ -801,3 +801,22 @@ class AIService:
             self._finish_call(call, status="failed")
             logger.error("Unexpected summary failure (call_id=%s, error_type=%s)", call["id"], type(exc).__name__)
             raise ProviderFailure() from None
+        finally:
+            if call["status"] == "in_progress":
+                self._finish_call(call, status="cancelled")
+            # Mirror the finalized ledger entry once, including rejected and cancelled attempts.
+            try:
+                self.summary_usage_store.record(
+                    conversation_id=conversation_id,
+                    usage_call_id=call["id"],
+                    response_id=call["response_id"],
+                    profile_id=profile.id,
+                    deployment=profile.deployment,
+                    status=call["status"],
+                    incomplete_reason=call.get("incomplete_reason"),
+                    max_output_tokens=max_output_tokens,
+                    usage=call["usage"],
+                )
+            except Exception:
+                self.summary_usage_store.recording_errors += 1
+                logger.error("Could not record summary usage")

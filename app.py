@@ -5671,7 +5671,7 @@ async def prepare_chat(
             input_budget_mode=payload.context_input_budget_mode,
             profile_data=pinned_profile,
         )
-    attachment_options = (
+    reply_options = (
         {
             "attachment_content": attachments.content,
             "visual_tokens": attachments.visual_tokens,
@@ -5679,6 +5679,11 @@ async def prepare_chat(
         if attachments.content else {}
     )
     exploration_tools = active_tools.functions or None
+    if exploration_tools:
+        reply_options.update(
+            reply_tools=exploration_tools,
+            reply_instructions_suffix=active_tools.instructions,
+        )
     reply_progress = progress or MemoryPreparation(lambda: None)
     replay = None
     try:
@@ -5695,7 +5700,7 @@ async def prepare_chat(
                 history_end=history_end, summary_policy=request_memory_policy,
                 input_limit=policy.input_budget if policy.mode == "block" else None,
                 progress=reply_progress,
-                **attachment_options,
+                **reply_options,
             )
         else:
             instructions, input_messages = await request_memory.prepare_context(
@@ -5709,11 +5714,7 @@ async def prepare_chat(
                 preflight_mode=policy.mode if policy.input_budget is not None else "off",
                 input_limit=policy.input_budget,
                 progress=reply_progress,
-                **({
-                    "reply_tools": exploration_tools,
-                    "reply_instructions_suffix": active_tools.instructions,
-                } if exploration_tools else {}),
-                **attachment_options,
+                **reply_options,
             )
         prepared_with_memory = (instructions, input_messages) != original_context
         if reply_progress.history_start is not None:
@@ -6214,7 +6215,7 @@ async def prepare_chat(
                         input_limit=(
                             policy.input_budget if policy.mode == "block" else None
                         ),
-                        **attachment_options,
+                        **reply_options,
                         conversation_id=conversation.id,
                     )
                     user_index = (
